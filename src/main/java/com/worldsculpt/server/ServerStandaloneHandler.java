@@ -1,0 +1,996 @@
+package com.worldsculpt.server;
+
+import com.worldsculpt.WorldSculptMod;
+import com.worldsculpt.common.BuilderCapabilities;
+import com.worldsculpt.common.TransformUtil;
+import com.worldsculpt.network.S2CDisplayStatePacket;
+import com.worldsculpt.network.SculptNetwork;
+import net.minecraft.ChatFormatting;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.FloatTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.Style;
+import net.minecraft.network.chat.TextColor;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.registries.ForgeRegistries;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Handles builder assistance features:
+ * - 9 Axiom-style Builder Capabilities & 3D Symmetry
+ * - Gamemode & Time/Weather quick controls
+ * - Edit Block Attributes (any BlockState property)
+ * - Builder click ops (Tinker, Replace Mode, Force Place, Angel Placement, Bulldozer)
+ * - Upgraded Display Entity Studio v1.3.0:
+ *   Multi-select batch editing, Group Copy/Cut-Move/Paste, Region Select,
+ *   Linked Barrier Collision Boxes, Colored TextDisplay, and Full Unified Undo/Redo!
+ */
+public final class ServerStandaloneHandler {
+    private record CopiedDisplay(UUID sourceUuid, double relX, double relY, double relZ,
+                                 float sizeX, float sizeY, float sizeZ, int kind, CompoundTag fullNbt) {}
+
+    private static final class DisplayClipboard {
+        boolean isCut;
+        final List<CopiedDisplay> entries = new ArrayList<>();
+    }
+
+    private static final Map<UUID, DisplayClipboard> DISPLAY_CLIPBOARDS = new ConcurrentHashMap<>();
+
+    private ServerStandaloneHandler() {}
+
+    public static void cleanupPlayer(UUID id) {
+        DISPLAY_CLIPBOARDS.remove(id);
+    }
+
+    public static void handleSyncCapabilities(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.hasBuilderPermission(player)) {
+            ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限才能开启建造能力", true);
+            return;
+        }
+        BuilderCapabilities caps = ServerEvents.getCaps(player);
+        caps.readFromTag(tag);
+        String msg = tag.getString("toast");
+        ServerEvents.syncPlayerState(player, msg, false);
+    }
+
+    public static void handleSetGamemode(ServerPlayer player, CompoundTag tag) {
+        if (!player.hasPermissions(2)) {
+            ServerEvents.syncPlayerState(player, "切换游戏模式需要 OP 权限", true);
+            return;
+        }
+        int gm = tag.getInt("mode"); // 0=Survival, 1=Creative, 2=Adventure, 3=Spectator
+        GameType type = switch (gm) {
+            case 0 -> GameType.SURVIVAL;
+            case 2 -> GameType.ADVENTURE;
+            case 3 -> GameType.SPECTATOR;
+            default -> GameType.CREATIVE;
+        };
+        player.setGameMode(type);
+        String name = switch (type) {
+            case SURVIVAL -> "生存模式";
+            case ADVENTURE -> "冒险模式";
+            case SPECTATOR -> "旁观模式";
+            default -> "创造模式";
+        };
+        ServerEvents.syncPlayerState(player, "已切换为 " + name, false);
+    }
+
+    public static void handleWorldControl(ServerPlayer player, CompoundTag tag) {
+        if (!player.hasPermissions(2)) {
+            ServerEvents.syncPlayerState(player, "修改时间/天气需要 OP 权限", true);
+            return;
+        }
+        ServerLevel level = player.serverLevel();
+        String op = tag.getString("op");
+        switch (op) {
+            case "day" -> {
+                level.setDayTime(1000L);
+                ServerEvents.syncPlayerState(player, "已设为白天 (清晨)", false);
+            }
+            case "noon" -> {
+                level.setDayTime(6000L);
+                ServerEvents.syncPlayerState(player, "已设为正午", false);
+            }
+            case "night" -> {
+                level.setDayTime(13000L);
+                ServerEvents.syncPlayerState(player, "已设为夜晚", false);
+            }
+            case "clear" -> {
+                level.setWeatherParameters(120000, 0, false, false);
+                ServerEvents.syncPlayerState(player, "已切换为晴天", false);
+            }
+            case "rain" -> {
+                level.setWeatherParameters(0, 24000, true, false);
+                ServerEvents.syncPlayerState(player, "已切换为雨天", false);
+            }
+            default -> {}
+        }
+    }
+
+    public static void handleEditBlockState(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.hasBuilderPermission(player)) {
+            ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限", true);
+            return;
+        }
+        BlockPos pos = BlockPos.of(tag.getLong("pos"));
+        String stateStr = tag.getString("state");
+        ServerLevel level = player.serverLevel();
+        if (!level.isInWorldBounds(pos)) return;
+
+        try {
+            BlockState parsed = BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
+            BlockState old = level.getBlockState(pos);
+            BuilderCapabilities caps = ServerEvents.getCaps(player);
+            int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
+
+            List<SculptHistory.BlockChange> changes = new ArrayList<>();
+            CompoundTag oldBe = old.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
+            level.setBlock(pos, parsed, flags);
+            changes.add(new SculptHistory.BlockChange(pos, old, oldBe, parsed, null));
+            applySymmetrySet(level, caps, pos, parsed, flags, changes);
+            SculptHistory.pushManualChanges(player, level, "编辑方块属性", changes);
+            ServerEvents.syncPlayerState(player, "已更新方块属性", false);
+        } catch (Throwable t) {
+            ServerEvents.syncPlayerState(player, "方块属性无效: " + t.getMessage(), true);
+        }
+    }
+
+    public static void handleBuilderClickOp(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.hasBuilderPermission(player)) return;
+        ServerLevel level = player.serverLevel();
+        BuilderCapabilities caps = ServerEvents.getCaps(player);
+        String op = tag.getString("op");
+        BlockPos pos = BlockPos.of(tag.getLong("pos"));
+        if (!level.isInWorldBounds(pos)) return;
+        int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
+
+        List<SculptHistory.BlockChange> changes = new ArrayList<>();
+        BlockState current = level.getBlockState(pos);
+        CompoundTag currentBe = current.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
+
+        switch (op) {
+            case "tinker" -> {
+                Collection<Property<?>> props = current.getProperties();
+                if (props.isEmpty()) {
+                    ServerEvents.syncPlayerState(player, "该方块没有可微调的属性", true);
+                    return;
+                }
+                int propIdx = Math.floorMod(tag.getInt("propIdx"), props.size());
+                Property<?> targetProp = new ArrayList<>(props).get(propIdx);
+                BlockState next = cycleProperty(current, targetProp);
+                level.setBlock(pos, next, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, next, null));
+                applySymmetrySet(level, caps, pos, next, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "方块微调", changes);
+                ServerEvents.syncPlayerState(player, "微调 " + targetProp.getName() + " = " + next.getValue(targetProp), false);
+            }
+            case "replace" -> {
+                BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
+                if (newState == null) return;
+                newState = copyMatchingProperties(current, newState);
+                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                applySymmetrySet(level, caps, pos, newState, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "替换模式", changes);
+            }
+            case "angel_place", "force_place" -> {
+                BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
+                if (newState == null) return;
+                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                applySymmetrySet(level, caps, pos, newState, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "angel_place".equals(op) ? "凌空放置" : "强制放置", changes);
+            }
+            case "bulldozer" -> {
+                if (current.isAir()) return;
+                BlockState air = Blocks.AIR.defaultBlockState();
+                SculptHistory.setBlockRaw(level, pos, air, null, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, air, null));
+                applySymmetrySet(level, caps, pos, air, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "推土机拆除", changes);
+            }
+            default -> {}
+        }
+    }
+
+    private static void applySymmetrySet(ServerLevel level, BuilderCapabilities caps, BlockPos originPos,
+                                         BlockState state, int flags, List<SculptHistory.BlockChange> changes) {
+        if (!caps.symmetryEnabled) return;
+        for (BuilderCapabilities.SymmetryTarget t : caps.computeSymmetryTargets(originPos)) {
+            if (!level.isInWorldBounds(t.pos())) continue;
+            BlockState prev = level.getBlockState(t.pos());
+            CompoundTag prevBe = prev.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, t.pos()) : null;
+            BlockState sym = state.isAir() ? state : TransformUtil.transformBlockState(state, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
+            SculptHistory.setBlockRaw(level, t.pos(), sym, null, flags);
+            changes.add(new SculptHistory.BlockChange(t.pos(), prev, prevBe, sym, null));
+        }
+    }
+
+    private static BlockState resolveHeldOrPatternState(ServerPlayer player, String fallbackId) {
+        ItemStack held = player.getMainHandItem();
+        if (!held.isEmpty() && held.getItem() instanceof BlockItem bi) {
+            return bi.getBlock().defaultBlockState();
+        }
+        return parseBlockStateOrNull(fallbackId);
+    }
+
+    private static BlockState parseBlockStateOrNull(String blockId) {
+        if (blockId == null || blockId.isEmpty()) return null;
+        try {
+            return BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), blockId, false).blockState();
+        } catch (Throwable ignored) {
+            ResourceLocation rl = ResourceLocation.tryParse(blockId);
+            if (rl != null) {
+                Block b = ForgeRegistries.BLOCKS.getValue(rl);
+                if (b != null) return b.defaultBlockState();
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static <T extends Comparable<T>> BlockState cycleProperty(BlockState state, Property<T> prop) {
+        List<T> vals = new ArrayList<>(prop.getPossibleValues());
+        if (vals.size() <= 1) return state;
+        int idx = vals.indexOf(state.getValue(prop));
+        T next = vals.get((idx + 1) % vals.size());
+        return state.setValue(prop, next);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static BlockState copyMatchingProperties(BlockState source, BlockState target) {
+        BlockState out = target;
+        for (Property prop : source.getProperties()) {
+            if (out.hasProperty(prop)) {
+                Comparable val = source.getValue(prop);
+                if (prop.getPossibleValues().contains(val)) {
+                    out = out.setValue(prop, val);
+                }
+            }
+        }
+        return out;
+    }
+
+    // ==================== DISPLAY ENTITY STUDIO v1.3.0 ====================
+
+    private static List<Display> resolveTargetDisplays(ServerLevel level, CompoundTag tag) {
+        Set<Integer> ids = new LinkedHashSet<>();
+        if (tag.contains("entityIds")) {
+            for (int id : tag.getIntArray("entityIds")) ids.add(id);
+        } else if (tag.contains("entityId")) {
+            ids.add(tag.getInt("entityId"));
+        }
+        List<Display> out = new ArrayList<>(ids.size());
+        for (int id : ids) {
+            Entity e = level.getEntity(id);
+            if (e instanceof Display d && !d.isRemoved()) {
+                out.add(d);
+            }
+        }
+        return out;
+    }
+
+    public static void handleDisplayEntityOp(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.hasBuilderPermission(player)) {
+            ServerEvents.syncPlayerState(player, "操作展示实体需要创造模式或 OP 权限", true);
+            return;
+        }
+        ServerLevel level = player.serverLevel();
+        String op = tag.getString("op");
+
+        try {
+            switch (op) {
+                case "spawn_block" -> {
+                    String blockId = tag.getString("block");
+                    BlockState bs = parseBlockStateOrNull(blockId);
+                    if (bs == null) bs = resolveHeldOrPatternState(player, blockId);
+                    if (bs == null) bs = Blocks.STONE_BRICKS.defaultBlockState();
+                    Display.BlockDisplay entity = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
+                    Vec3 pos = computeSpawnPos(player, tag);
+                    entity.setPos(pos.x, pos.y, pos.z);
+                    CompoundTag nbt = new CompoundTag();
+                    entity.saveWithoutId(nbt);
+                    nbt.put("block_state", NbtUtils.writeBlockState(bs));
+                    nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
+                    nbt.putInt("interpolation_duration", 2);
+                    entity.load(nbt);
+                    level.addFreshEntity(entity);
+
+                    List<SculptHistory.EntityChange> ec = List.of(
+                            new SculptHistory.EntityChange(entity.getUUID(), null, DisplayCollisionUtil.captureFullNbt(entity)));
+                    SculptHistory.pushEntityChanges(player, level, "创建方块展示实体", List.of(), ec);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[]{entity.getId()}));
+                    ServerEvents.syncPlayerState(player, "已创建并自动选中方块展示实体", false);
+                }
+                case "spawn_item" -> {
+                    ItemStack held = player.getMainHandItem();
+                    ItemStack toShow = held.isEmpty() ? new ItemStack(Blocks.DIAMOND_BLOCK) : held.copyWithCount(1);
+                    Display.ItemDisplay entity = new Display.ItemDisplay(EntityType.ITEM_DISPLAY, level);
+                    Vec3 pos = computeSpawnPos(player, tag);
+                    entity.setPos(pos.x, pos.y, pos.z);
+                    CompoundTag nbt = new CompoundTag();
+                    entity.saveWithoutId(nbt);
+                    nbt.put("item", toShow.save(new CompoundTag()));
+                    nbt.putString("item_display", "fixed");
+                    nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
+                    nbt.putInt("interpolation_duration", 2);
+                    entity.load(nbt);
+                    level.addFreshEntity(entity);
+
+                    List<SculptHistory.EntityChange> ec = List.of(
+                            new SculptHistory.EntityChange(entity.getUUID(), null, DisplayCollisionUtil.captureFullNbt(entity)));
+                    SculptHistory.pushEntityChanges(player, level, "创建物品展示实体", List.of(), ec);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[]{entity.getId()}));
+                    ServerEvents.syncPlayerState(player, "已创建并自动选中物品展示实体", false);
+                }
+                case "spawn_text" -> {
+                    String text = tag.getString("text");
+                    if (text.isEmpty()) text = "塑界工坊";
+                    Display.TextDisplay entity = new Display.TextDisplay(EntityType.TEXT_DISPLAY, level);
+                    Vec3 pos = computeSpawnPos(player, tag);
+                    entity.setPos(pos.x, pos.y, pos.z);
+                    CompoundTag nbt = new CompoundTag();
+                    entity.saveWithoutId(nbt);
+                    applyTextStylingToNbt(nbt, text, tag);
+                    nbt.putString("billboard", tag.getBoolean("billboard") ? "center" : "fixed");
+                    nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
+                    nbt.putInt("interpolation_duration", 2);
+                    entity.load(nbt);
+                    level.addFreshEntity(entity);
+
+                    List<SculptHistory.EntityChange> ec = List.of(
+                            new SculptHistory.EntityChange(entity.getUUID(), null, DisplayCollisionUtil.captureFullNbt(entity)));
+                    SculptHistory.pushEntityChanges(player, level, "创建文字展示实体", List.of(), ec);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[]{entity.getId()}));
+                    ServerEvents.syncPlayerState(player, "已创建并自动选中彩色文字展示实体", false);
+                }
+                case "select_in_region" -> {
+                    SculptRegion reg = ServerSculptEngine.getSession(player).region;
+                    if (!reg.isDefined() || reg.getMin() == null || reg.getMax() == null) {
+                        ServerEvents.syncPlayerState(player, "请先框选一块方块选区，再一键全选其中的展示实体", true);
+                        return;
+                    }
+                    BlockPos min = reg.getMin(), max = reg.getMax();
+                    AABB box = new AABB(min.getX() - 0.5, min.getY() - 0.5, min.getZ() - 0.5,
+                            max.getX() + 1.5, max.getY() + 1.5, max.getZ() + 1.5);
+                    List<Integer> found = new ArrayList<>();
+                    for (Entity e : level.getEntities((Entity) null, box, ent -> ent instanceof Display && !ent.isRemoved())) {
+                        if (reg.contains(BlockPos.containing(e.position())) || reg.getShape() == SculptRegion.SHAPE_CUBOID) {
+                            found.add(e.getId());
+                            if (found.size() >= 256) break;
+                        }
+                    }
+                    int[] arr = found.stream().mapToInt(Integer::intValue).toArray();
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(arr));
+                    ServerEvents.syncPlayerState(player,
+                            arr.length > 0 ? ("已全选选区内 " + arr.length + " 个展示实体") : "当前选区内没有展示实体",
+                            arr.length == 0);
+                }
+                case "copy", "cut" -> {
+                    boolean isCut = "cut".equals(op);
+                    List<Display> list = resolveTargetDisplays(level, tag);
+                    if (list.isEmpty()) {
+                        ServerEvents.syncPlayerState(player, "请先选中至少 1 个展示实体", true);
+                        return;
+                    }
+                    double sumX = 0, sumY = 0, sumZ = 0;
+                    for (Display d : list) {
+                        sumX += d.getX(); sumY += d.getY(); sumZ += d.getZ();
+                    }
+                    double cx = sumX / list.size();
+                    double cy = sumY / list.size();
+                    double cz = sumZ / list.size();
+
+                    DisplayClipboard cb = new DisplayClipboard();
+                    cb.isCut = isCut;
+                    List<S2CDisplayStatePacket.PreviewBox> previewBoxes = new ArrayList<>(list.size());
+
+                    for (Display d : list) {
+                        float[] sc = readScale(d);
+                        int kind = (d instanceof Display.BlockDisplay) ? 0 : (d instanceof Display.ItemDisplay ? 1 : 2);
+                        double rx = d.getX() - cx, ry = d.getY() - cy, rz = d.getZ() - cz;
+                        cb.entries.add(new CopiedDisplay(d.getUUID(), rx, ry, rz, sc[0], sc[1], sc[2], kind,
+                                DisplayCollisionUtil.captureFullNbt(d)));
+                        previewBoxes.add(new S2CDisplayStatePacket.PreviewBox(
+                                (float) rx, (float) ry, (float) rz, sc[0], sc[1], sc[2], kind));
+                    }
+                    DISPLAY_CLIPBOARDS.put(player.getUUID(), cb);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.clipboardPreview(isCut, previewBoxes));
+                    ServerEvents.syncPlayerState(player,
+                            (isCut ? "已进入实体剪切移动预览（" : "已复制 ") + list.size() + " 个展示实体（右键/Ctrl+V 落位）", false);
+                }
+                case "paste" -> {
+                    DisplayClipboard cb = DISPLAY_CLIPBOARDS.get(player.getUUID());
+                    if (cb == null || cb.entries.isEmpty()) {
+                        ServerEvents.syncPlayerState(player, "展示实体剪贴板为空，请先选中实体并 Ctrl+C / Ctrl+X", true);
+                        return;
+                    }
+                    double tx = tag.getDouble("x");
+                    double ty = tag.getDouble("y");
+                    double tz = tag.getDouble("z");
+                    float rotYDeg = tag.getFloat("rotYDeg");
+                    boolean flipX = tag.getBoolean("flipX");
+                    boolean flipZ = tag.getBoolean("flipZ");
+                    boolean doCut = tag.getBoolean("isCut") && cb.isCut;
+
+                    double rad = Math.toRadians(rotYDeg);
+                    double cos = Math.cos(rad), sin = Math.sin(rad);
+
+                    List<SculptHistory.BlockChange> blockChanges = new ArrayList<>();
+                    List<SculptHistory.EntityChange> entityChanges = new ArrayList<>();
+                    List<Integer> resultingIds = new ArrayList<>();
+
+                    for (CopiedDisplay cd : cb.entries) {
+                        double rx = cd.relX();
+                        double rz = cd.relZ();
+                        if (flipX) rx = -rx;
+                        if (flipZ) rz = -rz;
+                        double nx = rx * cos - rz * sin;
+                        double nz = rx * sin + rz * cos;
+                        double wx = tx + nx;
+                        double wy = ty + cd.relY();
+                        double wz = tz + nz;
+
+                        if (doCut) {
+                            Entity existing = level.getEntity(cd.sourceUuid());
+                            if (existing instanceof Display disp && !disp.isRemoved()) {
+                                CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                                DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                                disp.teleportTo(wx, wy, wz);
+                                if (Math.abs(rotYDeg) > 0.01f) {
+                                    modifyDisplayTransform(disp, 0, 0, 0, 0, -rotYDeg, 0);
+                                }
+                                DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                                entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                                resultingIds.add(disp.getId());
+                            }
+                        } else {
+                            CompoundTag cloneNbt = cd.fullNbt().copy();
+                            cloneNbt.remove("UUID");
+                            if (cloneNbt.contains("ForgeData", 10)) {
+                                cloneNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
+                            }
+                            ListTag posList = new ListTag();
+                            posList.add(DoubleTag.valueOf(wx));
+                            posList.add(DoubleTag.valueOf(wy));
+                            posList.add(DoubleTag.valueOf(wz));
+                            cloneNbt.put("Pos", posList);
+
+                            Entity created = EntityType.loadEntityRecursive(cloneNbt, level, e -> e);
+                            if (created instanceof Display disp) {
+                                disp.setPos(wx, wy, wz);
+                                if (Math.abs(rotYDeg) > 0.01f) {
+                                    modifyDisplayTransform(disp, 0, 0, 0, 0, -rotYDeg, 0);
+                                }
+                                level.addFreshEntity(disp);
+                                DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                                entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), null, DisplayCollisionUtil.captureFullNbt(disp)));
+                                resultingIds.add(disp.getId());
+                            }
+                        }
+                    }
+
+                    if (doCut) cb.isCut = false;
+                    String label = (doCut ? "移动 " : "粘贴 ") + resultingIds.size() + " 个展示实体";
+                    SculptHistory.pushEntityChanges(player, level, label, blockChanges, entityChanges);
+                    if (!resultingIds.isEmpty()) {
+                        SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(
+                                resultingIds.stream().mapToInt(Integer::intValue).toArray()));
+                    }
+                    ServerEvents.syncPlayerState(player, "已" + label + "（支持撤销）", false);
+                }
+                case "modify" -> handleBatchModify(player, level, tag);
+                default -> {}
+            }
+        } catch (Throwable t) {
+            WorldSculptMod.LOGGER.error("Display entity op error", t);
+            ServerEvents.syncPlayerState(player, "展示实体操作失败: " + t.getMessage(), true);
+        }
+    }
+
+    private static void handleBatchModify(ServerPlayer player, ServerLevel level, CompoundTag tag) {
+        List<Display> displays = resolveTargetDisplays(level, tag);
+        if (displays.isEmpty()) {
+            ServerEvents.syncPlayerState(player, "未找到选中的展示实体（请用实体选中快捷键点击）", true);
+            return;
+        }
+        String sub = tag.getString("sub");
+        List<SculptHistory.BlockChange> blockChanges = new ArrayList<>();
+        List<SculptHistory.EntityChange> entityChanges = new ArrayList<>();
+        int count = displays.size();
+
+        switch (sub) {
+            case "move" -> {
+                double dx = tag.getDouble("dx");
+                double dy = tag.getDouble("dy");
+                double dz = tag.getDouble("dz");
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    disp.teleportTo(disp.getX() + dx, disp.getY() + dy, disp.getZ() + dz);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "移动 " + count + " 个展示实体", blockChanges, entityChanges);
+                String toast = tag.getString("toast");
+                if (!toast.isEmpty()) ServerEvents.syncPlayerState(player, toast, false);
+            }
+            case "snap" -> {
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    double sx = Math.round(disp.getX() * 4.0) / 4.0;
+                    double sy = Math.round(disp.getY() * 4.0) / 4.0;
+                    double sz = Math.round(disp.getZ() * 4.0) / 4.0;
+                    disp.teleportTo(sx, sy, sz);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "对齐格网 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已将 " + count + " 个展示实体对齐到 0.25 格网", false);
+            }
+            case "delete" -> {
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
+                    disp.discard();
+                }
+                SculptHistory.pushEntityChanges(player, level, "删除 " + count + " 个展示实体", blockChanges, entityChanges);
+                SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[0]));
+                ServerEvents.syncPlayerState(player, "已删除 " + count + " 个展示实体（支持撤销）", false);
+            }
+            case "duplicate" -> {
+                List<Integer> newIds = new ArrayList<>();
+                for (Display disp : displays) {
+                    CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    copyNbt.remove("UUID");
+                    if (copyNbt.contains("ForgeData", 10)) {
+                        copyNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
+                    }
+                    Entity clone = EntityType.loadEntityRecursive(copyNbt, level, e -> e);
+                    if (clone instanceof Display clonedDisp) {
+                        clonedDisp.setPos(disp.getX() + 1.0, disp.getY(), disp.getZ());
+                        level.addFreshEntity(clonedDisp);
+                        DisplayCollisionUtil.syncBarriers(level, clonedDisp, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(clonedDisp.getUUID(), null, DisplayCollisionUtil.captureFullNbt(clonedDisp)));
+                        newIds.add(clonedDisp.getId());
+                    }
+                }
+                SculptHistory.pushEntityChanges(player, level, "复制 " + newIds.size() + " 个展示实体", blockChanges, entityChanges);
+                if (!newIds.isEmpty()) {
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(
+                            newIds.stream().mapToInt(Integer::intValue).toArray()));
+                }
+                ServerEvents.syncPlayerState(player, "已原地复制 " + newIds.size() + " 个展示实体（+1X 并自动选中）", false);
+            }
+            case "scale" -> {
+                float dsx = tag.getFloat("dsx");
+                float dsy = tag.getFloat("dsy");
+                float dsz = tag.getFloat("dsz");
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    modifyDisplayTransform(disp, dsx, dsy, dsz, 0, 0, 0);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "缩放 " + count + " 个展示实体", blockChanges, entityChanges);
+            }
+            case "rotate" -> {
+                float rx = tag.getFloat("rx");
+                float ry = tag.getFloat("ry");
+                float rz = tag.getFloat("rz");
+                boolean orbit = tag.getBoolean("orbit") && displays.size() > 1;
+                double cx = 0, cy = 0, cz = 0;
+                if (orbit) {
+                    for (Display d : displays) { cx += d.getX(); cy += d.getY(); cz += d.getZ(); }
+                    cx /= displays.size(); cy /= displays.size(); cz /= displays.size();
+                }
+                Quaternionf orbitQ = orbit ? new Quaternionf().rotateXYZ(
+                        (float) Math.toRadians(rx), (float) Math.toRadians(ry), (float) Math.toRadians(rz)) : null;
+
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    if (orbitQ != null) {
+                        Vector3f rel = new Vector3f((float) (disp.getX() - cx), (float) (disp.getY() - cy), (float) (disp.getZ() - cz));
+                        orbitQ.transform(rel);
+                        disp.teleportTo(cx + rel.x, cy + rel.y, cz + rel.z);
+                    }
+                    modifyDisplayTransform(disp, 0, 0, 0, rx, ry, rz);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "旋转 " + count + " 个展示实体", blockChanges, entityChanges);
+            }
+            case "reset_transform" -> {
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
+                    disp.load(nbt);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "重置变换 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已重置 " + count + " 个展示实体的缩放与旋转", false);
+            }
+            case "billboard" -> {
+                String nextMode = "center";
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    String cur = nbt.getString("billboard");
+                    nextMode = "center".equals(cur) ? "vertical" : ("vertical".equals(cur) ? "fixed" : "center");
+                    nbt.putString("billboard", nextMode);
+                    disp.load(nbt);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "改朝向模式 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已批量切换朝向模式: " + nextMode, false);
+            }
+            case "update_text" -> {
+                int updated = 0;
+                for (Display disp : displays) {
+                    if (!(disp instanceof Display.TextDisplay)) continue;
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    String rawText = tag.getString("text");
+                    if (rawText.isEmpty() && nbt.contains("text")) {
+                        try {
+                            Component parsed = Component.Serializer.fromJson(nbt.getString("text"));
+                            if (parsed != null) rawText = parsed.getString();
+                        } catch (Throwable ignored) {}
+                    }
+                    if (rawText.isEmpty()) rawText = "塑界工坊";
+                    applyTextStylingToNbt(nbt, rawText, tag);
+                    disp.load(nbt);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                    updated++;
+                }
+                if (updated == 0) {
+                    ServerEvents.syncPlayerState(player, "选中的实体中没有文字展示实体", true);
+                    return;
+                }
+                SculptHistory.pushEntityChanges(player, level, "批量改文字样式 (" + updated + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已批量更新 " + updated + " 个悬浮文字的内容与样式", false);
+            }
+            case "set_block" -> {
+                BlockState bs = parseBlockStateOrNull(tag.getString("block"));
+                if (bs == null) {
+                    ServerEvents.syncPlayerState(player, "无效的目标方块材质", true);
+                    return;
+                }
+                List<Integer> resultingIds = new ArrayList<>();
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    if (disp instanceof Display.BlockDisplay) {
+                        CompoundTag nbt = new CompoundTag();
+                        disp.saveWithoutId(nbt);
+                        nbt.put("block_state", NbtUtils.writeBlockState(bs));
+                        disp.load(nbt);
+                        entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                        resultingIds.add(disp.getId());
+                    } else {
+                        // Cross-type replace: convert Item/Text display -> BlockDisplay preserving exact pos/scale/rot/collision!
+                        DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
+                        Display.BlockDisplay replacement = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
+                        copyCommonDisplayTransform(disp, replacement);
+                        CompoundTag newNbt = new CompoundTag();
+                        replacement.saveWithoutId(newNbt);
+                        newNbt.put("block_state", NbtUtils.writeBlockState(bs));
+                        replacement.load(newNbt);
+                        if (DisplayCollisionUtil.hasCollision(disp)) {
+                            DisplayCollisionUtil.setCollisionEnabled(replacement, true);
+                        }
+                        disp.discard();
+                        level.addFreshEntity(replacement);
+                        DisplayCollisionUtil.syncBarriers(level, replacement, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(replacement.getUUID(), null, DisplayCollisionUtil.captureFullNbt(replacement)));
+                        resultingIds.add(replacement.getId());
+                    }
+                }
+                SculptHistory.pushEntityChanges(player, level, "替换展示实体方块 (" + resultingIds.size() + " 实体)", blockChanges, entityChanges);
+                SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(resultingIds.stream().mapToInt(Integer::intValue).toArray()));
+                ServerEvents.syncPlayerState(player, "已原位替换 " + resultingIds.size() + " 个展示实体为 " + bs.getBlock().getName().getString() + "（位置/大小/旋转不变）", false);
+            }
+            case "set_item" -> {
+                ItemStack held = player.getMainHandItem();
+                if (held.isEmpty()) {
+                    ServerEvents.syncPlayerState(player, "请先在主手持要替换成的物品！", true);
+                    return;
+                }
+                ItemStack toShow = held.copyWithCount(1);
+                List<Integer> resultingIds = new ArrayList<>();
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    if (disp instanceof Display.ItemDisplay) {
+                        CompoundTag nbt = new CompoundTag();
+                        disp.saveWithoutId(nbt);
+                        nbt.put("item", toShow.save(new CompoundTag()));
+                        disp.load(nbt);
+                        entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                        resultingIds.add(disp.getId());
+                    } else {
+                        DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
+                        Display.ItemDisplay replacement = new Display.ItemDisplay(EntityType.ITEM_DISPLAY, level);
+                        copyCommonDisplayTransform(disp, replacement);
+                        CompoundTag newNbt = new CompoundTag();
+                        replacement.saveWithoutId(newNbt);
+                        newNbt.put("item", toShow.save(new CompoundTag()));
+                        newNbt.putString("item_display", "fixed");
+                        replacement.load(newNbt);
+                        if (DisplayCollisionUtil.hasCollision(disp)) {
+                            DisplayCollisionUtil.setCollisionEnabled(replacement, true);
+                        }
+                        disp.discard();
+                        level.addFreshEntity(replacement);
+                        DisplayCollisionUtil.syncBarriers(level, replacement, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(replacement.getUUID(), null, DisplayCollisionUtil.captureFullNbt(replacement)));
+                        resultingIds.add(replacement.getId());
+                    }
+                }
+                SculptHistory.pushEntityChanges(player, level, "替换展示实体物品 (" + resultingIds.size() + " 实体)", blockChanges, entityChanges);
+                SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(resultingIds.stream().mapToInt(Integer::intValue).toArray()));
+                ServerEvents.syncPlayerState(player, "已原位替换 " + resultingIds.size() + " 个展示实体为手持物品 " + toShow.getHoverName().getString() + "（位置/大小/旋转不变）", false);
+            }
+            case "set_collision" -> {
+                boolean enable = tag.getBoolean("enable");
+                int totalBarriers = 0;
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    DisplayCollisionUtil.setCollisionEnabled(disp, enable);
+                    if (enable) {
+                        totalBarriers += DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    } else {
+                        totalBarriers += DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                    }
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                String label = (enable ? "开启实体碰撞箱" : "清除实体碰撞箱") + " (" + count + " 实体)";
+                SculptHistory.pushEntityChanges(player, level, label, blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, enable
+                        ? ("已为 " + count + " 个实体生成隐形屏障碰撞箱（放置 " + totalBarriers + " 格，移动/删除时自动联动）")
+                        : ("已清除 " + count + " 个实体的碰撞箱（恢复 " + totalBarriers + " 格空气）"), false);
+            }
+            default -> {}
+        }
+    }
+
+    private static float[] readScale(Display disp) {
+        CompoundTag nbt = new CompoundTag();
+        disp.saveWithoutId(nbt);
+        if (nbt.contains("transformation", 10)) {
+            ListTag sc = nbt.getCompound("transformation").getList("scale", 5);
+            if (sc.size() == 3) {
+                return new float[]{Math.max(0.2f, Math.abs(sc.getFloat(0))),
+                        Math.max(0.2f, Math.abs(sc.getFloat(1))),
+                        Math.max(0.2f, Math.abs(sc.getFloat(2)))};
+            }
+        }
+        return new float[]{1f, 1f, 1f};
+    }
+
+    /**
+     * Copies exact world position, rotation, transformation NBT (translation/scale/left_rotation/right_rotation),
+     * billboard, interpolation, brightness, and view_range from src Display to dst Display!
+     */
+    private static void copyCommonDisplayTransform(Display src, Display dst) {
+        dst.setPos(src.getX(), src.getY(), src.getZ());
+        dst.setYRot(src.getYRot());
+        dst.setXRot(src.getXRot());
+        CompoundTag srcNbt = new CompoundTag();
+        src.saveWithoutId(srcNbt);
+        CompoundTag dstNbt = new CompoundTag();
+        dst.saveWithoutId(dstNbt);
+        String[] keepKeys = {
+                "transformation", "billboard", "interpolation_duration",
+                "shadow_radius", "shadow_strength", "view_range",
+                "width", "height", "brightness", "glow_color_override"
+        };
+        for (String k : keepKeys) {
+            if (srcNbt.contains(k)) {
+                dstNbt.put(k, srcNbt.get(k).copy());
+            }
+        }
+        dst.load(dstNbt);
+    }
+
+    private static Vec3 computeSpawnPos(ServerPlayer player, CompoundTag tag) {
+        if (tag.contains("pos")) {
+            BlockPos bp = BlockPos.of(tag.getLong("pos"));
+            return new Vec3(bp.getX(), bp.getY(), bp.getZ());
+        }
+        Vec3 p = player.getEyePosition().add(player.getLookAngle().scale(3.0));
+        return new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z));
+    }
+
+    private static void modifyDisplayTransform(Display disp, float addSx, float addSy, float addSz,
+                                               float addRxDeg, float addRyDeg, float addRzDeg) {
+        CompoundTag nbt = new CompoundTag();
+        disp.saveWithoutId(nbt);
+
+        float tx = 0, ty = 0, tz = 0;
+        float sx = 1, sy = 1, sz = 1;
+        Quaternionf q = new Quaternionf();
+
+        if (nbt.contains("transformation", 10)) {
+            CompoundTag tr = nbt.getCompound("transformation");
+            ListTag trList = tr.getList("translation", 5);
+            if (trList.size() == 3) {
+                tx = trList.getFloat(0); ty = trList.getFloat(1); tz = trList.getFloat(2);
+            }
+            ListTag scList = tr.getList("scale", 5);
+            if (scList.size() == 3) {
+                sx = scList.getFloat(0); sy = scList.getFloat(1); sz = scList.getFloat(2);
+            }
+            ListTag lrList = tr.getList("left_rotation", 5);
+            if (lrList.size() == 4) {
+                q.set(lrList.getFloat(0), lrList.getFloat(1), lrList.getFloat(2), lrList.getFloat(3));
+            }
+        }
+
+        sx = Math.max(0.1f, Math.min(16.0f, sx + addSx));
+        sy = Math.max(0.1f, Math.min(16.0f, sy + addSy));
+        sz = Math.max(0.1f, Math.min(16.0f, sz + addSz));
+
+        if (addRxDeg != 0 || addRyDeg != 0 || addRzDeg != 0) {
+            Quaternionf delta = new Quaternionf().rotateXYZ(
+                    (float) Math.toRadians(addRxDeg),
+                    (float) Math.toRadians(addRyDeg),
+                    (float) Math.toRadians(addRzDeg)
+            );
+            q.premul(delta).normalize();
+        }
+
+        CompoundTag newTr = new CompoundTag();
+        newTr.put("translation", floatList(tx, ty, tz));
+        newTr.put("scale", floatList(sx, sy, sz));
+        newTr.put("left_rotation", floatList(q.x, q.y, q.z, q.w));
+        newTr.put("right_rotation", floatList(0f, 0f, 0f, 1f));
+        nbt.put("transformation", newTr);
+        nbt.putInt("interpolation_duration", 2);
+        nbt.putInt("start_interpolation", 0);
+        disp.load(nbt);
+    }
+
+    private static CompoundTag buildTransformTag(float tx, float ty, float tz,
+                                                 float sx, float sy, float sz,
+                                                 float rxDeg, float ryDeg, float rzDeg) {
+        Quaternionf q = new Quaternionf().rotateXYZ(
+                (float) Math.toRadians(rxDeg),
+                (float) Math.toRadians(ryDeg),
+                (float) Math.toRadians(rzDeg)
+        );
+        CompoundTag tr = new CompoundTag();
+        tr.put("translation", floatList(tx, ty, tz));
+        tr.put("scale", floatList(sx, sy, sz));
+        tr.put("left_rotation", floatList(q.x, q.y, q.z, q.w));
+        tr.put("right_rotation", floatList(0f, 0f, 0f, 1f));
+        return tr;
+    }
+
+    private static ListTag floatList(float... vals) {
+        ListTag list = new ListTag();
+        for (float v : vals) list.add(FloatTag.valueOf(v));
+        return list;
+    }
+
+    private static void applyTextStylingToNbt(CompoundTag nbt, String rawText, CompoundTag tag) {
+        int defaultColor = tag.contains("textColor") ? (tag.getInt("textColor") & 0xFFFFFF) : 0xFFFFFF;
+        boolean bold = tag.getBoolean("bold");
+        boolean italic = tag.getBoolean("italic");
+        boolean shadow = !tag.contains("shadow") || tag.getBoolean("shadow");
+        int bgMode = tag.getInt("bgMode");
+
+        Component comp = parseFormattedText(rawText, defaultColor, bold, italic);
+        nbt.putString("text", Component.Serializer.toJson(comp));
+        nbt.putBoolean("shadow", shadow);
+        if (bgMode == 0) {
+            nbt.putBoolean("default_background", true);
+            nbt.remove("background");
+        } else {
+            nbt.putBoolean("default_background", false);
+            int bgArgb = switch (bgMode) {
+                case 1 -> 0x00000000;
+                case 2 -> 0xCC141923;
+                case 3 -> 0xD0000000;
+                default -> 0x40000000;
+            };
+            nbt.putInt("background", bgArgb);
+        }
+    }
+
+    private static Component parseFormattedText(String raw, int defaultRgb, boolean defaultBold, boolean defaultItalic) {
+        Style baseStyle = Style.EMPTY
+                .withColor(TextColor.fromRgb(defaultRgb & 0xFFFFFF))
+                .withBold(defaultBold)
+                .withItalic(defaultItalic);
+        if (raw == null || raw.isEmpty()) {
+            return Component.literal("").withStyle(baseStyle);
+        }
+        MutableComponent root = Component.empty();
+        Style cur = baseStyle;
+        StringBuilder buf = new StringBuilder();
+        int len = raw.length();
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if ((c == '&' || c == '§') && i + 1 < len) {
+                char next = raw.charAt(i + 1);
+                if (next == '#' && i + 7 < len) {
+                    String hex = raw.substring(i + 2, i + 8);
+                    try {
+                        int rgb = Integer.parseInt(hex, 16);
+                        if (!buf.isEmpty()) {
+                            root.append(Component.literal(buf.toString()).withStyle(cur));
+                            buf.setLength(0);
+                        }
+                        cur = cur.withColor(TextColor.fromRgb(rgb & 0xFFFFFF));
+                        i += 7;
+                        continue;
+                    } catch (NumberFormatException ignored) {}
+                }
+                ChatFormatting cf = ChatFormatting.getByCode(Character.toLowerCase(next));
+                if (cf != null) {
+                    if (!buf.isEmpty()) {
+                        root.append(Component.literal(buf.toString()).withStyle(cur));
+                        buf.setLength(0);
+                    }
+                    if (cf == ChatFormatting.RESET) {
+                        cur = baseStyle;
+                    } else if (cf == ChatFormatting.BOLD) {
+                        cur = cur.withBold(true);
+                    } else if (cf == ChatFormatting.ITALIC) {
+                        cur = cur.withItalic(true);
+                    } else if (cf == ChatFormatting.UNDERLINE) {
+                        cur = cur.withUnderlined(true);
+                    } else if (cf == ChatFormatting.STRIKETHROUGH) {
+                        cur = cur.withStrikethrough(true);
+                    } else if (cf.isColor()) {
+                        cur = cur.withColor(cf);
+                    }
+                    i++;
+                    continue;
+                }
+            }
+            buf.append(c);
+        }
+        if (!buf.isEmpty()) {
+            root.append(Component.literal(buf.toString()).withStyle(cur));
+        }
+        return root;
+    }
+}

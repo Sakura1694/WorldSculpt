@@ -1,0 +1,1367 @@
+package com.worldsculpt.client;
+
+import com.worldsculpt.client.gui.BlockAttributeScreen;
+import com.worldsculpt.client.gui.BlueprintConfirmScreen;
+import com.worldsculpt.client.gui.WorldSculptScreen;
+import com.worldsculpt.common.GeometryParams;
+import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.SculptNetwork;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
+import net.minecraftforge.client.event.InputEvent;
+import net.minecraftforge.client.event.RenderBlockScreenEffectEvent;
+import net.minecraftforge.client.event.RenderGuiOverlayEvent;
+import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.living.LivingEvent;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.util.ObfuscationReflectionHelper;
+import net.minecraftforge.registries.ForgeRegistries;
+import org.lwjgl.glfw.GLFW;
+
+import java.lang.reflect.Field;
+
+public final class ClientInit {
+    private ClientInit() {}
+
+    public static void init(IEventBus modEventBus) {
+        PaletteStorage.load();
+        modEventBus.addListener(SculptKeybinds::register);
+        MinecraftForge.EVENT_BUS.register(new ClientEvents());
+    }
+
+    public static class ClientEvents {
+        private static final Field RIGHT_CLICK_DELAY_FIELD = resolveRightClickDelayField();
+        private long lastBrushTickMs = 0L;
+        private long bulldozerHoldStartMs = 0L;
+        private long lastBulldozerBreakMs = 0L;
+
+        private static Field resolveRightClickDelayField() {
+            try {
+                return ObfuscationReflectionHelper.findField(Minecraft.class, "f_91011_");
+            } catch (Throwable ignored) {
+                try {
+                    Field f = Minecraft.class.getDeclaredField("rightClickDelay");
+                    f.setAccessible(true);
+                    return f;
+                } catch (Throwable ignored2) {
+                    return null;
+                }
+            }
+        }
+
+        @SubscribeEvent
+        public void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
+            ClientState.get().resetOnDisconnect();
+            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_SYNC));
+        }
+
+        @SubscribeEvent
+        public void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+            ClientState.get().resetOnDisconnect();
+        }
+
+        /**
+         * Client-side NoClip fix: runs inside LivingEntity.tick() AFTER Player.tick() clears noPhysics
+         * and BEFORE LocalPlayer.aiStep() / moveTowardsClosestSpace() / Entity.move()!
+         */
+        @SubscribeEvent
+        public void onLivingTick(LivingEvent.LivingTickEvent event) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || event.getEntity() != mc.player) return;
+            ClientState state = ClientState.get();
+            if (state.caps.noClip && (mc.player.isCreative() || mc.player.isSpectator()) && mc.player.getAbilities().flying) {
+                mc.player.noPhysics = true;
+                mc.player.setOnGround(false);
+            }
+        }
+
+        /** Prevents dark block suffocation overlay from blinding the player when NoClip flying inside walls! */
+        @SubscribeEvent
+        public void onBlockOverlay(RenderBlockScreenEffectEvent event) {
+            if (event.getOverlayType() != RenderBlockScreenEffectEvent.OverlayType.BLOCK) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null) return;
+            ClientState state = ClientState.get();
+            if (state.caps.noClip && mc.player.getAbilities().flying) {
+                event.setCanceled(true);
+            }
+        }
+
+        // ==================== CTRL + LETTER SHORTCUTS (C/X/V/Z/Y/D) — OPTION A PRIORITY ====================
+
+        @SubscribeEvent
+        public void onKeyInput(InputEvent.Key event) {
+            if (event.getAction() != GLFW.GLFW_PRESS) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || mc.screen != null) return;
+            if (!Screen.hasControlDown()) return;
+
+            ClientState state = ClientState.get();
+            switch (event.getKey()) {
+                case GLFW.GLFW_KEY_C -> {
+                    if (state.hasSelectedDisplays()) {
+                        sendDisplayGroupOp(state, "copy");
+                    } else if (state.hasSelection) {
+                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.COPY));
+                    } else {
+                        state.showToast("请先框选区域或选中展示实体再按 Ctrl+C 复制", true);
+                    }
+                }
+                case GLFW.GLFW_KEY_X -> {
+                    if (state.hasSelectedDisplays()) {
+                        sendDisplayGroupOp(state, "cut");
+                    } else if (state.hasSelection) {
+                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PREPARE_MOVE));
+                    } else {
+                        state.showToast("请先框选区域或选中展示实体再按 Ctrl+X 剪切移动", true);
+                    }
+                }
+                case GLFW.GLFW_KEY_V -> {
+                    if (state.displayPreviewActive) {
+                        performDisplayPaste(state);
+                    } else if (state.toolMode == ClientState.ToolMode.BLUEPRINT && state.clipboardPreview != null && state.clipboardPreview.hasData) {
+                        performBlueprintPaste(state);
+                    } else if (state.clipboardPreview != null && state.clipboardPreview.hasData) {
+                        state.toolMode = ClientState.ToolMode.BLUEPRINT;
+                        state.showToast("已进入蓝图预览（右键或再按 Ctrl+V 粘贴）", false);
+                    } else {
+                        state.showToast("剪贴板为空，请先 Ctrl+C 复制或加载蓝图", true);
+                    }
+                }
+                case GLFW.GLFW_KEY_Z -> {
+                    if (Screen.hasShiftDown()) {
+                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REDO));
+                    } else {
+                        triggerSmartUndo(state);
+                    }
+                }
+                case GLFW.GLFW_KEY_Y -> {
+                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REDO));
+                }
+                case GLFW.GLFW_KEY_D -> {
+                    performSmartDeselect(state);
+                }
+                default -> {}
+            }
+        }
+
+        private void performSmartDeselect(ClientState state) {
+            if (state.displayPreviewActive) {
+                state.clearDisplayPreview();
+                state.showToast("已退出展示实体复制/移动预览", false);
+            } else if (state.hasSelectedDisplays()) {
+                state.clearSelectedDisplays();
+                state.showToast("已取消选中全部展示实体", false);
+            } else if (state.hasSelection || state.pos1 != null) {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.DESELECT));
+            }
+        }
+
+        private void sendDisplayGroupOp(ClientState state, String op) {
+            CompoundTag t = new CompoundTag();
+            t.putString("op", op);
+            t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+        }
+
+        private void performDisplayPaste(ClientState state) {
+            if (!state.displayPreviewActive) return;
+            Vec3 target = state.getCurrentDisplayPreviewTarget();
+            CompoundTag t = new CompoundTag();
+            t.putString("op", "paste");
+            t.putDouble("x", target.x);
+            t.putDouble("y", target.y);
+            t.putDouble("z", target.z);
+            t.putFloat("rotYDeg", state.displayPreviewRotYDeg);
+            t.putBoolean("flipX", state.displayPreviewFlipX);
+            t.putBoolean("flipZ", state.displayPreviewFlipZ);
+            t.putBoolean("isCut", state.displayPreviewIsCut);
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+            if (state.displayPreviewIsCut) {
+                state.clearDisplayPreview();
+            }
+        }
+
+        private void nudgeSelectedDisplays(ClientState state, double dx, double dy, double dz, String dirLabel) {
+            if (!state.hasSelectedDisplays()) return;
+            CompoundTag t = new CompoundTag();
+            t.putString("op", "modify");
+            t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+            t.putString("sub", "move");
+            t.putDouble("dx", dx);
+            t.putDouble("dy", dy);
+            t.putDouble("dz", dz);
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+            state.showToast("微移实体 (" + state.selectedDisplayIds.size() + "个) " + dirLabel + " " + state.displayMoveStep + "格", false);
+        }
+
+        private void triggerSmartUndo(ClientState state) {
+            if (state.toolMode == ClientState.ToolMode.SELECTION
+                    && state.canUndoSelPoint
+                    && (state.selectionShape == 1 || state.selectionShape == 2 || state.selectionShape == 5)) {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SELECT_UNDO_POINT));
+            } else {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.UNDO));
+            }
+        }
+
+        @SubscribeEvent
+        public void onClientTick(TickEvent.ClientTickEvent event) {
+            if (event.phase != TickEvent.Phase.END) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null) return;
+            ClientState state = ClientState.get();
+
+            // Live crosshair hover highlight detection for Display Entities!
+            if (mc.screen == null) {
+                Display hovered = ClientState.raytraceDisplayEntity(24.0);
+                state.hoveredDisplayEntityId = hovered != null ? hovered.getId() : -1;
+            } else {
+                state.hoveredDisplayEntityId = -1;
+            }
+            if (state.hasSelectedDisplays()) {
+                state.selectedDisplayIds.removeIf(id -> {
+                    Entity ent = mc.level.getEntity(id);
+                    return !(ent instanceof Display) || ent.isRemoved();
+                });
+            }
+
+            // Keep NoClip state clean when exiting flight or toggling off
+            boolean shouldNoClip = state.caps.noClip && (mc.player.isCreative() || mc.player.isSpectator()) && mc.player.getAbilities().flying;
+            if (shouldNoClip) {
+                mc.player.noPhysics = true;
+                mc.player.setOnGround(false);
+            } else if (!mc.player.isSpectator() && mc.player.noPhysics) {
+                mc.player.noPhysics = false;
+            }
+
+            // Fast Place
+            if (state.caps.fastPlace && RIGHT_CLICK_DELAY_FIELD != null) {
+                try {
+                    if (RIGHT_CLICK_DELAY_FIELD.getInt(mc) > 0) RIGHT_CLICK_DELAY_FIELD.setInt(mc, 0);
+                } catch (Throwable ignored) {}
+            }
+
+            // Continuous Left-Click Hold Paint in BRUSH / SHATTER mode!
+            if (state.toolMode == ClientState.ToolMode.BRUSH && mc.screen == null && mc.options.keyAttack.isDown()) {
+                long now = System.currentTimeMillis();
+                if (now - lastBrushTickMs >= 135L) {
+                    applyActiveBrushAtAim(state, false);
+                }
+            }
+
+            // Bulldozer continuous fast-break after 350ms hold warmup
+            if (state.caps.bulldozer && mc.screen == null && state.toolMode == ClientState.ToolMode.NORMAL
+                    && !state.displayPreviewActive && mc.options.keyAttack.isDown()) {
+                long now = System.currentTimeMillis();
+                if (bulldozerHoldStartMs == 0L) bulldozerHoldStartMs = now;
+                if (now - bulldozerHoldStartMs > 350L && now - lastBulldozerBreakMs > 55L) {
+                    double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
+                    BlockHitResult hit = ClientState.raytraceBlock(reach);
+                    if (hit != null) {
+                        lastBulldozerBreakMs = now;
+                        CompoundTag t = new CompoundTag();
+                        t.putString("op", "bulldozer");
+                        t.putLong("pos", hit.getBlockPos().asLong());
+                        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    }
+                }
+            } else {
+                bulldozerHoldStartMs = 0L;
+            }
+
+            // Open/Close GUI keybind
+            while (SculptKeybinds.OPEN_GUI.consumeClick()) {
+                if (mc.screen instanceof WorldSculptScreen) {
+                    mc.setScreen(null);
+                } else if (mc.screen == null) {
+                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_SYNC));
+                    if (state.hasSelection) {
+                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION));
+                    }
+                    mc.setScreen(new WorldSculptScreen());
+                }
+            }
+
+            if (mc.screen != null) return;
+
+            while (SculptKeybinds.UNDO.consumeClick()) {
+                triggerSmartUndo(state);
+            }
+            while (SculptKeybinds.REDO.consumeClick()) {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REDO));
+            }
+            while (SculptKeybinds.SELECT_DISPLAY_ENTITY.consumeClick()) {
+                Display hit = ClientState.raytraceDisplayEntity(24.0);
+                if (hit != null) {
+                    int id = hit.getId();
+                    if (Screen.hasShiftDown()) {
+                        if (state.selectedDisplayIds.contains(id)) {
+                            state.selectedDisplayIds.remove(id);
+                            state.showToast("已取消勾选 " + ClientState.getDisplayShortName(hit)
+                                    + "（当前共 " + state.selectedDisplayIds.size() + " 个）", false);
+                        } else {
+                            state.selectedDisplayIds.add(id);
+                            state.showToast("多选加入 " + ClientState.getDisplayShortName(hit)
+                                    + "（当前共 " + state.selectedDisplayIds.size() + " 个）", false);
+                        }
+                    } else {
+                        state.selectedDisplayIds.clear();
+                        state.selectedDisplayIds.add(id);
+                        state.showToast("已选中 " + ClientState.getDisplayShortName(hit)
+                                + "（Ctrl+C/X 复移 | Alt+方向微移 | Ctrl+D取消）", false);
+                    }
+                } else {
+                    if (state.displayPreviewActive) {
+                        state.clearDisplayPreview();
+                        state.showToast("已退出实体复制/移动预览", false);
+                    } else if (state.hasSelectedDisplays()) {
+                        state.clearSelectedDisplays();
+                        state.showToast("对准空气：已取消选中全部展示实体", false);
+                    } else {
+                        state.showToast("准星未对准展示实体（对准实体会亮绿框提示）", true);
+                    }
+                }
+            }
+            while (SculptKeybinds.MODE_SELECT.consumeClick()) {
+                if (SculptKeybinds.isBoundToMiddleMouse(SculptKeybinds.MODE_SELECT)
+                        && (Screen.hasShiftDown() || Screen.hasControlDown())) {
+                    continue;
+                }
+                if (state.toolMode == ClientState.ToolMode.SELECTION) {
+                    state.toolMode = ClientState.ToolMode.NORMAL;
+                    state.showToast("已退出选区模式（恢复常规建造）", false);
+                } else {
+                    state.toolMode = ClientState.ToolMode.SELECTION;
+                    if (state.selectionShape == 5) {
+                        state.showToast("进入【魔棒选区】左键增选 / 右键减选 / Shift+左或右单格微调", false);
+                    } else {
+                        state.showToast("进入【选区模式】左键点1 / 右键点2（Ctrl+C/X/V 快捷操作）", false);
+                    }
+                }
+            }
+            while (SculptKeybinds.MODE_BLUEPRINT.consumeClick()) {
+                if (state.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                    state.toolMode = ClientState.ToolMode.NORMAL;
+                    state.showToast("已退出蓝图预览模式", false);
+                } else if ((state.clipboardPreview != null && state.clipboardPreview.hasData) || state.randomStampActive) {
+                    state.toolMode = ClientState.ToolMode.BLUEPRINT;
+                    String rotHint = buildRotKeyPair();
+                    state.showToast("进入【蓝图预览】右键粘贴 / 左键锁定" + (rotHint.isEmpty() ? "" : " / " + rotHint + "旋转"), false);
+                } else {
+                    state.showToast("剪贴板为空，请按 Ctrl+C 复制选区或按 " + SculptKeybinds.shortNameOr(SculptKeybinds.OPEN_GUI, "面板键") + " 加载蓝图", true);
+                }
+            }
+            while (SculptKeybinds.MODE_BRUSH.consumeClick()) {
+                if (state.toolMode == ClientState.ToolMode.BRUSH) {
+                    state.toolMode = ClientState.ToolMode.NORMAL;
+                    state.showToast("已退出笔刷模式", false);
+                } else {
+                    state.toolMode = ClientState.ToolMode.BRUSH;
+                    state.showToast("进入【笔刷模式】左键涂刷 / 右键撤销 / Shift+滚轮调半径", false);
+                }
+            }
+            while (SculptKeybinds.MODE_GEOMETRY.consumeClick()) {
+                if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                    state.toolMode = ClientState.ToolMode.NORMAL;
+                    state.showToast("已退出立体预览模式", false);
+                } else {
+                    state.toolMode = ClientState.ToolMode.LIVE_PREVIEW;
+                    if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY
+                            && state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                        state.geoLocked = false;
+                        state.markLiveDirty();
+                        state.showToast("进入【曲线/桥】左键定起点 → 移动准星预览 → 右键生成", false);
+                    } else {
+                        state.markLiveDirty();
+                        state.showToast("进入【" + state.liveSubMode.label + "】右键生成 / 左键锁定", false);
+                    }
+                }
+            }
+            while (SculptKeybinds.TOGGLE_REPLACE.consumeClick()) {
+                state.caps.replaceMode = !state.caps.replaceMode;
+                state.pushCapabilitiesToServer(state.caps.replaceMode ? "已开启【替换模式】右键方块直接替换" : "已关闭替换模式");
+            }
+            while (SculptKeybinds.TOGGLE_NOCLIP.consumeClick()) {
+                state.caps.noClip = !state.caps.noClip;
+                state.pushCapabilitiesToServer(state.caps.noClip ? "已开启【穿块飞行】(飞行时可穿墙)" : "已关闭穿块飞行");
+            }
+            while (SculptKeybinds.PREVIEW_ROT_CCW.consumeClick()) {
+                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                    Vec3 right = getHorizontalRight(mc.player.getYRot());
+                    nudgeSelectedDisplays(state, -right.x * state.displayMoveStep, 0, -right.z * state.displayMoveStep, "向左");
+                } else if (state.displayPreviewActive && Screen.hasShiftDown()) {
+                    state.displayPreviewFlipX = !state.displayPreviewFlipX;
+                    state.showToast("实体预览 X 轴镜像: " + (state.displayPreviewFlipX ? "开启" : "关闭"), false);
+                } else if (state.toolMode == ClientState.ToolMode.BLUEPRINT && Screen.hasShiftDown()) {
+                    toggleBlueprintFlip(state, true);
+                } else {
+                    rotateActivePreview(state, -1);
+                }
+            }
+            while (SculptKeybinds.PREVIEW_ROT_CW.consumeClick()) {
+                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                    Vec3 right = getHorizontalRight(mc.player.getYRot());
+                    nudgeSelectedDisplays(state, right.x * state.displayMoveStep, 0, right.z * state.displayMoveStep, "向右");
+                } else if (state.displayPreviewActive && Screen.hasShiftDown()) {
+                    state.displayPreviewFlipZ = !state.displayPreviewFlipZ;
+                    state.showToast("实体预览 Z 轴镜像: " + (state.displayPreviewFlipZ ? "开启" : "关闭"), false);
+                } else if (state.toolMode == ClientState.ToolMode.BLUEPRINT && Screen.hasShiftDown()) {
+                    toggleBlueprintFlip(state, false);
+                } else {
+                    rotateActivePreview(state, 1);
+                }
+            }
+            while (SculptKeybinds.PREVIEW_FLIP_X.consumeClick()) {
+                if (state.displayPreviewActive) {
+                    state.displayPreviewFlipX = !state.displayPreviewFlipX;
+                    state.showToast("实体预览 X 轴镜像: " + (state.displayPreviewFlipX ? "开启" : "关闭"), false);
+                } else {
+                    toggleBlueprintFlip(state, true);
+                }
+            }
+            while (SculptKeybinds.PREVIEW_FLIP_Z.consumeClick()) {
+                if (state.displayPreviewActive) {
+                    state.displayPreviewFlipZ = !state.displayPreviewFlipZ;
+                    state.showToast("实体预览 Z 轴镜像: " + (state.displayPreviewFlipZ ? "开启" : "关闭"), false);
+                } else {
+                    toggleBlueprintFlip(state, false);
+                }
+            }
+            while (SculptKeybinds.PREVIEW_LOCK.consumeClick()) {
+                togglePreviewLock(state);
+            }
+            while (SculptKeybinds.VALUE_PLUS.consumeClick()) {
+                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                    nudgeSelectedDisplays(state, 0, state.displayMoveStep, 0, "向上");
+                } else {
+                    adjustNumericShortcut(state, 1);
+                }
+            }
+            while (SculptKeybinds.VALUE_MINUS.consumeClick()) {
+                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                    nudgeSelectedDisplays(state, 0, -state.displayMoveStep, 0, "向下");
+                } else {
+                    adjustNumericShortcut(state, -1);
+                }
+            }
+            while (SculptKeybinds.QUICK_FILL.consumeClick()) {
+                if (state.hasSelection) {
+                    SculptNetwork.sendToServer(C2SActionPacket.withPattern(
+                            C2SActionPacket.ActionType.FILL, state.buildPatternString()));
+                } else {
+                    state.showToast("请先框选区域再快捷填充", true);
+                }
+            }
+            while (SculptKeybinds.QUICK_CLEAR.consumeClick()) {
+                if (state.hasSelection) {
+                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.CLEAR));
+                } else {
+                    state.showToast("请先框选区域再快捷清空", true);
+                }
+            }
+            while (SculptKeybinds.DESELECT.consumeClick()) {
+                performSmartDeselect(state);
+            }
+            while (SculptKeybinds.EDIT_ATTRIBUTES.consumeClick()) {
+                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 16.0;
+                BlockHitResult hit = ClientState.raytraceBlock(reach);
+                if (hit != null || state.hasSelection) {
+                    if (state.hasSelection) {
+                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
+                    }
+                    mc.setScreen(new BlockAttributeScreen(hit != null ? hit.getBlockPos() : null, hit == null && state.hasSelection));
+                } else {
+                    state.showToast("请对准方块或先框选区域再编辑属性", true);
+                }
+            }
+            while (SculptKeybinds.TOGGLE_SYMMETRY.consumeClick()) {
+                state.caps.symmetryEnabled = !state.caps.symmetryEnabled;
+                if (state.caps.symmetryEnabled && state.caps.symmetryOrigin.equals(BlockPos.ZERO)) {
+                    BlockHitResult hit = ClientState.raytraceBlock(24.0);
+                    state.caps.symmetryOrigin = hit != null ? hit.getBlockPos() : mc.player.blockPosition();
+                }
+                state.pushCapabilitiesToServer(state.caps.symmetryEnabled ? "已开启【对称建造】" : "已关闭对称建造");
+            }
+            while (SculptKeybinds.SET_SYMMETRY_AXIS.consumeClick()) {
+                BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                BlockPos target = hit != null ? hit.getBlockPos() : mc.player.blockPosition();
+                state.caps.symmetryOrigin = target;
+                state.caps.symmetryEnabled = true;
+                state.pushCapabilitiesToServer("对称轴已设到 (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ") 并开启对称");
+            }
+        }
+
+        private static Vec3 getHorizontalForward(float yRotDeg) {
+            double rad = Math.toRadians(yRotDeg);
+            return new Vec3(-Math.sin(rad), 0, Math.cos(rad)).normalize();
+        }
+
+        private static Vec3 getHorizontalRight(float yRotDeg) {
+            double rad = Math.toRadians(yRotDeg);
+            return new Vec3(-Math.cos(rad), 0, -Math.sin(rad)).normalize();
+        }
+
+        private void toggleBlueprintFlip(ClientState state, boolean isX) {
+            if (state.toolMode != ClientState.ToolMode.BLUEPRINT) return;
+            if (isX) {
+                state.pasteFlipX = !state.pasteFlipX;
+                state.markBlueprintDirty();
+                state.showToast("蓝图 X 轴镜像: " + (state.pasteFlipX ? "开启" : "关闭"), false);
+            } else {
+                state.pasteFlipZ = !state.pasteFlipZ;
+                state.markBlueprintDirty();
+                state.showToast("蓝图 Z 轴镜像: " + (state.pasteFlipZ ? "开启" : "关闭"), false);
+            }
+        }
+
+        private void rotateActivePreview(ClientState state, int deltaStep) {
+            if (state.displayPreviewActive) {
+                state.displayPreviewRotYDeg = (state.displayPreviewRotYDeg + deltaStep * state.displayRotStep) % 360f;
+                state.showToast("实体预览旋转: " + (int) state.displayPreviewRotYDeg + "°", false);
+                return;
+            }
+            if (state.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                state.pasteRotY = Math.floorMod(state.pasteRotY + deltaStep, 4);
+                state.markBlueprintDirty();
+                state.showToast("蓝图旋转: " + (state.pasteRotY * 90) + "°", false);
+            } else if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY) {
+                    state.geoParams.rotationDeg = Math.floorMod(state.geoParams.rotationDeg + deltaStep * 15, 360);
+                    state.markLiveDirty();
+                    state.showToast("几何旋转角: " + state.geoParams.rotationDeg + "°", false);
+                } else if (state.liveSubMode == ClientState.LiveSubMode.DEFORM) {
+                    state.deformParams.degrees = Math.max(-360, Math.min(360, state.deformParams.degrees + deltaStep * 15));
+                    state.markLiveDirty();
+                    state.showToast("变形角度: " + (int) state.deformParams.degrees + "°", false);
+                } else if (state.liveSubMode == ClientState.LiveSubMode.ROTATE_COPIES) {
+                    state.deformParams.copyCount = Math.max(2, Math.min(36, state.deformParams.copyCount + deltaStep));
+                    state.markLiveDirty();
+                    state.showToast("旋转阵列份数: " + state.deformParams.copyCount, false);
+                }
+            } else if (state.hasSelectedDisplays()) {
+                float deg = deltaStep * state.displayRotStep;
+                CompoundTag t = new CompoundTag();
+                t.putString("op", "modify");
+                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+                t.putString("sub", "rotate");
+                t.putFloat("rx", 0f); t.putFloat("ry", deg); t.putFloat("rz", 0f);
+                t.putBoolean("orbit", state.displayOrbitRotate);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+                state.showToast("旋转 " + state.selectedDisplayIds.size() + " 个实体 " + (deg > 0 ? "+" : "") + (int) deg + "°", false);
+            }
+        }
+
+        private void togglePreviewLock(ClientState state) {
+            if (state.displayPreviewActive) {
+                if (state.displayPreviewLocked) {
+                    state.displayPreviewLocked = false;
+                    state.showToast("已解锁实体落位预览", false);
+                } else {
+                    state.lockedDisplayPreviewTarget = state.getCurrentDisplayPreviewTarget().subtract(0, state.displayPreviewOffsetY, 0);
+                    state.displayPreviewLocked = true;
+                    state.showToast("已锁定实体落位位置，可走近检查再右键确认", false);
+                }
+                return;
+            }
+            if (state.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                if (state.pasteLocked) {
+                    state.pasteLocked = false;
+                    state.lockedPasteTarget = null;
+                    state.showToast("已解锁蓝图位置（跟随准星）", false);
+                } else {
+                    state.lockedPasteTarget = state.getCurrentPasteTarget().subtract(state.pasteOffset);
+                    state.pasteLocked = true;
+                    state.showToast("已锁定蓝图位置，可走近检查", false);
+                }
+            } else if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY) {
+                    if (state.geoLocked) {
+                        state.geoLocked = false;
+                        state.showToast("已解锁几何锚点", false);
+                    } else {
+                        state.geoLockedOrigin = state.getCurrentGeoOrigin();
+                        state.geoLocked = true;
+                        state.showToast("已锁定几何锚点，可自由调参数预览", false);
+                    }
+                } else if (state.liveSubMode == ClientState.LiveSubMode.ROTATE_COPIES) {
+                    state.rotatePivotLocked = !state.rotatePivotLocked;
+                    if (state.rotatePivotLocked) {
+                        state.deformParams.pivotPos = state.getEffectiveRotatePivot();
+                        state.showToast("已锁定旋转中心点", false);
+                    } else {
+                        state.showToast("已解锁旋转中心点（跟随准星）", false);
+                    }
+                }
+            }
+        }
+
+        private void adjustNumericShortcut(ClientState state, int dir) {
+            if (state.toolMode == ClientState.ToolMode.BRUSH) {
+                state.brushRadius = Math.max(1, Math.min(24, state.brushRadius + dir));
+                state.showToast("笔刷半径: " + state.brushRadius + " 格", false);
+            } else {
+                state.caps.flightSpeedMult = Math.max(0.5f, Math.min(4.0f, Math.round((state.caps.flightSpeedMult + dir * 0.25f) * 100f) / 100f));
+                state.pushCapabilitiesToServer("飞行速度: " + Math.round(state.caps.flightSpeedMult * 100) + "%");
+            }
+        }
+
+        // ==================== CONTEXTUAL SHIFT / ALT + SCROLL WHEEL ====================
+
+        @SubscribeEvent
+        public void onMouseScroll(InputEvent.MouseScrollingEvent event) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || mc.screen != null) return;
+            ClientState state = ClientState.get();
+            int dir = event.getScrollDelta() > 0 ? 1 : -1;
+
+            // Alt + Scroll: forward / backward micro-nudge of selected Display Entities!
+            if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                event.setCanceled(true);
+                Vec3 fwd = getHorizontalForward(mc.player.getYRot());
+                nudgeSelectedDisplays(state, fwd.x * dir * state.displayMoveStep, 0, fwd.z * dir * state.displayMoveStep,
+                        dir > 0 ? "推远" : "拉近");
+                return;
+            }
+
+            if (!mc.player.isShiftKeyDown()) return;
+
+            if (state.displayPreviewActive) {
+                event.setCanceled(true);
+                state.displayPreviewOffsetY = Math.round((state.displayPreviewOffsetY + dir * state.displayMoveStep) * 100.0) / 100.0;
+                state.showToast("实体预览高度微调 Y: " + (state.displayPreviewOffsetY >= 0 ? "+" : "") + state.displayPreviewOffsetY, false);
+                return;
+            }
+
+            if (state.toolMode == ClientState.ToolMode.BRUSH) {
+                event.setCanceled(true);
+                state.brushRadius = Math.max(1, Math.min(24, state.brushRadius + dir));
+                state.showToast("笔刷半径: " + state.brushRadius + " 格", false);
+                return;
+            }
+
+            if (state.toolMode == ClientState.ToolMode.SELECTION && state.hasSelection) {
+                event.setCanceled(true);
+                CompoundTag t = new CompoundTag();
+                t.putInt("dir", -1);
+                t.putInt("amt", 1);
+                SculptNetwork.sendToServer(new C2SActionPacket(
+                        dir > 0 ? C2SActionPacket.ActionType.EXPAND : C2SActionPacket.ActionType.CONTRACT, t));
+                return;
+            }
+
+            if (state.toolMode == ClientState.ToolMode.BLUEPRINT && !state.randomStampActive) {
+                event.setCanceled(true);
+                state.pasteOffset = state.pasteOffset.offset(0, dir, 0);
+                state.showToast("蓝图高度微调 Y: " + (state.pasteOffset.getY() >= 0 ? "+" : "") + state.pasteOffset.getY(), false);
+                return;
+            }
+
+            if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                event.setCanceled(true);
+                switch (state.liveSubMode) {
+                    case STACK -> {
+                        state.stackCount = Math.max(1, Math.min(32, state.stackCount + dir));
+                        state.markLiveDirty();
+                        state.showToast("堆叠次数: " + state.stackCount, false);
+                    }
+                    case ROTATE_COPIES -> {
+                        state.deformParams.copyCount = Math.max(2, Math.min(36, state.deformParams.copyCount + dir));
+                        state.markLiveDirty();
+                        state.showToast("旋转副本份数: " + state.deformParams.copyCount, false);
+                    }
+                    case DEFORM -> {
+                        if (state.deformParams.mode == 2 || state.deformParams.mode == 4) {
+                            state.deformParams.factor = Math.max(-2.0, Math.min(2.5, Math.round((state.deformParams.factor + dir * 0.1) * 10.0) / 10.0));
+                            state.showToast("变形系数: " + state.deformParams.factor, false);
+                        } else {
+                            state.deformParams.degrees = Math.max(-360, Math.min(360, state.deformParams.degrees + dir * 15));
+                            state.showToast("变形角度: " + (int) state.deformParams.degrees + "°", false);
+                        }
+                        state.markLiveDirty();
+                    }
+                    case GEOMETRY -> {
+                        if (state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                            state.geoParams.curveArchHeight = Math.max(-48, Math.min(48, state.geoParams.curveArchHeight + dir));
+                            state.showToast("曲线拱高/垂度: " + state.geoParams.curveArchHeight, false);
+                        } else if (state.geoParams.shapeType == GeometryParams.SHAPE_TORUS) {
+                            if (state.geoScrollTarget == 1) {
+                                state.geoParams.torusMinorRadius = Math.max(1, Math.min(20, state.geoParams.torusMinorRadius + dir));
+                                state.showToast("圆环管径: " + state.geoParams.torusMinorRadius, false);
+                            } else {
+                                state.geoParams.torusMajorRadius = Math.max(2, Math.min(64, state.geoParams.torusMajorRadius + dir));
+                                state.showToast("圆环主半径: " + state.geoParams.torusMajorRadius, false);
+                            }
+                        } else if (state.geoScrollTarget == 1) {
+                            state.geoParams.height = Math.max(1, Math.min(96, state.geoParams.height + dir));
+                            state.showToast("几何高度: " + state.geoParams.height, false);
+                        } else if (state.geoScrollTarget == 2) {
+                            state.geoParams.curveArchHeight = Math.max(-48, Math.min(48, state.geoParams.curveArchHeight + dir));
+                            state.showToast("曲线拱高/垂度: " + state.geoParams.curveArchHeight, false);
+                        } else {
+                            state.geoParams.bottomRadiusX = Math.max(1, Math.min(64, state.geoParams.bottomRadiusX + dir));
+                            state.geoParams.bottomRadiusZ = Math.max(1, Math.min(64, state.geoParams.bottomRadiusZ + dir));
+                            state.showToast("几何底面半径: " + state.geoParams.bottomRadiusX, false);
+                        }
+                        state.markLiveDirty();
+                    }
+                    case EXTRUDE -> {
+                        state.extrudeDepth = Math.max(-24, Math.min(24, state.extrudeDepth + dir));
+                        if (state.extrudeDepth == 0) state.extrudeDepth = dir;
+                        state.markLiveDirty();
+                        state.showToast("面推拉深度: " + (state.extrudeDepth > 0 ? "+" : "") + state.extrudeDepth, false);
+                    }
+                }
+                return;
+            }
+
+            if (state.hasSelectedDisplays()) {
+                event.setCanceled(true);
+                float d = dir * 0.1f;
+                CompoundTag t = new CompoundTag();
+                t.putString("op", "modify");
+                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+                t.putString("sub", "scale");
+                t.putFloat("dsx", d); t.putFloat("dsy", d); t.putFloat("dsz", d);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+                state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+0.1" : "-0.1"), false);
+                return;
+            }
+
+            if (mc.player.isCreative() && mc.player.getAbilities().flying) {
+                event.setCanceled(true);
+                state.caps.flightSpeedMult = Math.max(0.5f, Math.min(4.0f,
+                        Math.round((state.caps.flightSpeedMult + dir * 0.25f) * 100f) / 100f));
+                state.pushCapabilitiesToServer("飞行速度: " + Math.round(state.caps.flightSpeedMult * 100) + "%");
+            }
+        }
+
+        // ==================== MOUSE INTERACTIONS ====================
+
+        @SubscribeEvent
+        public void onMouseButton(InputEvent.MouseButton.Pre event) {
+            if (event.getAction() != GLFW.GLFW_PRESS) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || mc.screen != null) return;
+            ClientState state = ClientState.get();
+
+            // Display Entity Copy / Cut-Move 3D Preview: Right-click = Paste/Commit, Left-click = Lock/Unlock!
+            if (state.displayPreviewActive) {
+                if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+                    event.setCanceled(true);
+                    performDisplayPaste(state);
+                    return;
+                }
+                if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+                    event.setCanceled(true);
+                    togglePreviewLock(state);
+                    return;
+                }
+            }
+
+            if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW
+                    && state.liveSubMode == ClientState.LiveSubMode.GEOMETRY
+                    && state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+                    event.setCanceled(true);
+                    state.geoLocked = false;
+                    state.geoCurveStart = state.getCurrentGeoOrigin();
+                    state.geoCurveHasStart = true;
+                    state.markLiveDirty();
+                    BlockPos p = state.geoCurveStart;
+                    state.showToast("已定曲线起点 (" + p.getX() + "," + p.getY() + "," + p.getZ() + ")，移准星预览→右键生成", false);
+                } else if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+                    event.setCanceled(true);
+                    state.geoLocked = false;
+                    executeLivePreviewAction(state);
+                }
+            }
+        }
+
+        @SubscribeEvent
+        public void onInteraction(InputEvent.InteractionKeyMappingTriggered event) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || mc.screen != null) return;
+            ClientState state = ClientState.get();
+
+            // Smart Middle-Click Eyedropper & Conflict Avoidance
+            if (event.isPickBlock()) {
+                boolean selectIsMid = SculptKeybinds.isBoundToMiddleMouse(SculptKeybinds.MODE_SELECT);
+                boolean shift = Screen.hasShiftDown();
+                boolean ctrl = Screen.hasControlDown();
+
+                if (shift || ctrl || (!selectIsMid && state.toolMode != ClientState.ToolMode.NORMAL)) {
+                    BlockHitResult hit = ClientState.raytraceBlock(64.0);
+                    if (hit != null) {
+                        Block block = mc.level.getBlockState(hit.getBlockPos()).getBlock();
+                        ResourceLocation id = ForgeRegistries.BLOCKS.getKey(block);
+                        if (id != null) {
+                            event.setCanceled(true);
+                            event.setSwingHand(false);
+                            boolean addToMix = selectIsMid ? ctrl : shift;
+                            if (addToMix) {
+                                state.addOrIncrementBlock(id.toString());
+                                state.showToast("加入混色: " + block.getName().getString() + " (" + state.activePattern.size() + "种)", false);
+                            } else {
+                                state.setSingleBlock(id.toString());
+                                state.showToast("吸取画材: " + block.getName().getString(), false);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if (selectIsMid) {
+                    event.setCanceled(true);
+                    event.setSwingHand(false);
+                    return;
+                }
+            }
+
+            // === MODE 1: SELECTION MODE ===
+            if (state.toolMode == ClientState.ToolMode.SELECTION) {
+                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 64.0;
+                if (event.isAttack() || event.isUseItem()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    BlockHitResult hit = ClientState.raytraceBlock(reach);
+                    BlockPos pos = hit != null ? hit.getBlockPos()
+                            : BlockPos.containing(mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(8.0)));
+
+                    CompoundTag t = new CompoundTag();
+                    t.putBoolean("primary", event.isAttack());
+                    t.putLong("pos", pos.asLong());
+                    if (state.selectionShape == 5) {
+                        // Magic Select v1.2.0: Left=Add(1), Right=Subtract(2), Shift=Single-block tweak!
+                        int magicOp = event.isUseItem() ? 2 : 1;
+                        t.putInt("magicOp", magicOp);
+                        t.putBoolean("magicSingleBlock", Screen.hasShiftDown());
+                        t.putInt("magicMode", state.magicMode);
+                        t.putInt("magicSelectType", state.magicSelectType);
+                        t.putInt("magicGap", state.magicGap);
+                        t.putInt("magicRangeXZ", state.magicRangeXZ);
+                        t.putInt("magicRangeY", state.magicRangeY);
+                        ListTag wl = new ListTag();
+                        for (PaletteStorage.WeightedBlock wb : state.activePattern) {
+                            wl.add(StringTag.valueOf(wb.blockId));
+                        }
+                        t.put("whitelist", wl);
+                    }
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SELECT_POINT, t));
+                    return;
+                }
+            }
+
+            // === MODE 2: BLUEPRINT / CUT-MOVE / RANDOM STAMP ===
+            if (state.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                if (event.isUseItem()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    if (state.randomStampActive) {
+                        BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                        if (hit != null) {
+                            CompoundTag t = new CompoundTag();
+                            ListTag names = new ListTag();
+                            for (String n : state.randomStampSelection) names.add(StringTag.valueOf(n));
+                            t.put("names", names);
+                            t.putBoolean("randomRot", state.randomStampRotate);
+                            t.putLong("pos", hit.getBlockPos().relative(hit.getDirection()).asLong());
+                            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_RANDOM_STAMP, t));
+                        }
+                        return;
+                    }
+                    performBlueprintPaste(state);
+                    return;
+                }
+                if (event.isAttack()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(false);
+                    togglePreviewLock(state);
+                    return;
+                }
+            }
+
+            // === MODE 3: TERRAIN BRUSHES & SHATTER TOOL (LEFT-CLICK PAINT, RIGHT-CLICK UNDO!) ===
+            if (state.toolMode == ClientState.ToolMode.BRUSH) {
+                if (event.isAttack()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    applyActiveBrushAtAim(state, true);
+                    return;
+                }
+                if (event.isUseItem()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.UNDO));
+                    return;
+                }
+            }
+
+            // === MODE 4: LIVE PREVIEW (GEOMETRY / CURVES / STACK / ROTATE COPIES / DEFORM / EXTRUDE) ===
+            if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY
+                        && state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                    // Already handled cleanly by onMouseButton (including mid-air empty-hand clicks)
+                    if (event.isAttack() || event.isUseItem()) {
+                        event.setCanceled(true);
+                        event.setSwingHand(false);
+                        return;
+                    }
+                }
+                if (event.isUseItem()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    executeLivePreviewAction(state);
+                    return;
+                }
+                if (event.isAttack()) {
+                    event.setCanceled(true);
+                    event.setSwingHand(false);
+                    togglePreviewLock(state);
+                    return;
+                }
+            }
+
+            // === NORMAL MODE: AXIOM-STYLE BUILDER CAPABILITIES ===
+            if (state.toolMode == ClientState.ToolMode.NORMAL && event.isUseItem()) {
+                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
+                BlockHitResult hit = ClientState.raytraceBlock(reach);
+                String fallback = state.activePattern.isEmpty() ? "" : state.activePattern.get(0).blockId;
+
+                if (state.caps.tinker && hit != null) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    if (mc.player.isShiftKeyDown()) {
+                        state.tinkerPropIndex++;
+                        state.showToast("切换微调属性槽 #" + (state.tinkerPropIndex + 1), false);
+                        return;
+                    }
+                    CompoundTag t = new CompoundTag();
+                    t.putString("op", "tinker");
+                    t.putLong("pos", hit.getBlockPos().asLong());
+                    t.putInt("propIdx", state.tinkerPropIndex);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    return;
+                }
+
+                if (state.caps.replaceMode && hit != null) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    CompoundTag t = new CompoundTag();
+                    t.putString("op", "replace");
+                    t.putLong("pos", hit.getBlockPos().asLong());
+                    t.putString("fallbackBlock", fallback);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    return;
+                }
+
+                if (state.caps.forcePlace && hit != null) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    CompoundTag t = new CompoundTag();
+                    t.putString("op", "force_place");
+                    t.putLong("pos", hit.getBlockPos().relative(hit.getDirection()).asLong());
+                    t.putString("fallbackBlock", fallback);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    return;
+                }
+
+                if (state.caps.angelPlacement && hit == null) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    Vec3 air = mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(4.0));
+                    CompoundTag t = new CompoundTag();
+                    t.putString("op", "angel_place");
+                    t.putLong("pos", BlockPos.containing(air).asLong());
+                    t.putString("fallbackBlock", fallback);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                }
+            }
+        }
+
+        private void applyActiveBrushAtAim(ClientState state, boolean showMissToast) {
+            long now = System.currentTimeMillis();
+            lastBrushTickMs = now;
+            BlockHitResult hit = ClientState.raytraceBlock(72.0);
+            if (hit == null) {
+                if (showMissToast) state.showToast("请将准星对准 72 格内的方块再涂刷", true);
+                return;
+            }
+            if (state.brushType == ClientState.BRUSH_SHATTER) {
+                CompoundTag t = new CompoundTag();
+                t.putLong("pos", hit.getBlockPos().asLong());
+                t.putInt("radius", state.brushRadius);
+                t.putInt("mask", state.brushMaskMode);
+                t.putBoolean("toSelection", false);
+                t.put("shatter", state.shatterParams.toTag());
+                t.putString("pattern", state.buildPatternString());
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SHATTER_APPLY, t));
+            } else {
+                CompoundTag t = new CompoundTag();
+                t.putLong("pos", hit.getBlockPos().asLong());
+                t.putInt("type", state.brushType);
+                t.putInt("radius", state.brushRadius);
+                t.putInt("mask", state.brushMaskMode);
+                t.putInt("strength", state.brushStrength);
+                t.putString("pattern", state.buildPatternString());
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BRUSH_APPLY, t));
+            }
+        }
+
+        private void performBlueprintPaste(ClientState state) {
+            if (state.clipboardPreview == null || !state.clipboardPreview.hasData) return;
+            boolean wasMove = state.isMovePreview;
+            BlockPos target = state.getCurrentPasteTarget();
+            BlockPos anchor = state.getCurrentAnchorLocal();
+            CompoundTag t = new CompoundTag();
+            t.putLong("pos", target.asLong());
+            t.putInt("rotY", state.pasteRotY);
+            t.putBoolean("flipX", state.pasteFlipX);
+            t.putBoolean("flipZ", state.pasteFlipZ);
+            t.putBoolean("ignoreAir", state.pasteIgnoreAir);
+            t.putBoolean("cutMove", wasMove);
+            t.putString("anchor", anchor.getX() + "," + anchor.getY() + "," + anchor.getZ());
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PASTE, t));
+            if (wasMove) {
+                state.clearClipboardPreview();
+            } else if (!state.blueprintAutoContinue) {
+                Minecraft.getInstance().setScreen(new BlueprintConfirmScreen());
+            }
+        }
+
+        private void executeLivePreviewAction(ClientState state) {
+            switch (state.liveSubMode) {
+                case GEOMETRY -> {
+                    if (state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE && !state.geoCurveHasStart) {
+                        state.geoCurveStart = state.getCurrentGeoOrigin();
+                        state.geoCurveHasStart = true;
+                        state.markLiveDirty();
+                        state.showToast("已设定曲线起点，请将准星移到终点再右键生成！", false);
+                        return;
+                    }
+                    if (state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                        state.geoParams.origin = state.geoCurveStart;
+                        state.geoParams.endPos = state.getCurrentGeoOrigin();
+                    } else {
+                        state.geoParams.origin = state.getCurrentGeoOrigin();
+                    }
+                    CompoundTag t = new CompoundTag();
+                    t.put("geo", state.geoParams.toTag());
+                    t.putString("pattern", state.buildPatternString());
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.GEOMETRY_APPLY, t));
+                }
+                case STACK -> {
+                    CompoundTag t = new CompoundTag();
+                    t.putInt("dir", state.stackDirOrdinal);
+                    t.putInt("count", state.stackCount);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.STACK, t));
+                }
+                case ROTATE_COPIES -> {
+                    state.deformParams.pivotPos = state.getEffectiveRotatePivot();
+                    CompoundTag t = new CompoundTag();
+                    t.put("deform", state.deformParams.toTag());
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.ROTATE_COPIES_APPLY, t));
+                }
+                case DEFORM -> {
+                    CompoundTag t = new CompoundTag();
+                    t.put("deform", state.deformParams.toTag());
+                    t.putBoolean("clearOriginal", state.deformClearOriginal);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DEFORM_APPLY, t));
+                }
+                case EXTRUDE -> {
+                    BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                    if (hit != null) {
+                        CompoundTag t = new CompoundTag();
+                        t.putLong("pos", hit.getBlockPos().asLong());
+                        t.putInt("face", hit.getDirection().get3DDataValue());
+                        t.putInt("depth", state.extrudeDepth);
+                        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.EXTRUDE_APPLY, t));
+                    }
+                }
+            }
+        }
+
+        // ==================== 3D LEVEL RENDER & DYNAMIC KEY-SYNCED HUD ====================
+
+        @SubscribeEvent
+        public void onRenderLevel(RenderLevelStageEvent event) {
+            WorldPreviewRenderer.render(event);
+        }
+
+        @SubscribeEvent
+        public void onRenderHud(RenderGuiOverlayEvent.Post event) {
+            if (event.getOverlay() != VanillaGuiOverlay.HOTBAR.type()) return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.screen != null || mc.options.hideGui) return;
+
+            ClientState state = ClientState.get();
+            boolean anyCapOn = state.caps.noClip || state.caps.angelPlacement || state.caps.fastPlace
+                    || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
+                    || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
+            boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
+                    || state.hasSelectedDisplays() || state.displayPreviewActive;
+            long now = System.currentTimeMillis();
+            boolean showToast = now < state.toastExpireMs && !state.toastMessage.isEmpty();
+            boolean showHoverPill = state.hoveredDisplayEntityId >= 0;
+            if (!showCard && !showToast && !showHoverPill) return;
+
+            GuiGraphics gg = event.getGuiGraphics();
+            Font font = mc.font;
+            int screenW = mc.getWindow().getGuiScaledWidth();
+            int screenH = mc.getWindow().getGuiScaledHeight();
+
+            // Crisp Crosshair-Adjacent Hover Pill so player ALWAYS knows crosshair is locked onto an interactive Display Entity!
+            if (showHoverPill) {
+                Entity he = mc.level.getEntity(state.hoveredDisplayEntityId);
+                if (he instanceof Display disp && !disp.isRemoved()) {
+                    boolean isSel = state.selectedDisplayIds.contains(disp.getId());
+                    String selK = SculptKeybinds.shortNameOr(SculptKeybinds.SELECT_DISPLAY_ENTITY, "实体选中键");
+                    String pill = isSel
+                            ? ("§e★ 已选中: " + ClientState.getDisplayShortName(disp) + " §7| §bShift+" + selK + "取消 §7| §aCtrl+C/X 复移")
+                            : ("§a● 可交互: " + ClientState.getDisplayShortName(disp) + " §7| §b按 " + selK + " 选中 §7/ §eShift多选");
+                    int pw = font.width(pill) + 12;
+                    int px = (screenW - pw) / 2;
+                    int py = screenH / 2 + 12;
+                    gg.fill(px, py, px + pw, py + 14, 0xCC101722);
+                    gg.renderOutline(px, py, pw, 14, isSel ? 0xFFFFD84D : 0xFF55FF88);
+                    gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
+                }
+            }
+
+            PaletteStorage.StorageData cfg = PaletteStorage.get();
+            if (showCard && cfg.hudVisible) {
+                int w = 252;
+                int h = 66;
+                float scale = Math.max(0.6f, Math.min(1.6f, cfg.hudScale));
+                int scaledW = Math.round(w * scale);
+                int scaledH = Math.round(h * scale);
+                int x, y;
+                if (cfg.hudUseCustomPos) {
+                    x = Math.round(cfg.hudRelX * screenW);
+                    y = Math.round(cfg.hudRelY * screenH);
+                } else {
+                    switch (cfg.hudPosition) {
+                        case 1 -> {
+                            x = screenW - scaledW - 10;
+                            boolean hasB = false, hasH = false;
+                            for (MobEffectInstance eff : mc.player.getActiveEffects()) {
+                                if (!eff.showIcon()) continue;
+                                if (eff.getEffect().isBeneficial()) hasB = true; else hasH = true;
+                            }
+                            y = hasH ? 56 : (hasB ? 32 : 10);
+                        }
+                        case 2 -> { x = screenW - scaledW - 10; y = screenH - scaledH - 10; }
+                        case 3 -> { x = 10; y = screenH - scaledH - 10; }
+                        default -> { x = Math.min(112, Math.max(8, screenW - scaledW - 8)); y = 8; }
+                    }
+                }
+                x = Math.max(2, Math.min(Math.max(2, screenW - scaledW - 2), x));
+                y = Math.max(2, Math.min(Math.max(2, screenH - scaledH - 2), y));
+
+                gg.pose().pushPose();
+                gg.pose().translate(x, y, 0);
+                gg.pose().scale(scale, scale, 1.0f);
+
+                int alphaByte = Math.round(Math.max(0f, Math.min(1f, cfg.hudAlpha)) * 255f) & 0xFF;
+                int bgColor = (alphaByte << 24) | 0x121722;
+                gg.fill(0, 0, w, h, bgColor);
+                int accent = state.displayPreviewActive ? 0xFFFFB84D
+                        : (state.hasSelectedDisplays() ? 0xFFFFD84D : state.toolMode.accentColor);
+                gg.fill(0, 0, 3, h, accent);
+                if (alphaByte > 20) {
+                    gg.renderOutline(0, 0, w, h, 0x66FFFFFF);
+                }
+
+                gg.drawString(font, "塑界工坊", 9, 6, 0xFFE8F1FF, false);
+                String modeLabel;
+                if (state.displayPreviewActive) {
+                    modeLabel = state.displayPreviewIsCut ? "[实体移动预览]" : "[实体粘贴预览]";
+                } else if (state.hasSelectedDisplays()) {
+                    modeLabel = "[已选 " + state.selectedDisplayIds.size() + " 实体]";
+                } else if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                    modeLabel = "[" + state.liveSubMode.label + "]";
+                } else if (state.isMovePreview && state.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                    modeLabel = "[移动预览]";
+                } else {
+                    modeLabel = "[" + state.toolMode.label + "]";
+                }
+                gg.drawString(font, modeLabel, w - font.width(modeLabel) - 8, 6, accent, false);
+
+                String infoLine = buildHudInfoLine(state);
+                gg.drawString(font, font.plainSubstrByWidth(infoLine, w - 16), 9, 20, 0xFFC5D2E3, false);
+
+                int iconX = 8;
+                int maxIcons = Math.min(2, state.activePattern.size());
+                for (int i = 0; i < maxIcons; i++) {
+                    Block b = ClientState.getBlockById(state.activePattern.get(i).blockId);
+                    ItemStack stack = new ItemStack(b.asItem());
+                    if (!stack.isEmpty()) {
+                        gg.renderItem(stack, iconX, 32);
+                        iconX += 16;
+                    }
+                }
+                String capBadges = buildActiveCapBadges(state);
+                String row3 = state.getActivePatternLabel() + (capBadges.isEmpty() ? "" : " | §a" + capBadges);
+                gg.drawString(font, font.plainSubstrByWidth(row3, w - iconX - 10), iconX + 3, 36, 0xFFFFFFFF, false);
+
+                String hint = buildHudHintLine(state);
+                gg.drawString(font, font.plainSubstrByWidth(hint, w - 14), 9, 52, 0xFF8EA4C0, false);
+                gg.pose().popPose();
+            }
+
+            if (showToast) {
+                int tw = font.width(state.toastMessage) + 20;
+                int tx = (screenW - tw) / 2;
+                int ty = screenH - 72;
+                int bg = state.toastIsError ? 0xD44A1414 : 0xD4122A22;
+                int border = state.toastIsError ? 0xFFFF5E5E : 0xFF42E68A;
+                gg.fill(tx, ty, tx + tw, ty + 18, bg);
+                gg.renderOutline(tx, ty, tw, 18, border);
+                gg.drawCenteredString(font, state.toastMessage, screenW / 2, ty + 5, 0xFFFFFFFF);
+            }
+        }
+
+        private String buildRotKeyPair() {
+            String ccw = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_ROT_CCW);
+            String cw = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_ROT_CW);
+            if (!ccw.isEmpty() && !cw.isEmpty()) return ccw + "/" + cw;
+            if (!ccw.isEmpty()) return ccw;
+            return cw;
+        }
+
+        private String buildHudInfoLine(ClientState s) {
+            if (s.displayPreviewActive) {
+                return (s.displayPreviewIsCut ? "剪切移动 " : "复制粘贴 ") + s.displayPreviewBoxes.size()
+                        + " 个实体 | 转" + (int) s.displayPreviewRotYDeg + "°"
+                        + (s.displayPreviewFlipX ? " X镜" : "") + (s.displayPreviewFlipZ ? " Z镜" : "")
+                        + (s.displayPreviewLocked ? " [锁]" : "");
+            }
+            if (s.hasSelectedDisplays()) {
+                return "已选中 " + s.selectedDisplayIds.size() + " 个展示实体 | 步长:" + s.displayMoveStep
+                        + " | " + (s.displayOrbitRotate ? "公转" : "自转") + (int) s.displayRotStep + "°";
+            }
+            if (s.toolMode == ClientState.ToolMode.BLUEPRINT) {
+                if (s.randomStampActive) return "随机盖章: 已选 " + s.randomStampSelection.size() + " 个蓝图";
+                if (s.clipboardPreview != null) {
+                    String mirror = (s.pasteFlipX ? " X镜" : "") + (s.pasteFlipZ ? " Z镜" : "");
+                    return (s.isMovePreview ? "移动 " : "蓝图 ") + s.clipboardPreview.sizeX + "×"
+                            + s.clipboardPreview.sizeY + "×" + s.clipboardPreview.sizeZ
+                            + " | " + (s.pasteRotY * 90) + "°" + mirror + " " + ClientState.getAnchorLabel(s.pasteAnchorMode)
+                            + (s.pasteLocked ? " [锁]" : "");
+                }
+            }
+            if (s.toolMode == ClientState.ToolMode.BRUSH) {
+                String[] bn = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点", "破碎"};
+                String name = (s.brushType >= 0 && s.brushType < bn.length) ? bn[s.brushType] : "笔刷";
+                if (s.brushType == ClientState.BRUSH_SHATTER) {
+                    return "破碎工具 | 半径:" + s.brushRadius + " 缩放:" + s.shatterParams.scale + " 宽:" + s.shatterParams.width;
+                }
+                return name + "笔刷 | 半径: " + s.brushRadius + " | 强度: " + s.brushStrength;
+            }
+            if (s.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
+                return switch (s.liveSubMode) {
+                    case GEOMETRY -> switch (s.geoParams.shapeType) {
+                        case GeometryParams.SHAPE_LINE_CURVE -> "曲线/桥 "
+                                + (s.geoCurveHasStart ? "已定起点→移准星右键生成 (拱高" + s.geoParams.curveArchHeight + ")" : "请先【左键】点选起点!");
+                        case GeometryParams.SHAPE_TORUS -> "圆环 主R" + s.geoParams.torusMajorRadius
+                                + " 管R" + s.geoParams.torusMinorRadius + (s.geoParams.hollow ? " 空心" : " 实心");
+                        case GeometryParams.SHAPE_SPHERE_DOME -> "球/穹顶 R" + s.geoParams.bottomRadiusX + " 高" + s.geoParams.height;
+                        default -> (s.geoParams.sides >= 3 ? s.geoParams.sides + "边形" : "圆形")
+                                + " 底R" + s.geoParams.bottomRadiusX + " 顶R" + s.geoParams.topRadiusX + " 高" + s.geoParams.height;
+                    };
+                    case STACK -> "堆叠预览 ×" + s.stackCount + " | 方向: " + s.getEffectiveStackDirection().getName();
+                    case ROTATE_COPIES -> "环形旋转阵列 ×" + s.deformParams.copyCount
+                            + (s.deformParams.equidistant ? " 等距" : " " + (int) s.deformParams.stepDegrees + "°")
+                            + (s.rotatePivotLocked ? " [锁心]" : "");
+                    case DEFORM -> "3D变形 角度:" + (int) s.deformParams.degrees + "° 系数:" + s.deformParams.factor;
+                    case EXTRUDE -> "面推拉深度: " + (s.extrudeDepth > 0 ? "+" : "") + s.extrudeDepth;
+                };
+            }
+            if (s.hasSelection && s.selMin != null && s.selMax != null) {
+                String[] shapes = {"长方体", "多边形", "凸多面体", "椭球", "圆柱", "魔棒"};
+                String sh = shapes[Math.max(0, Math.min(5, s.selectionShape))];
+                int sx = s.selMax.getX() - s.selMin.getX() + 1;
+                int sy = s.selMax.getY() - s.selMin.getY() + 1;
+                int sz = s.selMax.getZ() - s.selMin.getZ() + 1;
+                return sh + "选区 " + sx + "×" + sy + "×" + sz + " (" + s.selVolume + "格)";
+            }
+            String guiK = SculptKeybinds.shortNameOr(SculptKeybinds.OPEN_GUI, "面板");
+            String selK = SculptKeybinds.shortNameOr(SculptKeybinds.MODE_SELECT, "选区");
+            return guiK + " 面板 | " + selK + " 选区 | 飞速 " + Math.round(s.caps.flightSpeedMult * 100) + "%";
+        }
+
+        private String buildActiveCapBadges(ClientState s) {
+            StringBuilder sb = new StringBuilder();
+            if (s.caps.noClip) sb.append("穿块 ");
+            if (s.caps.angelPlacement) sb.append("凌空 ");
+            if (s.caps.fastPlace) sb.append("速放 ");
+            if (s.caps.infiniteReach) sb.append("长手 ");
+            if (s.caps.tinker) sb.append("微调 ");
+            if (s.caps.noUpdates) sb.append("禁更 ");
+            if (s.caps.forcePlace) sb.append("强放 ");
+            if (s.caps.replaceMode) sb.append("替换 ");
+            if (s.caps.bulldozer) sb.append("推土 ");
+            if (s.caps.symmetryEnabled) sb.append("对称 ");
+            return sb.toString().trim();
+        }
+
+        private String buildHudHintLine(ClientState s) {
+            String guiK = SculptKeybinds.shortNameOr(SculptKeybinds.OPEN_GUI, "面板");
+            String rotK = buildRotKeyPair();
+            String undoK = SculptKeybinds.shortNameOr(SculptKeybinds.UNDO, "Ctrl+Z");
+            String flipX = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_FLIP_X);
+            String flipZ = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_FLIP_Z);
+            String mirrorStr = (!flipX.isEmpty() || !flipZ.isEmpty())
+                    ? (flipX + "/" + flipZ + "镜像")
+                    : (!rotK.isEmpty() ? "Shift+" + rotK + "镜" : "");
+
+            if (s.displayPreviewActive) {
+                return "右键/Ctrl+V落位 | 左键锁 | " + (rotK.isEmpty() ? "" : rotK + "转 | ") + "Shift+轮Y | Ctrl+D取消";
+            }
+            if (s.hasSelectedDisplays()) {
+                return "Ctrl+C/X 复移 | Alt+方向/滚轮微移 | Shift+轮缩放 | Ctrl+D取消";
+            }
+
+            return switch (s.toolMode) {
+                case SELECTION -> {
+                    if (s.selectionShape == 5) {
+                        yield "左增选/右减选/Shift单格 | " + undoK + "撤点 | Ctrl+D取消";
+                    }
+                    String fillK = SculptKeybinds.shortName(SculptKeybinds.QUICK_FILL);
+                    String clrK = SculptKeybinds.shortName(SculptKeybinds.QUICK_CLEAR);
+                    String fc = (!fillK.isEmpty() || !clrK.isEmpty()) ? (" | " + fillK + "填/" + clrK + "清") : "";
+                    yield "左/右框选 | Ctrl+C/X/V" + fc + " | " + undoK + "撤";
+                }
+                case BLUEPRINT -> "右确认/左锁" + (rotK.isEmpty() ? "" : " | " + rotK + "转")
+                        + (mirrorStr.isEmpty() ? "" : " | " + mirrorStr) + " | Shift+轮Y";
+                case BRUSH -> "左键涂刷(可长按) | 右键撤销 | Shift+滚轮调半径";
+                case LIVE_PREVIEW -> {
+                    if (s.liveSubMode == ClientState.LiveSubMode.GEOMETRY
+                            && s.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                        yield "左键定起点 → 移动预览 → 右键生成 | Shift+滚轮调拱高";
+                    }
+                    yield "右键生成 | 左键锁定" + (rotK.isEmpty() ? "" : " | " + rotK + "调") + " | Shift+滚轮";
+                }
+                default -> guiK + "面板 | " + SculptKeybinds.shortNameOr(SculptKeybinds.MODE_SELECT, "选区") + "选区 | Shift+中键吸管";
+            };
+        }
+    }
+}

@@ -1,0 +1,29 @@
+modLoader="javafml"
+loaderVersion="[46,)"
+license="MIT"
+
+[[mods]]
+modId="worldsculpt"
+version="1.3.0"
+displayName="WorldSculpt (塑界工坊)"
+displayTest="IGNORE_ALL_VERSION"
+description='''
+100% standalone native Forge 1.20.1 3D visual building & sculpting suite with zero external mod dependencies:
+Prefab-style translucent real-textured 3D previews, multi-shape selections, parametric 3D geometry & curves,
+radial array & 3D deform modifiers, 12 terrain sculpting brushes, symmetry building,
+permanent .schem blueprint library, Axiom-style builder toggles, simplified Display Entities, and full-Pinyin block picker.
+'''
+
+[[dependencies.worldsculpt]]
+    modId="forge"
+    mandatory=true
+    versionRange="[46.0.1,)"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.worldsculpt]]
+    modId="minecraft"
+    mandatory=true
+    versionRange="[1.20,1.21)"
+    ordering="NONE"
+    side="BOTH"

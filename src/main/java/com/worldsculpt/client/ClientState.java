@@ -1,0 +1,970 @@
+package com.worldsculpt.client;
+
+import com.worldsculpt.common.BuilderCapabilities;
+import com.worldsculpt.common.DeformUtil;
+import com.worldsculpt.common.ExtrudeUtil;
+import com.worldsculpt.common.GeometryParams;
+import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.common.TransformUtil;
+import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.S2CDisplayStatePacket;
+import com.worldsculpt.network.S2CPreviewDataPacket;
+import com.worldsculpt.network.S2CSelectionAttrsPacket;
+import com.worldsculpt.network.S2CSelectionScanPacket;
+import com.worldsculpt.network.S2CSyncStatePacket;
+import com.worldsculpt.network.SculptNetwork;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.resources.model.BakedModel;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.client.model.data.ModelData;
+import net.minecraftforge.registries.ForgeRegistries;
+
+import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class ClientState {
+    public static final int BRUSH_SHATTER = 12;
+
+    public enum ToolMode {
+        NORMAL("常规建造", 0xFF8FA8C8),
+        SELECTION("选区模式", 0xFF38D9F5),
+        BLUEPRINT("蓝图预览", 0xFF5EA8FF),
+        BRUSH("地形笔刷", 0xFF42E68A),
+        LIVE_PREVIEW("立体预览", 0xFFC078FF);
+
+        public final String label;
+        public final int accentColor;
+        ToolMode(String label, int accentColor) {
+            this.label = label;
+            this.accentColor = accentColor;
+        }
+    }
+
+    public enum LiveSubMode {
+        GEOMETRY("3D几何/曲线"),
+        STACK("堆叠预览"),
+        ROTATE_COPIES("环形阵列"),
+        DEFORM("3D变形"),
+        EXTRUDE("面推拉");
+
+        public final String label;
+        LiveSubMode(String label) { this.label = label; }
+    }
+
+    public record PreviewVoxel(int dx, int dy, int dz, int argbColor) {}
+    public record TintedQuad(BakedQuad quad, float r, float g, float b) {}
+    public record CachedGhostBlock(int dx, int dy, int dz, List<TintedQuad> quads) {}
+
+    public static final class GhostMesh {
+        public int detailLevel = S2CPreviewDataPacket.DETAIL_FULL_BLOCKS;
+        public List<CachedGhostBlock> fullBlocks = List.of();
+        public List<PreviewVoxel> colorVoxels = List.of();
+        @Nullable public BlockPos minBound = null;
+        @Nullable public BlockPos maxBound = null;
+    }
+
+    private static final ClientState INSTANCE = new ClientState();
+
+    // Synced server state
+    public boolean serverSynced = false;
+    public boolean engineReady = true;
+    public boolean hasPermission = true;
+    public int selectionShape = 0; // 0=Cuboid, 1=Poly2D, 2=Convex, 3=Ellipsoid, 4=Cylinder, 5=Magic
+    public int magicMode = 0;      // 0=单材质, 1=全非空气, 2=混色表白名单
+    public int magicSelectType = 0;// 0=连通模式, 1=范围模式
+    public int magicGap = 1;       // 0=仅面邻, 1=含斜连(默认), 2=隔1格, 3=隔2格
+    public int magicRangeXZ = 8;
+    public int magicRangeY = 4;
+    public boolean canUndoSelPoint = false;
+    public boolean hasSelection = false;
+    @Nullable public BlockPos pos1 = null;
+    @Nullable public BlockPos pos2 = null;
+    @Nullable public BlockPos selMin = null;
+    @Nullable public BlockPos selMax = null;
+    public long selVolume = 0L;
+    public List<BlockPos> selExtraPoints = new ArrayList<>();
+    public List<String> schematics = new ArrayList<>();
+    public List<String> historyEntries = new ArrayList<>();
+
+    // Real-shape Magic Select surface voxels synced from server
+    @Nullable public BlockPos magicSurfaceOrigin = null;
+    public List<BlockPos> magicSurfaceRelBlocks = List.of();
+
+    // Builder Capabilities & Symmetry
+    public final BuilderCapabilities caps = new BuilderCapabilities();
+
+    // Tool mode & active paint
+    public ToolMode toolMode = ToolMode.NORMAL;
+    public LiveSubMode liveSubMode = LiveSubMode.GEOMETRY;
+    public final List<PaletteStorage.WeightedBlock> activePattern = new ArrayList<>();
+    public boolean mixAppendMode = false; // Toggle in right pane: left-click appends to mix!
+
+    // Replace scan state & Batch Attribute scan state
+    public long scanTotalVolume = 0L;
+    public boolean scanSampled = false;
+    public List<S2CSelectionScanPacket.BlockCount> scannedBlocks = new ArrayList<>();
+    public final Set<String> selectedReplaceSources = new LinkedHashSet<>();
+    public boolean replacePreserveStates = true;
+    public List<S2CSelectionAttrsPacket.AttrBlockEntry> selectionAttrEntries = new ArrayList<>();
+    public long selectionAttrVersion = 0L;
+
+    // Blueprint / Cut-Move preview state
+    @Nullable public S2CPreviewDataPacket clipboardPreview = null;
+    public boolean isMovePreview = false;
+    public int pasteRotY = 0;
+    public boolean pasteFlipX = false;
+    public boolean pasteFlipZ = false;
+    public boolean pasteIgnoreAir = true;
+    public int pasteAnchorMode = 0; // 0=底面中心, 1=几何中心, 2=顶面中心, 3=点1(Pos1), 4=最小角, 5=复制站位
+    public BlockPos pasteOffset = BlockPos.ZERO;
+    public boolean pasteLocked = false;
+    @Nullable public BlockPos lockedPasteTarget = null;
+    public int previewFloatDist = 8;
+    public boolean blueprintAutoContinue = false; // If true, skip post-paste confirm popup
+
+    // Random Stamp mode
+    public boolean randomStampActive = false;
+    public boolean randomStampRotate = true;
+    public final Set<String> randomStampSelection = new LinkedHashSet<>();
+
+    // Selection snapshot for Stack / RotateCopies / Deform previews
+    @Nullable public S2CPreviewDataPacket selectionSnapshot = null;
+
+    // Live Geometry / Curve / Extrude / Stack / Deform params
+    public final GeometryParams geoParams = new GeometryParams();
+    public boolean geoLocked = false;
+    public BlockPos geoLockedOrigin = BlockPos.ZERO;
+    public boolean geoCurveHasStart = false;
+    public BlockPos geoCurveStart = BlockPos.ZERO;
+    public int geoScrollTarget = 0; // 0=半径, 1=高度, 2=拱高/弧度
+
+    public final DeformUtil.Params deformParams = new DeformUtil.Params();
+    public boolean deformClearOriginal = true;
+    public boolean rotatePivotLocked = false;
+
+    public int stackCount = 3;
+    public int stackDirOrdinal = -1; // -1 = look direction
+    public int extrudeDepth = 3;
+
+    // Brush state (12 terrain brushes + 13th Shatter tool = index 12)
+    public int brushType = 0;
+    public int brushRadius = 6;
+    public int brushStrength = 2;
+    public int brushMaskMode = 0;
+    public final ShatterUtil.Params shatterParams = new ShatterUtil.Params();
+
+    // Display Entity multi-selection, hover highlight, 3D Copy/Cut-Move preview & Text styling
+    public final Set<Integer> selectedDisplayIds = new LinkedHashSet<>();
+    public int hoveredDisplayEntityId = -1;
+    public boolean displayOrbitRotate = true; // true = orbit around group center; false = spin in-place
+    public double displayMoveStep = 0.25;
+    public float displayRotStep = 15.0f;
+    public String displayTextInput = "塑界工坊";
+    public boolean displayBillboard = false;
+    public int displayTextColorIndex = 0; // Index into TEXT_COLORS
+    public boolean displayTextBold = false;
+    public boolean displayTextItalic = false;
+    public int displayTextBgMode = 0;     // 0=默认半透明黑, 1=无背景, 2=深灰蓝, 3=高对比黑
+
+    // Live 3D Display Copy / Cut-Move preview
+    public boolean displayPreviewActive = false;
+    public boolean displayPreviewIsCut = false;
+    public List<S2CDisplayStatePacket.PreviewBox> displayPreviewBoxes = List.of();
+    public float displayPreviewRotYDeg = 0f;
+    public boolean displayPreviewFlipX = false;
+    public boolean displayPreviewFlipZ = false;
+    public double displayPreviewOffsetY = 0.0;
+    public boolean displayPreviewLocked = false;
+    public Vec3 lockedDisplayPreviewTarget = Vec3.ZERO;
+
+    // Tinker property index
+    public int tinkerPropIndex = 0;
+
+    // Persistent UI memory (prevents sub-tabs from resetting on screen reopen!)
+    public int lastTab = 0;
+    public int lastBuildSubTab = 0;
+    public int lastArraySubTab = 0;
+    public int lastAdjustMode = 0;
+    public boolean lastShowRelatedStrip = false;
+    public int adjustAmount = 1;
+    public int smoothIterations = 2;
+    public String selectedBiome = "minecraft:plains";
+
+    // Cached Ghost Meshes & OBBs
+    private GhostMesh blueprintMesh = new GhostMesh();
+    private boolean blueprintMeshDirty = true;
+
+    private GhostMesh liveMesh = new GhostMesh();
+    private boolean liveMeshDirty = true;
+    private long lastLiveKeyHash = 0L;
+
+    // Toast banner
+    public String toastMessage = "";
+    public boolean toastIsError = false;
+    public long toastExpireMs = 0L;
+
+    private ClientState() {
+        activePattern.add(new PaletteStorage.WeightedBlock("minecraft:stone_bricks", 100));
+    }
+
+    public static ClientState get() {
+        return INSTANCE;
+    }
+
+    public boolean hasSelectedDisplays() {
+        return !selectedDisplayIds.isEmpty();
+    }
+
+    public int[] getSelectedDisplayIdArray() {
+        int[] arr = new int[selectedDisplayIds.size()];
+        int i = 0;
+        for (Integer id : selectedDisplayIds) arr[i++] = id;
+        return arr;
+    }
+
+    public void clearSelectedDisplays() {
+        selectedDisplayIds.clear();
+    }
+
+    public void clearDisplayPreview() {
+        displayPreviewActive = false;
+        displayPreviewIsCut = false;
+        displayPreviewBoxes = List.of();
+        displayPreviewRotYDeg = 0f;
+        displayPreviewFlipX = false;
+        displayPreviewFlipZ = false;
+        displayPreviewOffsetY = 0.0;
+        displayPreviewLocked = false;
+    }
+
+    public void applyDisplayState(S2CDisplayStatePacket pkt) {
+        if (pkt.kind == S2CDisplayStatePacket.KIND_SELECT_IDS) {
+            selectedDisplayIds.clear();
+            for (int id : pkt.entityIds) selectedDisplayIds.add(id);
+        } else if (pkt.kind == S2CDisplayStatePacket.KIND_CLIPBOARD_PREVIEW) {
+            displayPreviewBoxes = new ArrayList<>(pkt.previewBoxes);
+            displayPreviewIsCut = pkt.isCut;
+            displayPreviewActive = !displayPreviewBoxes.isEmpty();
+            displayPreviewRotYDeg = 0f;
+            displayPreviewFlipX = false;
+            displayPreviewFlipZ = false;
+            displayPreviewOffsetY = 0.0;
+            displayPreviewLocked = false;
+        }
+    }
+
+    public Vec3 getCurrentDisplayPreviewTarget() {
+        if (displayPreviewLocked) {
+            return lockedDisplayPreviewTarget.add(0, displayPreviewOffsetY, 0);
+        }
+        Minecraft mc = Minecraft.getInstance();
+        BlockHitResult hit = raytraceBlock(48.0);
+        if (hit != null) {
+            BlockPos bp = hit.getBlockPos().relative(hit.getDirection());
+            return new Vec3(bp.getX(), bp.getY() + displayPreviewOffsetY, bp.getZ());
+        }
+        if (mc.player != null) {
+            Vec3 p = mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(6.0));
+            return new Vec3(Math.round(p.x * 4.0) / 4.0, Math.round(p.y * 4.0) / 4.0 + displayPreviewOffsetY, Math.round(p.z * 4.0) / 4.0);
+        }
+        return Vec3.ZERO;
+    }
+
+    public void clearClipboardPreview() {
+        this.clipboardPreview = null;
+        this.isMovePreview = false;
+        this.pasteLocked = false;
+        this.lockedPasteTarget = null;
+        this.pasteOffset = BlockPos.ZERO;
+        this.blueprintMesh = new GhostMesh();
+        this.blueprintMeshDirty = true;
+        if (this.toolMode == ToolMode.BLUEPRINT) {
+            this.toolMode = ToolMode.NORMAL;
+        }
+    }
+
+    public void resetOnDisconnect() {
+        serverSynced = false;
+        hasSelection = false;
+        canUndoSelPoint = false;
+        pos1 = null; pos2 = null; selMin = null; selMax = null; selVolume = 0L;
+        selExtraPoints.clear();
+        magicSurfaceOrigin = null;
+        magicSurfaceRelBlocks = List.of();
+        schematics.clear();
+        historyEntries.clear();
+        clipboardPreview = null;
+        selectionSnapshot = null;
+        isMovePreview = false;
+        randomStampActive = false;
+        toolMode = ToolMode.NORMAL;
+        pasteLocked = false;
+        lockedPasteTarget = null;
+        geoLocked = false;
+        geoCurveHasStart = false;
+        rotatePivotLocked = false;
+        selectedDisplayIds.clear();
+        hoveredDisplayEntityId = -1;
+        clearDisplayPreview();
+        blueprintMesh = new GhostMesh();
+        liveMesh = new GhostMesh();
+        blueprintMeshDirty = true;
+        liveMeshDirty = true;
+        scannedBlocks.clear();
+        selectedReplaceSources.clear();
+        selectionAttrEntries.clear();
+    }
+
+    public void applySync(S2CSyncStatePacket pkt) {
+        this.serverSynced = true;
+        this.engineReady = pkt.engineReady;
+        this.hasPermission = pkt.hasPermission;
+        this.selectionShape = pkt.selectionShape;
+        this.magicMode = pkt.magicMode;
+        this.magicSelectType = pkt.magicSelectType;
+        this.magicGap = pkt.magicGap;
+        this.magicRangeXZ = pkt.magicRangeXZ;
+        this.magicRangeY = pkt.magicRangeY;
+        this.canUndoSelPoint = pkt.canUndoSelPoint;
+        this.hasSelection = pkt.hasSelection;
+        this.pos1 = pkt.pos1;
+        this.pos2 = pkt.pos2;
+        this.selMin = pkt.min;
+        this.selMax = pkt.max;
+        this.selVolume = pkt.volume;
+        this.selExtraPoints = new ArrayList<>(pkt.extraPoints);
+        this.schematics = new ArrayList<>(pkt.schematics);
+        this.historyEntries = new ArrayList<>(pkt.historyEntries);
+        this.caps.readFromTag(pkt.capabilitiesTag);
+        if (!pkt.statusMessage.isEmpty()) {
+            showToast(pkt.statusMessage, pkt.statusIsError);
+        }
+    }
+
+    public void applySelectionScan(S2CSelectionScanPacket pkt) {
+        this.scanTotalVolume = pkt.totalVolume;
+        this.scanSampled = pkt.sampled;
+        this.scannedBlocks = new ArrayList<>(pkt.entries);
+        Set<String> validIds = new LinkedHashSet<>();
+        for (S2CSelectionScanPacket.BlockCount bc : pkt.entries) validIds.add(bc.blockId());
+        this.selectedReplaceSources.retainAll(validIds);
+    }
+
+    public void applySelectionAttrs(S2CSelectionAttrsPacket pkt) {
+        this.selectionAttrEntries = new ArrayList<>(pkt.entries);
+        this.selectionAttrVersion++;
+    }
+
+    public void applyPreviewData(S2CPreviewDataPacket pkt) {
+        if (pkt.kind == S2CPreviewDataPacket.KIND_MAGIC_SELECTION) {
+            if (!pkt.hasData || pkt.blockData.length == 0) {
+                this.magicSurfaceOrigin = null;
+                this.magicSurfaceRelBlocks = List.of();
+            } else {
+                this.magicSurfaceOrigin = pkt.sourceMin;
+                List<BlockPos> list = new ArrayList<>(pkt.blockData.length / 4);
+                for (int i = 0; i + 3 < pkt.blockData.length; i += 4) {
+                    list.add(new BlockPos(pkt.blockData[i], pkt.blockData[i + 1], pkt.blockData[i + 2]));
+                }
+                this.magicSurfaceRelBlocks = list;
+            }
+            return;
+        }
+        if (pkt.kind == S2CPreviewDataPacket.KIND_SELECTION_SNAPSHOT) {
+            this.selectionSnapshot = pkt;
+            this.liveMeshDirty = true;
+            return;
+        }
+        this.clipboardPreview = pkt;
+        this.isMovePreview = (pkt.kind == S2CPreviewDataPacket.KIND_CLIPBOARD_MOVE);
+        this.randomStampActive = false;
+        this.pasteRotY = 0;
+        this.pasteFlipX = false;
+        this.pasteFlipZ = false;
+        this.pasteOffset = BlockPos.ZERO;
+        this.pasteLocked = false;
+        this.lockedPasteTarget = null;
+        this.blueprintMeshDirty = true;
+        if (pkt.hasData) {
+            this.toolMode = ToolMode.BLUEPRINT;
+        }
+    }
+
+    public void pushCapabilitiesToServer(String toast) {
+        CompoundTag tag = caps.toTag();
+        if (toast != null && !toast.isEmpty()) tag.putString("toast", toast);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SYNC_CAPABILITIES, tag));
+    }
+
+    public void markBlueprintDirty() { this.blueprintMeshDirty = true; }
+    public void markLiveDirty() { this.liveMeshDirty = true; }
+
+    public void showToast(String message, boolean isError) {
+        this.toastMessage = message;
+        this.toastIsError = isError;
+        this.toastExpireMs = System.currentTimeMillis() + 3400L;
+    }
+
+    // ==================== ACTIVE MATERIAL PATTERN ====================
+
+    public void setSingleBlock(String blockId) {
+        if (blockId == null || blockId.isEmpty()) return;
+        activePattern.clear();
+        activePattern.add(new PaletteStorage.WeightedBlock(blockId, 100));
+        PaletteStorage.recordRecent(blockId);
+        markLiveDirty();
+    }
+
+    public void addOrIncrementBlock(String blockId) {
+        if (blockId == null || blockId.isEmpty()) return;
+        for (PaletteStorage.WeightedBlock wb : activePattern) {
+            if (wb.blockId.equals(blockId)) {
+                wb.weight = Math.min(200, wb.weight + 25);
+                PaletteStorage.recordRecent(blockId);
+                markLiveDirty();
+                return;
+            }
+        }
+        if (activePattern.size() < 8) {
+            activePattern.add(new PaletteStorage.WeightedBlock(blockId, 50));
+            PaletteStorage.recordRecent(blockId);
+            markLiveDirty();
+        }
+    }
+
+    public void applySavedPalette(PaletteStorage.SavedPalette palette) {
+        if (palette == null || palette.entries.isEmpty()) return;
+        activePattern.clear();
+        for (PaletteStorage.WeightedBlock wb : palette.entries) {
+            activePattern.add(new PaletteStorage.WeightedBlock(wb.blockId, wb.weight));
+        }
+        markLiveDirty();
+    }
+
+    public String buildPatternString() {
+        if (activePattern.isEmpty()) return "minecraft:stone";
+        if (activePattern.size() == 1) return activePattern.get(0).blockId;
+        int totalWeight = 0;
+        for (PaletteStorage.WeightedBlock wb : activePattern) totalWeight += Math.max(1, wb.weight);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < activePattern.size(); i++) {
+            PaletteStorage.WeightedBlock wb = activePattern.get(i);
+            if (i > 0) sb.append(',');
+            double pct = (Math.max(1, wb.weight) * 100.0) / totalWeight;
+            sb.append(String.format(java.util.Locale.ROOT, "%.1f%%%s", pct, wb.blockId));
+        }
+        return sb.toString();
+    }
+
+    public String getActivePatternLabel() {
+        if (activePattern.isEmpty()) return "未选择";
+        if (activePattern.size() == 1) return getBlockDisplayName(activePattern.get(0).blockId);
+        return "混色(" + activePattern.size() + "种): " + getBlockDisplayName(activePattern.get(0).blockId) + "等";
+    }
+
+    public BlockState sampleActivePatternState(BlockPos pos) {
+        if (activePattern.isEmpty()) return Blocks.STONE_BRICKS.defaultBlockState();
+        if (activePattern.size() == 1) return parseBlockState(activePattern.get(0).blockId);
+        int total = 0;
+        for (PaletteStorage.WeightedBlock wb : activePattern) total += Math.max(1, wb.weight);
+        long h = pos.getX() * 73428767L ^ pos.getY() * 912931L ^ pos.getZ() * 19349663L;
+        int r = Math.floorMod((int) (h ^ (h >>> 16)), Math.max(1, total));
+        int acc = 0;
+        for (PaletteStorage.WeightedBlock wb : activePattern) {
+            acc += Math.max(1, wb.weight);
+            if (r < acc) return parseBlockState(wb.blockId);
+        }
+        return parseBlockState(activePattern.get(0).blockId);
+    }
+
+    public static Block getBlockById(String blockId) {
+        if (blockId == null) return Blocks.STONE;
+        int bracket = blockId.indexOf('[');
+        String clean = bracket >= 0 ? blockId.substring(0, bracket) : blockId;
+        ResourceLocation rl = ResourceLocation.tryParse(clean);
+        if (rl == null) return Blocks.STONE;
+        Block b = ForgeRegistries.BLOCKS.getValue(rl);
+        return b == null ? Blocks.STONE : b;
+    }
+
+    public static BlockState parseBlockState(String stateStr) {
+        try {
+            return BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
+        } catch (Throwable ignored) {
+            return getBlockById(stateStr).defaultBlockState();
+        }
+    }
+
+    public static String getBlockDisplayName(String blockId) {
+        return getBlockById(blockId).getName().getString();
+    }
+
+    @Nullable
+    public static BlockHitResult raytraceBlock(double maxDist) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) return null;
+        Vec3 eye = mc.player.getEyePosition(1.0f);
+        Vec3 look = mc.player.getViewVector(1.0f);
+        Vec3 end = eye.add(look.scale(maxDist));
+        BlockHitResult hit = mc.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player));
+        return hit.getType() == HitResult.Type.BLOCK ? hit : null;
+    }
+
+    /**
+     * Computes a scale-aware visual/clickable AABB for any Display entity (Block, Item, or Text).
+     */
+    public static AABB getDisplayVisualAABB(Display d) {
+        double sx = 1.0, sy = 1.0, sz = 1.0;
+        double tx = 0.0, ty = 0.0, tz = 0.0;
+        try {
+            CompoundTag nbt = new CompoundTag();
+            d.saveWithoutId(nbt);
+            if (nbt.contains("transformation", 10)) {
+                CompoundTag tr = nbt.getCompound("transformation");
+                ListTag tList = tr.getList("translation", 5);
+                if (tList.size() == 3) {
+                    tx = tList.getFloat(0); ty = tList.getFloat(1); tz = tList.getFloat(2);
+                }
+                ListTag sList = tr.getList("scale", 5);
+                if (sList.size() == 3) {
+                    sx = Math.max(0.45, Math.min(16.0, Math.abs(sList.getFloat(0))));
+                    sy = Math.max(0.45, Math.min(16.0, Math.abs(sList.getFloat(1))));
+                    sz = Math.max(0.45, Math.min(16.0, Math.abs(sList.getFloat(2))));
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        double bx = d.getX() + tx;
+        double by = d.getY() + ty;
+        double bz = d.getZ() + tz;
+        if (d instanceof Display.BlockDisplay) {
+            return new AABB(bx - 0.06, by - 0.06, bz - 0.06,
+                    bx + sx + 0.06, by + sy + 0.06, bz + sz + 0.06);
+        }
+        double hx = Math.max(0.45, sx * 0.55);
+        double hy = Math.max(0.45, sy * 0.55);
+        double hz = Math.max(0.45, sz * 0.55);
+        return new AABB(bx - hx, by - hy, bz - hz, bx + hx, by + hy, bz + hz);
+    }
+
+    public static String getDisplayShortName(Display d) {
+        if (d instanceof Display.BlockDisplay) return "方块展示#" + d.getId();
+        if (d instanceof Display.ItemDisplay) return "物品展示#" + d.getId();
+        if (d instanceof Display.TextDisplay) return "悬浮文字#" + d.getId();
+        return "展示实体#" + d.getId();
+    }
+
+    @Nullable
+    public static Display raytraceDisplayEntity(double maxDist) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) return null;
+        Vec3 eye = mc.player.getEyePosition(1.0f);
+        Vec3 look = mc.player.getViewVector(1.0f);
+        Vec3 end = eye.add(look.scale(maxDist));
+        AABB searchBox = mc.player.getBoundingBox().expandTowards(look.scale(maxDist)).inflate(4.0);
+        Display best = null;
+        double bestDistSq = maxDist * maxDist;
+        for (Entity e : mc.level.getEntities(mc.player, searchBox, ent -> ent instanceof Display && !ent.isRemoved())) {
+            Display disp = (Display) e;
+            AABB box = getDisplayVisualAABB(disp).inflate(0.08);
+            var hit = box.clip(eye, end);
+            if (hit.isPresent()) {
+                double d2 = eye.distanceToSqr(hit.get());
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    best = disp;
+                }
+            }
+        }
+        return best;
+    }
+
+    // ==================== BLUEPRINT / MOVE TARGET, 6 ANCHORS & MESH ====================
+
+    public static String getAnchorLabel(int mode) {
+        return switch (Math.floorMod(mode, 6)) {
+            case 1 -> "锚:中心";
+            case 2 -> "锚:顶心";
+            case 3 -> "锚:点1";
+            case 4 -> "锚:底角";
+            case 5 -> "锚:站位";
+            default -> "锚:底心";
+        };
+    }
+
+    public BlockPos getCurrentPasteTarget() {
+        if (pasteLocked && lockedPasteTarget != null) {
+            return lockedPasteTarget.offset(pasteOffset);
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (pasteAnchorMode == 5 && mc.player != null) {
+            // Player stance anchor follows player feet directly!
+            return mc.player.blockPosition().offset(pasteOffset);
+        }
+        BlockHitResult hit = raytraceBlock(48.0);
+        if (hit != null) {
+            return hit.getBlockPos().relative(hit.getDirection()).offset(pasteOffset);
+        }
+        if (mc.player != null) {
+            Vec3 pos = mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(previewFloatDist));
+            return BlockPos.containing(pos).offset(pasteOffset);
+        }
+        return BlockPos.ZERO;
+    }
+
+    public BlockPos getCurrentAnchorLocal() {
+        if (clipboardPreview == null) return BlockPos.ZERO;
+        return switch (Math.floorMod(pasteAnchorMode, 6)) {
+            case 1 -> new BlockPos(clipboardPreview.sizeX / 2, clipboardPreview.sizeY / 2, clipboardPreview.sizeZ / 2);
+            case 2 -> new BlockPos(clipboardPreview.sizeX / 2, Math.max(0, clipboardPreview.sizeY - 1), clipboardPreview.sizeZ / 2);
+            case 3 -> new BlockPos(clipboardPreview.pos1RelX, clipboardPreview.pos1RelY, clipboardPreview.pos1RelZ);
+            case 4 -> BlockPos.ZERO;
+            case 5 -> new BlockPos(clipboardPreview.playerRelX, clipboardPreview.playerRelY, clipboardPreview.playerRelZ);
+            default -> new BlockPos(clipboardPreview.sizeX / 2, 0, clipboardPreview.sizeZ / 2);
+        };
+    }
+
+    public BlockPos getTransformedAnchor() {
+        BlockPos local = getCurrentAnchorLocal();
+        return TransformUtil.apply(local.getX(), local.getY(), local.getZ(), pasteRotY, pasteFlipX, pasteFlipZ);
+    }
+
+    public GhostMesh getBlueprintGhostMesh() {
+        if (!blueprintMeshDirty) return blueprintMesh;
+        blueprintMeshDirty = false;
+        blueprintMesh = new GhostMesh();
+        if (clipboardPreview == null || !clipboardPreview.hasData) return blueprintMesh;
+        if (clipboardPreview.detailLevel == S2CPreviewDataPacket.DETAIL_BOX_ONLY) {
+            blueprintMesh.detailLevel = S2CPreviewDataPacket.DETAIL_BOX_ONLY;
+            return blueprintMesh;
+        }
+
+        BlockState[] parsed = new BlockState[clipboardPreview.palette.size()];
+        for (int i = 0; i < clipboardPreview.palette.size(); i++) {
+            parsed[i] = TransformUtil.transformBlockState(
+                    parseBlockState(clipboardPreview.palette.get(i)), pasteRotY, pasteFlipX, pasteFlipZ);
+        }
+        BlockPos tAnchor = getTransformedAnchor();
+        short[] data = clipboardPreview.blockData;
+        Map<BlockPos, BlockState> relMap = new HashMap<>(data.length / 4);
+        for (int i = 0; i + 3 < data.length; i += 4) {
+            BlockPos t = TransformUtil.apply(data[i], data[i + 1], data[i + 2], pasteRotY, pasteFlipX, pasteFlipZ);
+            BlockPos rel = new BlockPos(t.getX() - tAnchor.getX(), t.getY() - tAnchor.getY(), t.getZ() - tAnchor.getZ());
+            int pIdx = data[i + 3];
+            BlockState st = (pIdx >= 0 && pIdx < parsed.length) ? parsed[pIdx] : Blocks.STONE.defaultBlockState();
+            relMap.put(rel, st);
+        }
+        blueprintMesh = buildGhostMeshFromMap(relMap, clipboardPreview.detailLevel);
+        return blueprintMesh;
+    }
+
+    // ==================== UNIVERSAL LIVE PREVIEW MESH ====================
+
+    public BlockPos getCurrentGeoOrigin() {
+        if (geoLocked) return geoLockedOrigin;
+        BlockHitResult hit = raytraceBlock(48.0);
+        if (hit != null) return hit.getBlockPos().relative(hit.getDirection());
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            return BlockPos.containing(mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(previewFloatDist)));
+        }
+        return BlockPos.ZERO;
+    }
+
+    public Direction getEffectiveStackDirection() {
+        if (stackDirOrdinal >= 0 && stackDirOrdinal < Direction.values().length) {
+            return Direction.values()[stackDirOrdinal];
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) return Direction.orderedByNearest(mc.player)[0];
+        return Direction.NORTH;
+    }
+
+    public BlockPos getEffectiveRotatePivot() {
+        if (rotatePivotLocked) return deformParams.pivotPos;
+        BlockHitResult hit = raytraceBlock(64.0);
+        if (hit != null) return hit.getBlockPos();
+        if (selMin != null && selMax != null) {
+            return new BlockPos((selMin.getX() + selMax.getX()) / 2 + 12, selMin.getY(), (selMin.getZ() + selMax.getZ()) / 2);
+        }
+        return deformParams.pivotPos;
+    }
+
+    public GhostMesh getLiveGhostMesh() {
+        long keyHash = computeLivePreviewKeyHash();
+        if (!liveMeshDirty && keyHash == lastLiveKeyHash) return liveMesh;
+        liveMeshDirty = false;
+        lastLiveKeyHash = keyHash;
+
+        // If preview mode is wireframe-only (2) or off (3), skip expensive full-block mesh baking!
+        int q = PaletteStorage.get().previewQuality;
+        if (q == 3) {
+            liveMesh = new GhostMesh();
+            return liveMesh;
+        }
+
+        Map<BlockPos, BlockState> worldVoxels = new HashMap<>();
+
+        switch (liveSubMode) {
+            case GEOMETRY -> {
+                if (geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
+                    BlockPos curEnd = getCurrentGeoOrigin();
+                    geoParams.origin = geoCurveHasStart ? geoCurveStart : curEnd;
+                    geoParams.endPos = curEnd;
+                } else {
+                    geoParams.origin = getCurrentGeoOrigin();
+                }
+                List<BlockPos> pts = geoParams.generate(18_000);
+                for (BlockPos p : pts) worldVoxels.put(p, sampleActivePatternState(p));
+            }
+            case STACK -> {
+                if (q != 2 && selectionSnapshot != null && selectionSnapshot.hasData && selectionSnapshot.blockData.length > 0) {
+                    Map<BlockPos, BlockState> src = unpackSnapshotToLocal(selectionSnapshot);
+                    Direction dir = getEffectiveStackDirection();
+                    BlockPos baseMin = selectionSnapshot.sourceMin;
+                    int stepX = dir.getStepX() * selectionSnapshot.sizeX;
+                    int stepY = dir.getStepY() * selectionSnapshot.sizeY;
+                    int stepZ = dir.getStepZ() * selectionSnapshot.sizeZ;
+                    int maxCopies = Math.min(stackCount, 16);
+                    for (int c = 1; c <= maxCopies; c++) {
+                        int ox = baseMin.getX() + stepX * c;
+                        int oy = baseMin.getY() + stepY * c;
+                        int oz = baseMin.getZ() + stepZ * c;
+                        for (Map.Entry<BlockPos, BlockState> e : src.entrySet()) {
+                            worldVoxels.put(e.getKey().offset(ox, oy, oz), e.getValue());
+                            if (worldVoxels.size() >= 18_000) break;
+                        }
+                        if (worldVoxels.size() >= 18_000) break;
+                    }
+                }
+            }
+            case ROTATE_COPIES -> {
+                deformParams.pivotPos = getEffectiveRotatePivot();
+                if (q != 2 && selectionSnapshot != null && selectionSnapshot.hasData && selectionSnapshot.blockData.length > 0) {
+                    Map<BlockPos, BlockState> src = unpackSnapshotToLocal(selectionSnapshot);
+                    worldVoxels = DeformUtil.computeRotateCopies(
+                            src, selectionSnapshot.sourceMin,
+                            selectionSnapshot.sizeX, selectionSnapshot.sizeY, selectionSnapshot.sizeZ,
+                            deformParams, 16_000);
+                }
+            }
+            case DEFORM -> {
+                if (selectionSnapshot != null && selectionSnapshot.hasData && selectionSnapshot.blockData.length > 0) {
+                    Map<BlockPos, BlockState> src = unpackSnapshotToLocal(selectionSnapshot);
+                    worldVoxels = DeformUtil.computeDeform(
+                            src, selectionSnapshot.sourceMin,
+                            selectionSnapshot.sizeX, selectionSnapshot.sizeY, selectionSnapshot.sizeZ,
+                            deformParams, 16_000);
+                }
+            }
+            case EXTRUDE -> {
+                BlockHitResult hit = raytraceBlock(48.0);
+                Minecraft mc = Minecraft.getInstance();
+                if (hit != null && mc.level != null && extrudeDepth != 0) {
+                    BlockPos start = hit.getBlockPos();
+                    Direction face = hit.getDirection();
+                    BlockState seed = mc.level.getBlockState(start);
+                    if (!seed.isAir()) {
+                        Set<BlockPos> surface = ExtrudeUtil.findCoplanarSurface(
+                                mc.level, start, face, ExtrudeUtil.DEFAULT_CLIENT_SURFACE_LIMIT);
+                        List<BlockPos> targets = ExtrudeUtil.computeExtrudePositions(
+                                surface, face, extrudeDepth, 16_000);
+                        for (BlockPos p : targets) {
+                            worldVoxels.put(p, seed);
+                        }
+                    }
+                }
+            }
+        }
+
+        int autoTier = (q == 2) ? S2CPreviewDataPacket.DETAIL_BOX_ONLY
+                : (liveSubMode == LiveSubMode.EXTRUDE && extrudeDepth < 0 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES
+                : (worldVoxels.size() <= 6_000 ? S2CPreviewDataPacket.DETAIL_FULL_BLOCKS
+                : (worldVoxels.size() <= 20_000 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES : S2CPreviewDataPacket.DETAIL_BOX_ONLY)));
+        liveMesh = buildGhostMeshFromMap(worldVoxels, autoTier);
+        if (liveSubMode == LiveSubMode.EXTRUDE && extrudeDepth < 0 && !liveMesh.colorVoxels.isEmpty()) {
+            List<PreviewVoxel> redVoxels = new ArrayList<>(liveMesh.colorVoxels.size());
+            for (PreviewVoxel v : liveMesh.colorVoxels) {
+                redVoxels.add(new PreviewVoxel(v.dx(), v.dy(), v.dz(), 0xFFFF4040));
+            }
+            liveMesh.colorVoxels = redVoxels;
+        }
+        return liveMesh;
+    }
+
+    private long computeLivePreviewKeyHash() {
+        long h = liveSubMode.ordinal() * 31L + PaletteStorage.get().previewQuality * 7L;
+        switch (liveSubMode) {
+            case GEOMETRY -> {
+                BlockPos o = getCurrentGeoOrigin();
+                h = h * 31 + o.asLong();
+                h = h * 31 + (geoLocked ? 1 : 0) * 13L;
+                h = h * 31 + (geoCurveHasStart ? geoCurveStart.asLong() : 0L);
+                h = h * 31 + geoParams.shapeType * 17L + geoParams.sides * 37L
+                        + geoParams.bottomRadiusX * 73L + geoParams.bottomRadiusZ * 97L
+                        + geoParams.topRadiusX * 131L + geoParams.topRadiusZ * 157L
+                        + geoParams.height * 193L + geoParams.slopeMode * 227L
+                        + geoParams.rotationDeg * 257L + geoParams.axis * 283L
+                        + (geoParams.hollow ? 1 : 0) * 311L + geoParams.wallThickness * 337L
+                        + (geoParams.capBottom ? 1 : 0) * 353L + (geoParams.capTop ? 1 : 0) * 373L
+                        + geoParams.domeMode * 401L + geoParams.curveType * 431L
+                        + geoParams.curveArchHeight * 457L + geoParams.curveThickness * 479L
+                        + geoParams.torusMajorRadius * 503L + geoParams.torusMinorRadius * 521L;
+            }
+            case STACK -> {
+                h = h * 31 + stackCount * 17L + getEffectiveStackDirection().ordinal();
+                if (selectionSnapshot != null) h = h * 31 + selectionSnapshot.sourceMin.asLong() + selectionSnapshot.totalNonAir;
+            }
+            case ROTATE_COPIES -> {
+                h = h * 31 + getEffectiveRotatePivot().asLong();
+                h = h * 31 + deformParams.copyCount * 31L + (deformParams.equidistant ? 1 : 0) * 19L
+                        + Double.doubleToLongBits(deformParams.stepDegrees)
+                        + Double.doubleToLongBits(deformParams.selfRotX) * 3L
+                        + Double.doubleToLongBits(deformParams.selfRotY) * 5L
+                        + Double.doubleToLongBits(deformParams.selfRotZ) * 7L
+                        + deformParams.flipYMode * 61L
+                        + deformParams.helicalStepY * 41L;
+            }
+            case DEFORM -> {
+                h = h * 31 + deformParams.mode * 29L + deformParams.axis * 53L
+                        + Double.doubleToLongBits(deformParams.degrees)
+                        + Double.doubleToLongBits(deformParams.factor);
+            }
+            case EXTRUDE -> {
+                BlockHitResult hit = raytraceBlock(48.0);
+                h = h * 31 + (hit != null ? hit.getBlockPos().asLong() * 7 + hit.getDirection().ordinal() : 0L) + extrudeDepth;
+            }
+        }
+        return h;
+    }
+
+    private static Map<BlockPos, BlockState> unpackSnapshotToLocal(S2CPreviewDataPacket pkt) {
+        BlockState[] parsed = new BlockState[pkt.palette.size()];
+        for (int i = 0; i < pkt.palette.size(); i++) parsed[i] = parseBlockState(pkt.palette.get(i));
+        short[] data = pkt.blockData;
+        Map<BlockPos, BlockState> map = new HashMap<>(data.length / 4);
+        for (int i = 0; i + 3 < data.length; i += 4) {
+            int pIdx = data[i + 3];
+            BlockState st = (pIdx >= 0 && pIdx < parsed.length) ? parsed[pIdx] : Blocks.STONE.defaultBlockState();
+            map.put(new BlockPos(data[i], data[i + 1], data[i + 2]), st);
+        }
+        return map;
+    }
+
+    private static GhostMesh buildGhostMeshFromMap(Map<BlockPos, BlockState> posToState, int requestedDetail) {
+        GhostMesh mesh = new GhostMesh();
+        if (posToState.isEmpty()) return mesh;
+
+        int mnX = Integer.MAX_VALUE, mnY = Integer.MAX_VALUE, mnZ = Integer.MAX_VALUE;
+        int mxX = Integer.MIN_VALUE, mxY = Integer.MIN_VALUE, mxZ = Integer.MIN_VALUE;
+        for (BlockPos p : posToState.keySet()) {
+            if (p.getX() < mnX) mnX = p.getX();
+            if (p.getY() < mnY) mnY = p.getY();
+            if (p.getZ() < mnZ) mnZ = p.getZ();
+            if (p.getX() > mxX) mxX = p.getX();
+            if (p.getY() > mxY) mxY = p.getY();
+            if (p.getZ() > mxZ) mxZ = p.getZ();
+        }
+        mesh.minBound = new BlockPos(mnX, mnY, mnZ);
+        mesh.maxBound = new BlockPos(mxX, mxY, mxZ);
+        mesh.detailLevel = requestedDetail;
+
+        if (requestedDetail == S2CPreviewDataPacket.DETAIL_BOX_ONLY) return mesh;
+
+        if (requestedDetail == S2CPreviewDataPacket.DETAIL_COLOR_BOXES || posToState.size() > 6_000) {
+            mesh.detailLevel = S2CPreviewDataPacket.DETAIL_COLOR_BOXES;
+            List<PreviewVoxel> voxels = new ArrayList<>(posToState.size());
+            for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
+                int col = e.getValue().getBlock().defaultMapColor().col;
+                if (col == 0) col = 0x8FA8C8;
+                voxels.add(new PreviewVoxel(e.getKey().getX(), e.getKey().getY(), e.getKey().getZ(), 0xFF000000 | col));
+            }
+            mesh.colorVoxels = voxels;
+            return mesh;
+        }
+
+        Minecraft mc = Minecraft.getInstance();
+        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
+        RandomSource rand = RandomSource.create(42L);
+
+        Set<BlockPos> opaqueSet = new HashSet<>(posToState.size());
+        for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
+            BlockState st = e.getValue();
+            if (mc.level != null && st.canOcclude() && st.isSolidRender(mc.level, BlockPos.ZERO)) {
+                opaqueSet.add(e.getKey());
+            }
+        }
+
+        List<CachedGhostBlock> full = new ArrayList<>(posToState.size());
+        for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
+            BlockPos pos = e.getKey();
+            BlockState st = e.getValue();
+            BakedModel model = dispatcher.getBlockModel(st);
+            List<TintedQuad> quadList = new ArrayList<>();
+
+            for (Direction dir : Direction.values()) {
+                if (opaqueSet.contains(pos.relative(dir))) continue;
+                rand.setSeed(42L);
+                appendTintedQuads(mc, st, model.getQuads(st, dir, rand, ModelData.EMPTY, null), dir, quadList);
+            }
+            rand.setSeed(42L);
+            appendTintedQuads(mc, st, model.getQuads(st, null, rand, ModelData.EMPTY, null), null, quadList);
+
+            if (!quadList.isEmpty()) {
+                full.add(new CachedGhostBlock(pos.getX(), pos.getY(), pos.getZ(), quadList));
+            }
+        }
+        mesh.fullBlocks = full;
+        return mesh;
+    }
+
+    private static void appendTintedQuads(Minecraft mc, BlockState st, List<BakedQuad> quads,
+                                          @Nullable Direction cullDir, List<TintedQuad> out) {
+        if (quads.isEmpty()) return;
+        for (BakedQuad q : quads) {
+            float r = 1.0f, g = 1.0f, b = 1.0f;
+            if (q.isTinted()) {
+                int tint = mc.getBlockColors().getColor(st, mc.level,
+                        mc.player != null ? mc.player.blockPosition() : BlockPos.ZERO, q.getTintIndex());
+                if (tint != -1) {
+                    r = ((tint >> 16) & 0xFF) / 255.0f;
+                    g = ((tint >> 8) & 0xFF) / 255.0f;
+                    b = (tint & 0xFF) / 255.0f;
+                }
+            }
+            Direction d = cullDir != null ? cullDir : q.getDirection();
+            float shade = switch (d) {
+                case UP -> 1.0f;
+                case DOWN -> 0.62f;
+                case NORTH, SOUTH -> 0.86f;
+                case EAST, WEST -> 0.76f;
+            };
+            out.add(new TintedQuad(q, r * shade, g * shade, b * shade));
+        }
+    }
+}

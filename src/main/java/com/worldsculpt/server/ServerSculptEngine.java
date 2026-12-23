@@ -1,0 +1,1450 @@
+package com.worldsculpt.server;
+
+import com.worldsculpt.WorldSculptMod;
+import com.worldsculpt.common.BuilderCapabilities;
+import com.worldsculpt.common.DeformUtil;
+import com.worldsculpt.common.ExtrudeUtil;
+import com.worldsculpt.common.GeometryParams;
+import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.S2CPreviewDataPacket;
+import com.worldsculpt.network.S2CSelectionAttrsPacket;
+import com.worldsculpt.network.S2CSelectionScanPacket;
+import com.worldsculpt.network.S2CSyncStatePacket;
+import com.worldsculpt.network.SculptNetwork;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.QuartPos;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.chunk.ChunkStatus;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraftforge.registries.ForgeRegistries;
+
+import javax.annotation.Nullable;
+import java.io.File;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
+
+/**
+ * 100% pure native Forge 1.20.1 building & sculpting engine (zero external mod dependencies).
+ */
+public final class ServerSculptEngine {
+    private static final long SCAN_EXACT_LIMIT = 500_000L;
+    private static final int MAX_REGEN_CHUNKS = 64;
+
+    public static final class PlayerSession {
+        public final SculptRegion region = new SculptRegion();
+        @Nullable public SculptClipboard clipboard = null;
+        @Nullable public SculptRegion pendingMoveSource = null;
+    }
+
+    private static final Map<UUID, PlayerSession> SESSIONS = new ConcurrentHashMap<>();
+
+    private ServerSculptEngine() {}
+
+    public static PlayerSession getSession(ServerPlayer player) {
+        return SESSIONS.computeIfAbsent(player.getUUID(), id -> new PlayerSession());
+    }
+
+    public static void cleanupPlayer(UUID id) {
+        SESSIONS.remove(id);
+        SculptHistory.cleanupPlayer(id);
+    }
+
+    public static boolean hasPermission(ServerPlayer player) {
+        return player.hasPermissions(2) || player.isCreative();
+    }
+
+    public static void syncState(ServerPlayer player, String statusMsg, boolean isError) {
+        try {
+            PlayerSession session = getSession(player);
+            SculptRegion reg = session.region;
+            boolean perm = hasPermission(player);
+            boolean hasSel = reg.isDefined();
+            BlockPos pos1 = reg.getPos1();
+            BlockPos pos2 = reg.getPos2();
+            BlockPos min = reg.getMin();
+            BlockPos max = reg.getMax();
+            long volume = hasSel ? reg.getVolume() : 0L;
+            List<BlockPos> extraPoints = reg.getExtraPoints();
+
+            BuilderCapabilities caps = ServerEvents.getCaps(player);
+            SculptNetwork.sendToPlayer(player, new S2CSyncStatePacket(
+                    true, perm, reg.getShape(), reg.getMagicMode(),
+                    reg.getMagicSelectType(), reg.getMagicGap(), reg.getMagicRangeXZ(), reg.getMagicRangeY(),
+                    reg.canUndoPoint(),
+                    hasSel, pos1, pos2, min, max, volume,
+                    extraPoints, SchemCodec.listSchematics(), ServerEvents.getHistory(player),
+                    caps.toTag(), statusMsg, isError
+            ));
+        } catch (Throwable t) {
+            WorldSculptMod.LOGGER.error("Failed to sync WorldSculpt state", t);
+            SculptNetwork.sendToPlayer(player, new S2CSyncStatePacket(
+                    true, hasPermission(player), 0, 0, 0, 1, 8, 4, false, false, null, null, null, null, 0L,
+                    List.of(), SchemCodec.listSchematics(), ServerEvents.getHistory(player),
+                    ServerEvents.getCaps(player).toTag(), "同步状态失败: " + t.getMessage(), true
+            ));
+        }
+    }
+
+    private static void sendMagicPreview(ServerPlayer player, SculptRegion region) {
+        SculptNetwork.sendToPlayer(player, region.buildMagicPreviewPacket());
+    }
+
+    public static void handleAction(ServerPlayer player, C2SActionPacket pkt) {
+        if (pkt.action == C2SActionPacket.ActionType.REQUEST_SYNC
+                || pkt.action == C2SActionPacket.ActionType.SCHEM_LIST) {
+            syncState(player, "", false);
+            return;
+        }
+        if (!hasPermission(player)) {
+            syncState(player, "需要创造模式或 OP 权限才能使用塑界工坊功能", true);
+            return;
+        }
+
+        try {
+            ServerLevel level = player.serverLevel();
+            PlayerSession session = getSession(player);
+            CompoundTag d = pkt.data;
+
+            switch (pkt.action) {
+                case SET_SELECTION_SHAPE -> handleSetSelectionShape(player, session, d.getInt("shape"));
+                case SET_MAGIC_MODE -> {
+                    if (d.contains("magicMode")) session.region.setMagicMode(d.getInt("magicMode"));
+                    if (d.contains("magicSelectType")) session.region.setMagicSelectType(d.getInt("magicSelectType"));
+                    if (d.contains("magicGap")) session.region.setMagicGap(d.getInt("magicGap"));
+                    if (d.contains("magicRangeXZ")) session.region.setMagicRangeXZ(d.getInt("magicRangeXZ"));
+                    if (d.contains("magicRangeY")) session.region.setMagicRangeY(d.getInt("magicRangeY"));
+                    String toast = d.getString("toast");
+                    if (toast.isEmpty()) {
+                        String[] mNames = {"单材质", "全非空气", "混色白名单"};
+                        String typeName = session.region.getMagicSelectType() == SculptRegion.MAGIC_SELECT_RANGE
+                                ? ("范围 XZ±" + session.region.getMagicRangeXZ() + " Y±" + session.region.getMagicRangeY())
+                                : ("连通[" + new String[]{"仅面邻", "含斜连", "隔1格", "隔2格"}[session.region.getMagicGap()] + "]");
+                        toast = "魔棒已更新: " + typeName + " / " + mNames[session.region.getMagicMode()];
+                    }
+                    syncState(player, toast, false);
+                }
+                case SELECT_POINT -> handleSelectPoint(player, level, session, d);
+                case SELECT_UNDO_POINT -> {
+                    if (session.region.undoLastPoint()) {
+                        if (session.region.getShape() == SculptRegion.SHAPE_MAGIC) {
+                            sendMagicPreview(player, session.region);
+                        }
+                        syncState(player, "已撤回上一个选点", false);
+                    } else {
+                        syncState(player, "没有可撤回的选点", true);
+                    }
+                }
+                case DESELECT -> {
+                    session.region.clear();
+                    session.pendingMoveSource = null;
+                    sendMagicPreview(player, session.region);
+                    syncState(player, "已取消选区", false);
+                }
+                case SCAN_SELECTION -> handleScanSelection(player, level, session);
+                case SCAN_SELECTION_ATTRS -> handleScanSelectionAttrs(player, level, session);
+                case BATCH_EDIT_BLOCK_STATE -> handleBatchEditBlockState(player, level, session, d);
+                case REQUEST_SEL_SNAPSHOT -> handleSelectionSnapshot(player, level, session);
+                case FILL -> handleFill(player, level, session, d.getString("pattern"));
+                case REPLACE -> handleReplace(player, level, session, d.getString("from"), d.getString("to"),
+                        !d.contains("preserveStates") || d.getBoolean("preserveStates"));
+                case WALLS -> handleWallsOrFaces(player, level, session, d.getString("pattern"), false);
+                case FACES -> handleWallsOrFaces(player, level, session, d.getString("pattern"), true);
+                case FRAME -> handleFrame(player, level, session, d.getString("pattern"));
+                case CLEAR -> handleClear(player, level, session);
+                case STACK -> handleStack(player, level, session, d.getInt("dir"), d.getInt("count"));
+                case SMOOTH -> handleSmoothRegion(player, level, session, Math.max(1, Math.min(20, d.getInt("iter"))));
+                case REGEN -> handleRegen(player, level, session);
+                case EXPAND -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 0);
+                case CONTRACT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 1);
+                case SHIFT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 2);
+                case SET_BIOME -> handleSetBiome(player, level, session, d.getString("biome"));
+                case UNDO -> handleUndoRedo(player, true);
+                case REDO -> handleUndoRedo(player, false);
+                case COPY -> handleCopy(player, level, session, false);
+                case PREPARE_MOVE -> handleCopy(player, level, session, true);
+                case PASTE -> handlePaste(player, level, session, d);
+                case SCHEM_SAVE -> handleSchemSave(player, level, session, d.getString("name"));
+                case SCHEM_LOAD -> handleSchemLoad(player, session, d.getString("name"));
+                case SCHEM_DELETE -> handleSchemDelete(player, d.getString("name"));
+                case SCHEM_RANDOM_STAMP -> handleSchemRandomStamp(player, level, d);
+                case GEOMETRY_APPLY -> handleGeometryApply(player, level, d);
+                case EXTRUDE_APPLY -> handleExtrudeApply(player, level, d);
+                case ROTATE_COPIES_APPLY -> handleRotateCopiesApply(player, level, session, d);
+                case DEFORM_APPLY -> handleDeformApply(player, level, session, d);
+                case BRUSH_APPLY -> handleBrushApply(player, level, d);
+                case SHATTER_APPLY -> handleShatterApply(player, level, session, d);
+                default -> {}
+            }
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            syncState(player, e.getMessage(), true);
+        } catch (Throwable t) {
+            WorldSculptMod.LOGGER.error("WorldSculpt action error: " + pkt.action, t);
+            syncState(player, "操作失败: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()), true);
+        }
+    }
+
+    private static SculptRegion requireDefinedSelection(PlayerSession session) {
+        if (!session.region.isDefined()) {
+            throw new IllegalStateException("请先进入选区模式并框选区域！");
+        }
+        return session.region;
+    }
+
+    private static SculptHistory.EditBatch newBatch(ServerPlayer player, ServerLevel level) {
+        return new SculptHistory.EditBatch(level, ServerEvents.getCaps(player).noUpdates);
+    }
+
+    // ==================== MULTI-SHAPE SELECTIONS ====================
+
+    private static void handleSetSelectionShape(ServerPlayer player, PlayerSession session, int shape) {
+        int s = Math.max(0, Math.min(5, shape));
+        session.region.setShape(s);
+        session.pendingMoveSource = null;
+        sendMagicPreview(player, session.region);
+        String[] names = {"长方体", "多边形(2D柱)", "凸多面体(3D)", "椭球体", "圆柱体", "魔棒选区"};
+        syncState(player, "选区形状已切换为: " + names[s], false);
+    }
+
+    private static void handleSelectPoint(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        boolean primary = d.getBoolean("primary");
+        BlockPos pos = BlockPos.of(d.getLong("pos"));
+        int magicOp = d.getInt("magicOp");
+        boolean singleBlock = d.getBoolean("magicSingleBlock");
+        if (d.contains("magicMode")) session.region.setMagicMode(d.getInt("magicMode"));
+        if (d.contains("magicSelectType")) session.region.setMagicSelectType(d.getInt("magicSelectType"));
+        if (d.contains("magicGap")) session.region.setMagicGap(d.getInt("magicGap"));
+        if (d.contains("magicRangeXZ")) session.region.setMagicRangeXZ(d.getInt("magicRangeXZ"));
+        if (d.contains("magicRangeY")) session.region.setMagicRangeY(d.getInt("magicRangeY"));
+        Set<String> whitelist = new HashSet<>();
+        if (d.contains("whitelist", 9)) {
+            ListTag wl = d.getList("whitelist", 8);
+            for (int i = 0; i < wl.size(); i++) whitelist.add(wl.getString(i));
+        }
+
+        String msg = session.region.selectPoint(level, primary, pos, magicOp, singleBlock, whitelist);
+        if (session.region.getShape() == SculptRegion.SHAPE_MAGIC) {
+            sendMagicPreview(player, session.region);
+        }
+        syncState(player, msg, false);
+    }
+
+    // ==================== SCAN, BATCH ATTRIBUTES & SNAPSHOT ====================
+
+    private static void handleScanSelection(ServerPlayer player, ServerLevel level, PlayerSession session) {
+        SculptRegion region = requireDefinedSelection(session);
+        Map<Block, Long> counts = new HashMap<>();
+        long volume;
+        boolean sampled = false;
+
+        if (region.getShape() == SculptRegion.SHAPE_MAGIC) {
+            Set<BlockPos> magic = region.getMagicBlocks();
+            volume = magic.size();
+            for (BlockPos bp : magic) counts.merge(level.getBlockState(bp).getBlock(), 1L, Long::sum);
+        } else {
+            BlockPos min = region.getMin();
+            BlockPos max = region.getMax();
+            volume = region.getVolume();
+            sampled = volume > SCAN_EXACT_LIMIT;
+            int step = sampled ? Math.max(2, (int) Math.ceil(Math.cbrt((double) volume / SCAN_EXACT_LIMIT))) : 1;
+            long strideW = (long) step * step * step;
+            BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+            for (int x = min.getX(); x <= max.getX(); x += step) {
+                for (int y = min.getY(); y <= max.getY(); y += step) {
+                    for (int z = min.getZ(); z <= max.getZ(); z += step) {
+                        if (!region.contains(x, y, z)) continue;
+                        mpos.set(x, y, z);
+                        counts.merge(level.getBlockState(mpos).getBlock(), strideW, Long::sum);
+                    }
+                }
+            }
+        }
+
+        List<S2CSelectionScanPacket.BlockCount> list = new ArrayList<>();
+        for (Map.Entry<Block, Long> e : counts.entrySet()) {
+            ResourceLocation id = ForgeRegistries.BLOCKS.getKey(e.getKey());
+            if (id != null) list.add(new S2CSelectionScanPacket.BlockCount(id.toString(), e.getValue()));
+        }
+        list.sort(Comparator.comparingLong(S2CSelectionScanPacket.BlockCount::count).reversed());
+        if (list.size() > 64) list = new ArrayList<>(list.subList(0, 64));
+        SculptNetwork.sendToPlayer(player, new S2CSelectionScanPacket(volume, sampled, list));
+    }
+
+    private static void handleScanSelectionAttrs(ServerPlayer player, ServerLevel level, PlayerSession session) {
+        if (!session.region.isDefined()) {
+            SculptNetwork.sendToPlayer(player, new S2CSelectionAttrsPacket(List.of()));
+            return;
+        }
+        Map<Block, Long> counts = new HashMap<>();
+        Map<Block, BlockState> samples = new HashMap<>();
+        session.region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
+            BlockState st = level.getBlockState(bp);
+            if (st.isAir() || st.getProperties().isEmpty()) return;
+            Block b = st.getBlock();
+            counts.merge(b, 1L, Long::sum);
+            samples.putIfAbsent(b, st);
+        });
+
+        List<S2CSelectionAttrsPacket.AttrBlockEntry> list = new ArrayList<>();
+        for (Map.Entry<Block, Long> e : counts.entrySet()) {
+            ResourceLocation id = ForgeRegistries.BLOCKS.getKey(e.getKey());
+            if (id == null) continue;
+            list.add(new S2CSelectionAttrsPacket.AttrBlockEntry(
+                    id.toString(),
+                    BlockStateParser.serialize(samples.get(e.getKey())),
+                    e.getValue()
+            ));
+        }
+        list.sort(Comparator.comparingLong(S2CSelectionAttrsPacket.AttrBlockEntry::count).reversed());
+        if (list.size() > 32) list = new ArrayList<>(list.subList(0, 32));
+        SculptNetwork.sendToPlayer(player, new S2CSelectionAttrsPacket(list));
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void handleBatchEditBlockState(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        SculptRegion region = requireDefinedSelection(session);
+        String targetBlockId = d.getString("blockId"); // empty = all blocks that have this property
+        String propName = d.getString("propName");
+        String propValStr = d.getString("propValue");
+        if (propName.isEmpty() || propValStr.isEmpty()) return;
+
+        Block filterBlock = null;
+        if (!targetBlockId.isEmpty()) {
+            ResourceLocation rl = ResourceLocation.tryParse(targetBlockId);
+            if (rl != null) filterBlock = ForgeRegistries.BLOCKS.getValue(rl);
+        }
+        final Block finalFilter = filterBlock;
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
+            BlockState st = level.getBlockState(bp);
+            if (st.isAir()) return;
+            if (finalFilter != null && st.getBlock() != finalFilter) return;
+            Property prop = st.getBlock().getStateDefinition().getProperty(propName);
+            if (prop == null || !st.hasProperty(prop)) return;
+            Optional parsedVal = prop.getValue(propValStr);
+            if (parsedVal.isPresent()) {
+                BlockState next = st.setValue(prop, (Comparable) parsedVal.get());
+                if (next != st) {
+                    CompoundTag be = st.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, bp) : null;
+                    batch.setBlock(bp, next, be);
+                }
+            }
+        });
+
+        int affected = batch.commit(player, "批量改属性 " + propName + "=" + propValStr + " (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已批量修改 " + affected + " 个方块的 " + propName + " = " + propValStr, false);
+    }
+
+    private static void handleSelectionSnapshot(ServerPlayer player, ServerLevel level, PlayerSession session) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptClipboard snap = SculptClipboard.captureFromRegion(level, region, false, player.blockPosition());
+        SculptNetwork.sendToPlayer(player, snap.buildPreviewPacket(S2CPreviewDataPacket.KIND_SELECTION_SNAPSHOT));
+    }
+
+    // ==================== REGION OPERATIONS ====================
+
+    private static void handleFill(ServerPlayer player, ServerLevel level, PlayerSession session, String patternStr) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptPattern pattern = SculptPattern.parse(patternStr);
+        Random rnd = new Random();
+        SculptHistory.EditBatch batch = newBatch(player, level);
+
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> batch.setBlock(bp, pattern.sample(rnd)));
+        int affected = batch.commit(player, "填充选区 (" + batch.getChangedCount() + " 格)");
+        String suffix = batch.hasHitLimit() ? "（已达单次 " + SculptHistory.MAX_CHANGED_BLOCKS + " 格上限）" : "";
+        syncState(player, "已填充 " + affected + " 个方块" + suffix, false);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static BlockState copyMatchingProperties(BlockState source, BlockState target) {
+        BlockState out = target;
+        // First pass: exact same Property instance (facing, half, axis, shape, waterlogged, etc.)
+        for (Property prop : source.getProperties()) {
+            if (out.hasProperty(prop)) {
+                Comparable val = source.getValue(prop);
+                if (prop.getPossibleValues().contains(val)) {
+                    out = out.setValue(prop, val);
+                }
+            }
+        }
+        // Second pass: properties with identical name & compatible serialized value (e.g. facing/axis/north/south/east/west)
+        for (Property srcProp : source.getProperties()) {
+            Property dstProp = out.getBlock().getStateDefinition().getProperty(srcProp.getName());
+            if (dstProp != null && dstProp != srcProp && out.hasProperty(dstProp)) {
+                String valName = srcProp.getName(source.getValue(srcProp));
+                Optional parsed = dstProp.getValue(valName);
+                if (parsed.isPresent()) {
+                    out = out.setValue(dstProp, (Comparable) parsed.get());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasConnectableProperty(BlockState state) {
+        var def = state.getBlock().getStateDefinition();
+        return def.getProperty("north") != null
+                || def.getProperty("south") != null
+                || def.getProperty("east") != null
+                || def.getProperty("west") != null
+                || def.getProperty("shape") != null
+                || def.getProperty("in_wall") != null;
+    }
+
+    private static void handleReplace(ServerPlayer player, ServerLevel level, PlayerSession session,
+                                      String fromMaskStr, String toPatternStr, boolean preserveStates) {
+        SculptRegion region = requireDefinedSelection(session);
+        Predicate<BlockState> mask = SculptPattern.parseMask(fromMaskStr);
+        SculptPattern pattern = SculptPattern.parse(toPatternStr);
+        Random rnd = new Random();
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        boolean noUpdates = ServerEvents.getCaps(player).noUpdates;
+
+        List<BlockPos> reconnectList = preserveStates ? new ArrayList<>() : null;
+
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS * 2, bp -> {
+            if (batch.hasHitLimit()) return;
+            BlockState oldState = level.getBlockState(bp);
+            if (mask.test(oldState)) {
+                BlockState next = pattern.sample(rnd);
+                if (preserveStates) {
+                    next = copyMatchingProperties(oldState, next);
+                }
+                if (batch.setBlock(bp, next) && reconnectList != null && !noUpdates && hasConnectableProperty(next)) {
+                    reconnectList.add(bp.immutable());
+                }
+            }
+        });
+
+        // Reconnect fences, glass panes, iron bars, walls, and stairs cleanly to all neighbors!
+        if (reconnectList != null && !reconnectList.isEmpty()) {
+            for (BlockPos bp : reconnectList) {
+                BlockState cur = level.getBlockState(bp);
+                BlockState updated = cur;
+                for (Direction dir : Direction.values()) {
+                    BlockPos nbPos = bp.relative(dir);
+                    updated = updated.updateShape(dir, level.getBlockState(nbPos), level, bp, nbPos);
+                }
+                if (updated != cur) {
+                    batch.setBlock(bp, updated);
+                }
+            }
+        }
+
+        int affected = batch.commit(player, "替换方块 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已替换 " + affected + " 个方块" + (preserveStates ? "（已保留朝向与连接状态）" : ""), false);
+    }
+
+    private static void handleWallsOrFaces(ServerPlayer player, ServerLevel level, PlayerSession session,
+                                           String patternStr, boolean includeTopBottom) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptPattern pattern = SculptPattern.parse(patternStr);
+        Random rnd = new Random();
+        SculptHistory.EditBatch batch = newBatch(player, level);
+
+        BlockPos min = region.getMin();
+        BlockPos max = region.getMax();
+        boolean isCuboid = region.getShape() == SculptRegion.SHAPE_CUBOID;
+
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS * 2, bp -> {
+            if (batch.hasHitLimit()) return;
+            int x = bp.getX(), y = bp.getY(), z = bp.getZ();
+            boolean onBoundary;
+            if (isCuboid) {
+                onBoundary = (x == min.getX() || x == max.getX() || z == min.getZ() || z == max.getZ())
+                        || (includeTopBottom && (y == min.getY() || y == max.getY()));
+            } else {
+                onBoundary = !region.contains(x + 1, y, z) || !region.contains(x - 1, y, z)
+                        || !region.contains(x, y, z + 1) || !region.contains(x, y, z - 1)
+                        || (includeTopBottom && (!region.contains(x, y + 1, z) || !region.contains(x, y - 1, z)));
+            }
+            if (onBoundary) batch.setBlock(bp, pattern.sample(rnd));
+        });
+        String label = includeTopBottom ? "生成空心外框" : "生成四面墙";
+        int affected = batch.commit(player, label + " (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已" + label + "，共 " + affected + " 个方块", false);
+    }
+
+    /**
+     * Fills ONLY the 12 outer edges (skeleton wireframe / pillars + beams) of the selection, leaving all 6 faces empty!
+     */
+    private static void handleFrame(ServerPlayer player, ServerLevel level, PlayerSession session, String patternStr) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptPattern pattern = SculptPattern.parse(patternStr);
+        Random rnd = new Random();
+        SculptHistory.EditBatch batch = newBatch(player, level);
+
+        BlockPos min = region.getMin();
+        BlockPos max = region.getMax();
+        boolean isCuboid = region.getShape() == SculptRegion.SHAPE_CUBOID;
+
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS * 2, bp -> {
+            if (batch.hasHitLimit()) return;
+            int x = bp.getX(), y = bp.getY(), z = bp.getZ();
+            boolean onEdge;
+            if (isCuboid) {
+                int boundaryAxes = 0;
+                if (x == min.getX() || x == max.getX()) boundaryAxes++;
+                if (y == min.getY() || y == max.getY()) boundaryAxes++;
+                if (z == min.getZ() || z == max.getZ()) boundaryAxes++;
+                onEdge = boundaryAxes >= 2;
+            } else {
+                int boundaryAxes = 0;
+                if (!region.contains(x + 1, y, z) || !region.contains(x - 1, y, z)) boundaryAxes++;
+                if (!region.contains(x, y + 1, z) || !region.contains(x, y - 1, z)) boundaryAxes++;
+                if (!region.contains(x, y, z + 1) || !region.contains(x, y, z - 1)) boundaryAxes++;
+                onEdge = boundaryAxes >= 2;
+            }
+            if (onEdge) batch.setBlock(bp, pattern.sample(rnd));
+        });
+
+        int affected = batch.commit(player, "生成棱边框架 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已生成纯棱边框架，共 " + affected + " 个方块", false);
+    }
+
+    private static void handleClear(ServerPlayer player, ServerLevel level, PlayerSession session) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockState air = Blocks.AIR.defaultBlockState();
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> batch.setBlock(bp, air));
+        int affected = batch.commit(player, "清空选区 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已清空 " + affected + " 个方块", false);
+    }
+
+    private static void handleStack(ServerPlayer player, ServerLevel level, PlayerSession session,
+                                    int dirOrdinal, int count) {
+        SculptRegion region = requireDefinedSelection(session);
+        int safeCount = Math.max(1, Math.min(64, count));
+        Direction dir = directionFromOrdinalOrLook(player, dirOrdinal);
+        SculptClipboard snap = SculptClipboard.captureFromRegion(level, region, true, player.blockPosition());
+        BlockPos min = region.getMin();
+
+        int stepX = dir.getStepX() * snap.sizeX;
+        int stepY = dir.getStepY() * snap.sizeY;
+        int stepZ = dir.getStepZ() * snap.sizeZ;
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        for (int c = 1; c <= safeCount; c++) {
+            BlockPos destMin = min.offset(stepX * c, stepY * c, stepZ * c);
+            snap.paste(batch, level, destMin, 0, false, false, false, true, BlockPos.ZERO);
+            if (batch.hasHitLimit()) break;
+        }
+        int affected = batch.commit(player, "沿" + directionNameCn(dir) + "堆叠×" + safeCount);
+        syncState(player, "已沿 " + directionNameCn(dir) + " 堆叠 " + safeCount + " 次（" + affected + " 格）", false);
+    }
+
+    private static void handleSmoothRegion(ServerPlayer player, ServerLevel level, PlayerSession session, int iterations) {
+        SculptRegion region = requireDefinedSelection(session);
+        BlockPos min = region.getMin();
+        BlockPos max = region.getMax();
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        applyGaussianSmooth(batch, level, min.getX(), min.getY(), min.getZ(), max.getX(), max.getY(), max.getZ(),
+                iterations, -1, 0, 0, 0);
+        int affected = batch.commit(player, "平滑选区 (" + iterations + " 次)");
+        syncState(player, "已平滑地形（迭代 " + iterations + " 次，改动 " + affected + " 格）", false);
+    }
+
+    /**
+     * 100% pure-native //regen using vanilla 1.20.1 ChunkGenerator on temporary ProtoChunks.
+     * Generates fresh biomes, noise terrain, surface rules, caves/carvers, and biome decorations,
+     * then writes ONLY blocks & biomes inside the player's selection into a single Undo/Redo EditBatch!
+     */
+    private static void handleRegen(ServerPlayer player, ServerLevel level, PlayerSession session) {
+        SculptRegion region = requireDefinedSelection(session);
+        BlockPos min = region.getMin();
+        BlockPos max = region.getMax();
+        int minCx = min.getX() >> 4;
+        int maxCx = max.getX() >> 4;
+        int minCz = min.getZ() >> 4;
+        int maxCz = max.getZ() >> 4;
+
+        int spanCx = maxCx - minCx + 1;
+        int spanCz = maxCz - minCz + 1;
+        if (spanCx * spanCz > MAX_REGEN_CHUNKS) {
+            throw new IllegalStateException("重生成范围过大（最多 " + MAX_REGEN_CHUNKS + " 个区块，请缩小选区）");
+        }
+
+        ServerChunkCache chunkSource = level.getChunkSource();
+        ChunkGenerator generator = chunkSource.getGenerator();
+        RandomState randomState = chunkSource.randomState();
+        Registry<Biome> biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
+        long seed = level.getSeed();
+
+        // Build a 1-chunk padded ProtoChunk grid so buildSurface, applyCarvers, and applyBiomeDecoration have neighbors!
+        int padMinCx = minCx - 1, padMaxCx = maxCx + 1;
+        int padMinCz = minCz - 1, padMaxCz = maxCz + 1;
+        Map<Long, ProtoChunk> protoMap = new HashMap<>();
+
+        for (int cx = padMinCx; cx <= padMaxCx; cx++) {
+            for (int cz = padMinCz; cz <= padMaxCz; cz++) {
+                ChunkPos cp = new ChunkPos(cx, cz);
+                ProtoChunk pc = new ProtoChunk(cp, UpgradeData.EMPTY, level, biomeRegistry, null);
+                generator.createBiomes(Runnable::run, randomState, Blender.empty(), level.structureManager(), pc).join();
+                pc.setStatus(ChunkStatus.BIOMES);
+                generator.fillFromNoise(Runnable::run, Blender.empty(), randomState, level.structureManager(), pc).join();
+                pc.setStatus(ChunkStatus.NOISE);
+                protoMap.put(cp.toLong(), pc);
+            }
+        }
+
+        // Surface & Carvers on target + padding chunks
+        for (int cx = padMinCx; cx <= padMaxCx; cx++) {
+            for (int cz = padMinCz; cz <= padMaxCz; cz++) {
+                ProtoChunk pc = protoMap.get(ChunkPos.asLong(cx, cz));
+                WorldGenRegion singleRegion = new WorldGenRegion(level, List.of(pc), ChunkStatus.SURFACE, 0);
+                generator.buildSurface(singleRegion, level.structureManager(), randomState, pc);
+                pc.setStatus(ChunkStatus.SURFACE);
+                WorldGenRegion carverRegion = new WorldGenRegion(level, List.of(pc), ChunkStatus.CARVERS, 0);
+                generator.applyCarvers(carverRegion, seed, randomState, level.getBiomeManager(),
+                        level.structureManager(), pc, GenerationStep.Carving.AIR);
+                generator.applyCarvers(carverRegion, seed, randomState, level.getBiomeManager(),
+                        level.structureManager(), pc, GenerationStep.Carving.LIQUID);
+                pc.setStatus(ChunkStatus.CARVERS);
+            }
+        }
+
+        // Biome decoration (trees, grass, ores, flowers, lakes) on each target chunk using its 3x3 neighbor grid!
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                List<ChunkAccess> grid3x3 = new ArrayList<>(9);
+                for (int dz = -1; dz <= 1; dz++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        grid3x3.add(protoMap.get(ChunkPos.asLong(cx + dx, cz + dz)));
+                    }
+                }
+                ProtoChunk center = protoMap.get(ChunkPos.asLong(cx, cz));
+                try {
+                    WorldGenRegion decoRegion = new WorldGenRegion(level, grid3x3, ChunkStatus.FEATURES, 1);
+                    generator.applyBiomeDecoration(decoRegion, center, level.structureManager());
+                    center.setStatus(ChunkStatus.FEATURES);
+                } catch (Throwable ignored) {
+                    // Some modded features may require full chunk structures; terrain/surface/caves remain intact
+                }
+            }
+        }
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
+            ProtoChunk pc = protoMap.get(ChunkPos.asLong(bp.getX() >> 4, bp.getZ() >> 4));
+            if (pc == null) return;
+            BlockState regenState = pc.getBlockState(bp);
+            batch.setBlock(bp, regenState);
+        });
+
+        // Also restore original biomes inside selection
+        int qMinX = QuartPos.fromBlock(min.getX()), qMaxX = QuartPos.fromBlock(max.getX());
+        int qMinY = QuartPos.fromBlock(min.getY()), qMaxY = QuartPos.fromBlock(max.getY());
+        int qMinZ = QuartPos.fromBlock(min.getZ()), qMaxZ = QuartPos.fromBlock(max.getZ());
+        for (int qx = qMinX; qx <= qMaxX; qx++) {
+            int cx = QuartPos.toBlock(qx) >> 4;
+            for (int qz = qMinZ; qz <= qMaxZ; qz++) {
+                int cz = QuartPos.toBlock(qz) >> 4;
+                ProtoChunk pc = protoMap.get(ChunkPos.asLong(cx, cz));
+                if (pc == null) continue;
+                for (int qy = qMinY; qy <= qMaxY; qy++) {
+                    Holder<Biome> origBiome = pc.getNoiseBiome(qx, qy, qz);
+                    batch.setBiomeAtQuart(qx, qy, qz, origBiome);
+                }
+            }
+        }
+
+        int affected = batch.commit(player, "重生成自然地形 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已按世界种子重生成选区自然地形（更新 " + affected + " 格，支持撤销）", false);
+    }
+
+    private static void handleAdjustRegion(ServerPlayer player, PlayerSession session,
+                                           int dirOrdinal, int amount, int mode) {
+        SculptRegion region = requireDefinedSelection(session);
+        int safeAmt = Math.max(1, Math.min(256, amount));
+        Direction dir = directionFromOrdinalOrLook(player, dirOrdinal);
+        boolean ok = region.adjust(dir, safeAmt, mode);
+        if (!ok) {
+            syncState(player, "当前选区形状不支持该方向的调整操作", true);
+            return;
+        }
+        if (region.getShape() == SculptRegion.SHAPE_MAGIC) {
+            sendMagicPreview(player, region);
+        }
+        String verb = mode == 0 ? "扩张" : (mode == 1 ? "收缩" : "平移");
+        syncState(player, "选区已向 " + directionNameCn(dir) + " " + verb + " " + safeAmt + " 格", false);
+    }
+
+    private static void handleSetBiome(ServerPlayer player, ServerLevel level, PlayerSession session, String biomeId) {
+        SculptRegion region = requireDefinedSelection(session);
+        String idStr = biomeId.contains(":") ? biomeId : "minecraft:" + biomeId;
+        ResourceLocation rl = ResourceLocation.tryParse(idStr);
+        if (rl == null) {
+            syncState(player, "无效的生物群系 ID: " + idStr, true);
+            return;
+        }
+        Registry<Biome> biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
+        Optional<Holder.Reference<Biome>> holderOpt = biomeRegistry.getHolder(ResourceKey.create(Registries.BIOME, rl));
+        if (holderOpt.isEmpty()) {
+            syncState(player, "未找到生物群系: " + idStr, true);
+            return;
+        }
+        Holder<Biome> targetBiome = holderOpt.get();
+
+        BlockPos min = region.getMin();
+        BlockPos max = region.getMax();
+        int qMinX = QuartPos.fromBlock(min.getX()), qMaxX = QuartPos.fromBlock(max.getX());
+        int qMinY = QuartPos.fromBlock(min.getY()), qMaxY = QuartPos.fromBlock(max.getY());
+        int qMinZ = QuartPos.fromBlock(min.getZ()), qMaxZ = QuartPos.fromBlock(max.getZ());
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        int changedQuarts = 0;
+        for (int qx = qMinX; qx <= qMaxX; qx++) {
+            int bx = QuartPos.toBlock(qx) + 2;
+            for (int qz = qMinZ; qz <= qMaxZ; qz++) {
+                int bz = QuartPos.toBlock(qz) + 2;
+                for (int qy = qMinY; qy <= qMaxY; qy++) {
+                    int by = QuartPos.toBlock(qy) + 2;
+                    if (region.getShape() != SculptRegion.SHAPE_CUBOID
+                            && !region.contains(bx, by, bz)
+                            && !region.contains(QuartPos.toBlock(qx), QuartPos.toBlock(qy), QuartPos.toBlock(qz))) {
+                        continue;
+                    }
+                    if (batch.setBiomeAtQuart(qx, qy, qz, targetBiome)) changedQuarts++;
+                }
+            }
+        }
+        batch.commit(player, "设置群系: " + idStr);
+        syncState(player, "已将选区生物群系实时更新为 " + idStr + "（更新 " + changedQuarts + " 处群系格）", false);
+    }
+
+    private static void handleUndoRedo(ServerPlayer player, boolean isUndo) {
+        String msg = isUndo ? SculptHistory.undo(player) : SculptHistory.redo(player);
+        if (msg != null) {
+            syncState(player, msg, false);
+        } else {
+            syncState(player, isUndo ? "没有可撤销的操作了" : "没有可重做的操作了", true);
+        }
+    }
+
+    // ==================== COPY, CUT-MOVE & .SCHEM LIBRARY ====================
+
+    private static void handleCopy(ServerPlayer player, ServerLevel level, PlayerSession session, boolean isMoveMode) {
+        SculptRegion region = requireDefinedSelection(session);
+        SculptClipboard clipboard = SculptClipboard.captureFromRegion(level, region, true, player.blockPosition());
+        session.clipboard = clipboard;
+        session.pendingMoveSource = isMoveMode ? region.copy() : null;
+
+        int kind = isMoveMode ? S2CPreviewDataPacket.KIND_CLIPBOARD_MOVE : S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE;
+        S2CPreviewDataPacket preview = clipboard.buildPreviewPacket(kind);
+        SculptNetwork.sendToPlayer(player, preview);
+
+        String actionName = isMoveMode ? "已进入移动预览（原位将在确认后清除）" : "已复制选区";
+        syncState(player, actionName + "（非空气 " + preview.totalNonAir + " 格）", false);
+    }
+
+    private static void handlePaste(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        if (session.clipboard == null) {
+            throw new IllegalStateException("剪贴板为空，请先复制选区或加载蓝图！");
+        }
+        SculptClipboard cb = session.clipboard;
+        BlockPos targetPos = BlockPos.of(d.getLong("pos"));
+        int rotYSteps = d.getInt("rotY");
+        boolean flipX = d.getBoolean("flipX");
+        boolean flipZ = d.getBoolean("flipZ");
+        boolean ignoreAir = d.getBoolean("ignoreAir");
+        boolean cutMove = d.getBoolean("cutMove");
+        String anchorStr = d.getString("anchor");
+
+        int ax = cb.sizeX / 2, ay = 0, az = cb.sizeZ / 2;
+        if (anchorStr != null && !anchorStr.isEmpty()) {
+            String[] parts = anchorStr.split(",");
+            if (parts.length == 3) {
+                try {
+                    ax = Integer.parseInt(parts[0].trim());
+                    ay = Integer.parseInt(parts[1].trim());
+                    az = Integer.parseInt(parts[2].trim());
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        if (cutMove && session.pendingMoveSource != null) {
+            SculptRegion src = session.pendingMoveSource;
+            session.pendingMoveSource = null;
+            BlockState air = Blocks.AIR.defaultBlockState();
+            src.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> batch.setBlock(bp, air));
+        }
+
+        cb.paste(batch, level, targetPos, rotYSteps, flipX, flipZ, ignoreAir, true, new BlockPos(ax, ay, az));
+        String verb = cutMove ? "已移动建筑到 " : "已粘贴蓝图到 ";
+        batch.commit(player, verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")");
+        syncState(player, verb + "(" + targetPos.getX() + ", " + targetPos.getY() + ", " + targetPos.getZ() + ")", false);
+    }
+
+    private static void handleSchemSave(ServerPlayer player, ServerLevel level, PlayerSession session, String rawName)
+            throws Exception {
+        String clean = SchemCodec.sanitizeName(rawName);
+        if (clean.isEmpty()) {
+            syncState(player, "请输入有效的蓝图名称", true);
+            return;
+        }
+        SculptClipboard cb;
+        if (session.region.isDefined()) {
+            cb = SculptClipboard.captureFromRegion(level, session.region, true, player.blockPosition());
+        } else if (session.clipboard != null) {
+            cb = session.clipboard;
+        } else {
+            throw new IllegalStateException("请先框选区域或复制蓝图后再保存！");
+        }
+        File outFile = SchemCodec.resolveSaveFile(clean);
+        SchemCodec.writeSchem(cb, outFile);
+        ServerEvents.recordHistory(player, "保存蓝图: " + clean + ".schem");
+        syncState(player, "已永久保存蓝图: " + clean + ".schem", false);
+    }
+
+    private static void handleSchemLoad(ServerPlayer player, PlayerSession session, String fileName) throws Exception {
+        File file = SchemCodec.resolveExistingFile(fileName);
+        if (file == null || !file.exists()) {
+            syncState(player, "找不到蓝图文件: " + fileName, true);
+            return;
+        }
+        SculptClipboard cb = SchemCodec.readSchem(file);
+        session.clipboard = cb;
+        session.pendingMoveSource = null;
+
+        S2CPreviewDataPacket preview = cb.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
+        SculptNetwork.sendToPlayer(player, preview);
+        syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）", false);
+    }
+
+    private static void handleSchemDelete(ServerPlayer player, String fileName) {
+        File file = SchemCodec.resolveExistingFile(fileName);
+        if (file != null && file.exists() && file.delete()) {
+            syncState(player, "已删除蓝图: " + file.getName(), false);
+        } else {
+            syncState(player, "删除蓝图失败", true);
+        }
+    }
+
+    private static void handleSchemRandomStamp(ServerPlayer player, ServerLevel level, CompoundTag d) throws Exception {
+        ListTag names = d.getList("names", 8);
+        if (names.isEmpty()) {
+            syncState(player, "请先在蓝图库勾选至少 1 个随机撒点蓝图", true);
+            return;
+        }
+        Random rnd = new Random();
+        String chosen = names.getString(rnd.nextInt(names.size()));
+        File file = SchemCodec.resolveExistingFile(chosen);
+        if (file == null || !file.exists()) {
+            syncState(player, "蓝图不存在: " + chosen, true);
+            return;
+        }
+        SculptClipboard cb = SchemCodec.readSchem(file);
+        int rotSteps = d.getBoolean("randomRot") ? rnd.nextInt(4) : 0;
+        BlockPos target = BlockPos.of(d.getLong("pos"));
+        BlockPos anchor = new BlockPos(cb.sizeX / 2, 0, cb.sizeZ / 2);
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        cb.paste(batch, level, target, rotSteps, false, false, true, false, anchor);
+        batch.commit(player, "随机盖章: " + chosen);
+        syncState(player, "已随机盖章: " + chosen + "（旋转 " + (rotSteps * 90) + "°）", false);
+    }
+
+    // ==================== PARAMETRIC 3D GEOMETRY, CURVES & EXTRUDE ====================
+
+    private static void handleGeometryApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        GeometryParams gp = GeometryParams.fromTag(d.getCompound("geo"));
+        SculptPattern pattern = SculptPattern.parse(d.getString("pattern"));
+        List<BlockPos> points = gp.generate(GeometryParams.MAX_VOXELS);
+        Random rnd = new Random();
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        for (BlockPos p : points) {
+            BlockPos target = p;
+            if (gp.shapeType == GeometryParams.SHAPE_LINE_CURVE && gp.terrainHug) {
+                int topY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, p.getX(), p.getZ()) - 1;
+                target = new BlockPos(p.getX(), topY, p.getZ());
+            }
+            batch.setBlock(target, pattern.sample(rnd));
+        }
+        int affected = batch.commit(player, "生成3D几何/曲线 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "已生成立体几何/曲线（共 " + affected + " 格）", false);
+    }
+
+    private static void handleExtrudeApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        BlockPos start = BlockPos.of(d.getLong("pos"));
+        Direction face = Direction.from3DDataValue(d.getInt("face"));
+        int depth = Math.max(-24, Math.min(24, d.getInt("depth")));
+        if (depth == 0) return;
+
+        BlockState seedState = level.getBlockState(start);
+        if (seedState.isAir()) return;
+
+        Set<BlockPos> surface = ExtrudeUtil.findCoplanarSurface(
+                level, start, face, ExtrudeUtil.DEFAULT_SERVER_SURFACE_LIMIT);
+        List<BlockPos> targets = ExtrudeUtil.computeExtrudePositions(
+                surface, face, depth, SculptHistory.MAX_CHANGED_BLOCKS);
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockState fillState = depth > 0 ? seedState : Blocks.AIR.defaultBlockState();
+        for (BlockPos tp : targets) {
+            batch.setBlock(tp, fillState);
+        }
+        int affected = batch.commit(player, "面推拉挤出 " + (depth > 0 ? "+" : "") + depth + " (" + batch.getChangedCount() + " 格)");
+        syncState(player, "面推拉完成（共 " + affected + " 格）", false);
+    }
+
+    // ==================== RADIAL ARRAY (ROTATE COPIES) & 3D DEFORM ====================
+
+    private static void handleRotateCopiesApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        SculptRegion region = requireDefinedSelection(session);
+        DeformUtil.Params params = DeformUtil.Params.fromTag(d.getCompound("deform"));
+        SculptClipboard snap = SculptClipboard.captureFromRegion(level, region, false);
+
+        Map<BlockPos, BlockState> localSource = snap.extractNonAirStates();
+        Map<BlockPos, BlockState> output = DeformUtil.computeRotateCopies(
+                localSource, snap.sourceMin, snap.sizeX, snap.sizeY, snap.sizeZ, params, 300_000);
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        for (Map.Entry<BlockPos, BlockState> e : output.entrySet()) {
+            batch.setBlock(e.getKey(), e.getValue());
+        }
+        int affected = batch.commit(player, "环形旋转阵列×" + params.copyCount + " (" + batch.getChangedCount() + " 格)");
+        syncState(player, "环形旋转阵列完成（共 " + params.copyCount + " 份，放置 " + affected + " 格）", false);
+    }
+
+    private static void handleDeformApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        SculptRegion region = requireDefinedSelection(session);
+        DeformUtil.Params params = DeformUtil.Params.fromTag(d.getCompound("deform"));
+        boolean clearOriginal = d.getBoolean("clearOriginal");
+        SculptClipboard snap = SculptClipboard.captureFromRegion(level, region, false);
+
+        Map<BlockPos, BlockState> localSource = snap.extractNonAirStates();
+        Map<BlockPos, BlockState> output = DeformUtil.computeDeform(
+                localSource, snap.sourceMin, snap.sizeX, snap.sizeY, snap.sizeZ, params, 300_000);
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        if (clearOriginal) {
+            BlockState air = Blocks.AIR.defaultBlockState();
+            for (BlockPos rel : localSource.keySet()) batch.setBlock(snap.sourceMin.offset(rel), air);
+        }
+        for (Map.Entry<BlockPos, BlockState> e : output.entrySet()) {
+            batch.setBlock(e.getKey(), e.getValue());
+        }
+        String[] modeNames = {"旋转阵列", "扭转", "锥化", "弯曲", "错切", "任意角旋转"};
+        String mn = params.mode >= 0 && params.mode < modeNames.length ? modeNames[params.mode] : "变形";
+        int affected = batch.commit(player, "3D" + mn + " (" + batch.getChangedCount() + " 格)");
+        syncState(player, "3D " + mn + " 完成（共 " + affected + " 格）", false);
+    }
+
+    // ==================== AXIOM-STYLE SHATTER TOOL (破碎工具) ====================
+
+    private static void handleShatterApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        ShatterUtil.Params sp = ShatterUtil.Params.fromTag(d.getCompound("shatter"));
+        boolean applyToSelection = d.getBoolean("toSelection");
+        int maskMode = d.getInt("mask");
+        SculptPattern pattern = sp.useSelectedBlock ? SculptPattern.parse(d.getString("pattern")) : null;
+        Random rnd = new Random();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+
+        if (applyToSelection) {
+            SculptRegion region = requireDefinedSelection(session);
+            region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
+                BlockState st = level.getBlockState(bp);
+                if (st.isAir()) return;
+                if (ShatterUtil.isOnCrack(bp.getX(), bp.getY(), bp.getZ(), sp)) {
+                    batch.setBlock(bp, sp.useSelectedBlock && pattern != null ? pattern.sample(rnd) : air);
+                }
+            });
+            int affected = batch.commit(player, "选区破碎 (" + batch.getChangedCount() + " 格)");
+            syncState(player, "选区破碎完成（裂纹影响 " + affected + " 格）", false);
+            return;
+        }
+
+        BlockPos center = BlockPos.of(d.getLong("pos"));
+        int radius = Math.max(1, Math.min(24, d.getInt("radius")));
+        double rSq = (radius + 0.5) * (radius + 0.5);
+
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (sp.shape == ShatterUtil.SHAPE_SPHERE && (dx * dx + dy * dy + dz * dz > rSq)) continue;
+                    BlockPos bp = center.offset(dx, dy, dz);
+                    BlockState st = level.getBlockState(bp);
+                    if (st.isAir()) continue;
+                    if (!allowBrushMask(level, bp, maskMode)) continue;
+                    if (ShatterUtil.isOnCrack(bp.getX(), bp.getY(), bp.getZ(), sp)) {
+                        batch.setBlock(bp, sp.useSelectedBlock && pattern != null ? pattern.sample(rnd) : air);
+                    }
+                }
+            }
+        }
+        int affected = batch.commit(player, "破碎笔刷 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "破碎工具生效（半径 " + radius + "，裂纹 " + affected + " 格）", false);
+    }
+
+    // ==================== 12 NATIVE TERRAIN SCULPTING BRUSHES ====================
+
+    private static void handleBrushApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        BlockPos centerPos = BlockPos.of(d.getLong("pos"));
+        int brushType = d.getInt("type");
+        int radius = Math.max(1, Math.min(24, d.getInt("radius")));
+        int maskMode = d.getInt("mask");
+        int strength = Math.max(1, Math.min(8, d.contains("strength") ? d.getInt("strength") : 2));
+        String patternStr = d.getString("pattern");
+        Random rnd = new Random();
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        switch (brushType) {
+            case 0 -> { // Sphere
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                double rSq = (radius + 0.5) * (radius + 0.5);
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dy = -radius; dy <= radius; dy++) {
+                        for (int dz = -radius; dz <= radius; dz++) {
+                            if (dx * dx + dy * dy + dz * dz > rSq) continue;
+                            BlockPos p = centerPos.offset(dx, dy, dz);
+                            if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                        }
+                    }
+                }
+            }
+            case 1 -> { // Cylinder
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                double rSq = (radius + 0.5) * (radius + 0.5);
+                int h = Math.max(1, radius / 2 + 1);
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        if (dx * dx + dz * dz > rSq) continue;
+                        for (int dy = 0; dy < h; dy++) {
+                            BlockPos p = centerPos.offset(dx, dy, dz);
+                            if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                        }
+                    }
+                }
+            }
+            case 2 -> { // Smooth
+                applyGaussianSmooth(batch, level,
+                        centerPos.getX() - radius, centerPos.getY() - radius, centerPos.getZ() - radius,
+                        centerPos.getX() + radius, centerPos.getY() + radius, centerPos.getZ() + radius,
+                        Math.max(1, strength), maskMode, centerPos.getX(), centerPos.getZ(), radius);
+            }
+            case 3, 4 -> { // Raise / Lower
+                boolean raise = (brushType == 3);
+                double sigma = Math.max(1.2, radius * 0.45);
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        double distSq = dx * dx + dz * dz;
+                        if (distSq > radius * radius) continue;
+                        double falloff = Math.exp(-distSq / (2.0 * sigma * sigma));
+                        int delta = (int) Math.round(falloff * strength * 1.4);
+                        if (delta <= 0) continue;
+                        int wx = centerPos.getX() + dx;
+                        int wz = centerPos.getZ() + dz;
+                        int topY = findLocalSurfaceY(level, wx, centerPos.getY(), wz, radius + 8);
+                        if (topY == Integer.MIN_VALUE) continue;
+                        if (raise) {
+                            BlockState topState = level.getBlockState(new BlockPos(wx, topY, wz));
+                            BlockState subState = level.getBlockState(new BlockPos(wx, topY - 1, wz));
+                            if (subState.isAir()) subState = topState;
+                            for (int k = 1; k <= delta; k++) {
+                                BlockPos p = new BlockPos(wx, topY + k, wz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, (k == delta) ? topState : subState);
+                            }
+                        } else {
+                            for (int k = 0; k < delta; k++) {
+                                BlockPos p = new BlockPos(wx, topY - k, wz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, air);
+                            }
+                        }
+                    }
+                }
+            }
+            case 5 -> { // Erosion
+                List<BlockPos> toRemove = new ArrayList<>();
+                Map<BlockPos, BlockState> toFill = new HashMap<>();
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dy = -radius; dy <= radius; dy++) {
+                        for (int dz = -radius; dz <= radius; dz++) {
+                            if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                            BlockPos p = centerPos.offset(dx, dy, dz);
+                            if (!allowBrushMask(level, p, maskMode)) continue;
+                            BlockState st = level.getBlockState(p);
+                            boolean isAir = st.isAir();
+                            int solidNeighbors = 0;
+                            BlockState sampleSolid = null;
+                            for (Direction dir : Direction.values()) {
+                                BlockState nb = level.getBlockState(p.relative(dir));
+                                if (!nb.isAir() && nb.getFluidState().isEmpty()) {
+                                    solidNeighbors++;
+                                    sampleSolid = nb;
+                                }
+                            }
+                            if (!isAir && solidNeighbors <= 2) toRemove.add(p);
+                            else if (isAir && solidNeighbors >= 5 && sampleSolid != null) toFill.put(p, sampleSolid);
+                        }
+                    }
+                }
+                for (BlockPos p : toRemove) batch.setBlock(p, air);
+                for (Map.Entry<BlockPos, BlockState> e : toFill.entrySet()) batch.setBlock(e.getKey(), e.getValue());
+            }
+            case 6 -> { // Flatten
+                int targetY = centerPos.getY();
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        if (dx * dx + dz * dz > radius * radius) continue;
+                        int wx = centerPos.getX() + dx;
+                        int wz = centerPos.getZ() + dz;
+                        int topY = findLocalSurfaceY(level, wx, targetY, wz, radius + 12);
+                        if (topY == Integer.MIN_VALUE) continue;
+                        if (topY > targetY) {
+                            for (int y = targetY + 1; y <= topY; y++) {
+                                BlockPos p = new BlockPos(wx, y, wz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, air);
+                            }
+                        } else if (topY < targetY) {
+                            BlockState surf = level.getBlockState(new BlockPos(wx, topY, wz));
+                            for (int y = topY + 1; y <= targetY; y++) {
+                                BlockPos p = new BlockPos(wx, y, wz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, surf);
+                            }
+                        }
+                    }
+                }
+            }
+            case 7 -> { // Surface Painter
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                int depth = Math.max(1, Math.min(6, strength));
+                List<BlockPos> targets = new ArrayList<>();
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dy = -radius; dy <= radius; dy++) {
+                        for (int dz = -radius; dz <= radius; dz++) {
+                            if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                            BlockPos p = centerPos.offset(dx, dy, dz);
+                            if (level.getBlockState(p).isAir()) continue;
+                            if (!allowBrushMask(level, p, maskMode)) continue;
+                            if (isWithinAirDepth(level, p, depth)) targets.add(p);
+                        }
+                    }
+                }
+                for (BlockPos p : targets) batch.setBlock(p, pat.sample(rnd));
+            }
+            case 8 -> { // Slope Paint
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                int minSlope = Math.max(1, strength);
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        if (dx * dx + dz * dz > radius * radius) continue;
+                        int wx = centerPos.getX() + dx;
+                        int wz = centerPos.getZ() + dz;
+                        int yC = findLocalSurfaceY(level, wx, centerPos.getY(), wz, radius + 8);
+                        if (yC == Integer.MIN_VALUE) continue;
+                        int yE = findLocalSurfaceY(level, wx + 1, yC, wz, 8);
+                        int yW = findLocalSurfaceY(level, wx - 1, yC, wz, 8);
+                        int yS = findLocalSurfaceY(level, wx, yC, wz + 1, 8);
+                        int yN = findLocalSurfaceY(level, wx, yC, wz - 1, 8);
+                        int maxDiff = 0;
+                        if (yE != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yE));
+                        if (yW != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yW));
+                        if (yS != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yS));
+                        if (yN != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yN));
+                        if (maxDiff >= minSlope) {
+                            for (int k = 0; k <= Math.min(3, maxDiff); k++) {
+                                BlockPos p = new BlockPos(wx, yC - k, wz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                            }
+                        }
+                    }
+                }
+            }
+            case 9 -> { // Noise Rock
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                long seed = centerPos.asLong() ^ System.nanoTime();
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dy = -radius; dy <= radius; dy++) {
+                        for (int dz = -radius; dz <= radius; dz++) {
+                            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz) / Math.max(1.0, radius);
+                            double noise = valueNoise3D((centerPos.getX() + dx) * 0.35, (centerPos.getY() + dy) * 0.35, (centerPos.getZ() + dz) * 0.35, seed);
+                            if (dist + (noise - 0.5) * 0.55 <= 0.88) {
+                                BlockPos p = centerPos.offset(dx, dy, dz);
+                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                            }
+                        }
+                    }
+                }
+            }
+            case 10 -> { // Flood Fill
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                BlockPos start = centerPos.above();
+                if (!level.getBlockState(start).isAir()) start = centerPos;
+                int maxDist = Math.max(8, radius * 3);
+                Queue<BlockPos> q = new ArrayDeque<>();
+                Set<BlockPos> visited = new HashSet<>();
+                q.add(start);
+                visited.add(start);
+                while (!q.isEmpty() && visited.size() < 4096) {
+                    BlockPos cur = q.poll();
+                    if (allowBrushMask(level, cur, maskMode)) batch.setBlock(cur, pat.sample(rnd));
+                    for (Direction dir : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
+                        BlockPos nb = cur.relative(dir);
+                        if (visited.contains(nb)) continue;
+                        if (Math.abs(nb.getX() - start.getX()) > maxDist || Math.abs(nb.getZ() - start.getZ()) > maxDist) continue;
+                        if (level.getBlockState(nb).isAir()) {
+                            visited.add(nb);
+                            q.add(nb);
+                        }
+                    }
+                }
+            }
+            case 11 -> { // Surface Scatter
+                SculptPattern pat = SculptPattern.parse(patternStr);
+                double chance = Math.min(0.85, 0.08 * strength);
+                for (int dx = -radius; dx <= radius; dx++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        if (dx * dx + dz * dz > radius * radius) continue;
+                        if (rnd.nextDouble() > chance) continue;
+                        int wx = centerPos.getX() + dx;
+                        int wz = centerPos.getZ() + dz;
+                        int topY = findLocalSurfaceY(level, wx, centerPos.getY(), wz, radius + 6);
+                        if (topY == Integer.MIN_VALUE) continue;
+                        BlockPos above = new BlockPos(wx, topY + 1, wz);
+                        if (level.getBlockState(above).isAir() && allowBrushMask(level, above, maskMode)) {
+                            batch.setBlock(above, pat.sample(rnd));
+                        }
+                    }
+                }
+            }
+            default -> {}
+        }
+
+        String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点"};
+        String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
+        int affected = batch.commit(player, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
+        syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格）", false);
+    }
+
+    // ==================== GAUSSIAN TERRAIN SMOOTHER & HELPERS ====================
+
+    private static void applyGaussianSmooth(SculptHistory.EditBatch batch, ServerLevel level,
+                                            int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                            int iterations, int maskMode, int circleCx, int circleCz, int circleRadius) {
+        int w = maxX - minX + 1;
+        int l = maxZ - minZ + 1;
+        if (w <= 0 || l <= 0 || (long) w * l > 200_000L) return;
+
+        int[] origH = new int[w * l];
+        double[] curH = new double[w * l];
+        BlockState[] topStates = new BlockState[w * l];
+        BlockState[] subStates = new BlockState[w * l];
+
+        int clampedMinY = Math.max(level.getMinBuildHeight(), minY);
+        int clampedMaxY = Math.min(level.getMaxBuildHeight() - 1, maxY);
+
+        for (int ix = 0; ix < w; ix++) {
+            int wx = minX + ix;
+            for (int iz = 0; iz < l; iz++) {
+                int wz = minZ + iz;
+                int idx = ix * l + iz;
+                int found = Integer.MIN_VALUE;
+                for (int y = clampedMaxY; y >= clampedMinY; y--) {
+                    BlockState st = level.getBlockState(new BlockPos(wx, y, wz));
+                    if (!st.isAir() && st.getFluidState().isEmpty()) {
+                        found = y;
+                        topStates[idx] = st;
+                        BlockState below = level.getBlockState(new BlockPos(wx, y - 1, wz));
+                        subStates[idx] = (!below.isAir() && below.getFluidState().isEmpty()) ? below : st;
+                        break;
+                    }
+                }
+                origH[idx] = found;
+                curH[idx] = found;
+            }
+        }
+
+        double[][] kernel = new double[5][5];
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                kernel[dx + 2][dz + 2] = Math.exp(-(dx * dx + dz * dz) / 2.0);
+            }
+        }
+
+        double[] nextH = new double[w * l];
+        for (int it = 0; it < iterations; it++) {
+            for (int ix = 0; ix < w; ix++) {
+                for (int iz = 0; iz < l; iz++) {
+                    int idx = ix * l + iz;
+                    if (origH[idx] == Integer.MIN_VALUE) {
+                        nextH[idx] = Integer.MIN_VALUE;
+                        continue;
+                    }
+                    double sum = 0.0, wSum = 0.0;
+                    for (int kx = -2; kx <= 2; kx++) {
+                        int nx = ix + kx;
+                        if (nx < 0 || nx >= w) continue;
+                        for (int kz = -2; kz <= 2; kz++) {
+                            int nz = iz + kz;
+                            if (nz < 0 || nz >= l) continue;
+                            int nIdx = nx * l + nz;
+                            if (origH[nIdx] == Integer.MIN_VALUE) continue;
+                            double kw = kernel[kx + 2][kz + 2];
+                            sum += curH[nIdx] * kw;
+                            wSum += kw;
+                        }
+                    }
+                    nextH[idx] = wSum > 0.0 ? (sum / wSum) : curH[idx];
+                }
+            }
+            System.arraycopy(nextH, 0, curH, 0, curH.length);
+        }
+
+        BlockState air = Blocks.AIR.defaultBlockState();
+        for (int ix = 0; ix < w; ix++) {
+            int wx = minX + ix;
+            for (int iz = 0; iz < l; iz++) {
+                int wz = minZ + iz;
+                if (circleRadius > 0) {
+                    int dx = wx - circleCx, dz = wz - circleCz;
+                    if (dx * dx + dz * dz > circleRadius * circleRadius) continue;
+                }
+                int idx = ix * l + iz;
+                int oldY = origH[idx];
+                if (oldY == Integer.MIN_VALUE) continue;
+                int newY = Math.max(clampedMinY, Math.min(clampedMaxY, (int) Math.round(curH[idx])));
+                if (newY == oldY) continue;
+
+                if (newY > oldY) {
+                    BlockState top = topStates[idx];
+                    BlockState sub = subStates[idx];
+                    for (int y = oldY; y <= newY; y++) {
+                        BlockPos p = new BlockPos(wx, y, wz);
+                        if (maskMode < 0 || allowBrushMask(level, p, maskMode)) batch.setBlock(p, (y == newY) ? top : sub);
+                    }
+                } else {
+                    for (int y = newY + 1; y <= oldY; y++) {
+                        BlockPos p = new BlockPos(wx, y, wz);
+                        if (maskMode < 0 || allowBrushMask(level, p, maskMode)) batch.setBlock(p, air);
+                    }
+                    BlockPos capPos = new BlockPos(wx, newY, wz);
+                    if (topStates[idx] != null && (maskMode < 0 || allowBrushMask(level, capPos, maskMode))) {
+                        batch.setBlock(capPos, topStates[idx]);
+                    }
+                }
+            }
+        }
+    }
+
+    private static int findLocalSurfaceY(ServerLevel level, int x, int hintY, int z, int searchHalfRange) {
+        int yHigh = Math.min(level.getMaxBuildHeight() - 2, hintY + searchHalfRange);
+        int yLow = Math.max(level.getMinBuildHeight(), hintY - searchHalfRange);
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+        for (int y = yHigh; y >= yLow; y--) {
+            m.set(x, y, z);
+            BlockState cur = level.getBlockState(m);
+            if (!cur.isAir() && cur.getFluidState().isEmpty()) {
+                m.set(x, y + 1, z);
+                BlockState above = level.getBlockState(m);
+                if (above.isAir() || !above.getFluidState().isEmpty()) return y;
+            }
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    private static boolean isWithinAirDepth(ServerLevel level, BlockPos pos, int depth) {
+        for (int d = 1; d <= depth; d++) {
+            if (level.getBlockState(pos.offset(0, d, 0)).isAir()
+                    || level.getBlockState(pos.offset(d, 0, 0)).isAir()
+                    || level.getBlockState(pos.offset(-d, 0, 0)).isAir()
+                    || level.getBlockState(pos.offset(0, 0, d)).isAir()
+                    || level.getBlockState(pos.offset(0, 0, -d)).isAir()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean allowBrushMask(ServerLevel level, BlockPos pos, int maskMode) {
+        if (maskMode == 0) return true;
+        BlockState st = level.getBlockState(pos);
+        return switch (maskMode) {
+            case 1 -> st.isAir();
+            case 2 -> !st.isAir();
+            case 3 -> !st.isAir() && isWithinAirDepth(level, pos, 1);
+            case 4 -> st.getFluidState().isEmpty();
+            default -> true;
+        };
+    }
+
+    private static double valueNoise3D(double x, double y, double z, long seed) {
+        int xi = (int) Math.floor(x), yi = (int) Math.floor(y), zi = (int) Math.floor(z);
+        double xf = x - xi, yf = y - yi, zf = z - zi;
+        double u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+        double c000 = hash01(xi, yi, zi, seed), c100 = hash01(xi + 1, yi, zi, seed);
+        double c010 = hash01(xi, yi + 1, zi, seed), c110 = hash01(xi + 1, yi + 1, zi, seed);
+        double c001 = hash01(xi, yi, zi + 1, seed), c101 = hash01(xi + 1, yi, zi + 1, seed);
+        double c011 = hash01(xi, yi + 1, zi + 1, seed), c111 = hash01(xi + 1, yi + 1, zi + 1, seed);
+        double x00 = c000 + u * (c100 - c000), x10 = c010 + u * (c110 - c010);
+        double x01 = c001 + u * (c101 - c001), x11 = c011 + u * (c111 - c011);
+        double y0 = x00 + v * (x10 - x00), y1 = x01 + v * (x11 - x01);
+        return y0 + w * (y1 - y0);
+    }
+
+    private static double hash01(int x, int y, int z, long seed) {
+        long h = seed ^ (x * 374761393L) ^ (y * 668265263L) ^ (z * 2147483647L);
+        h = (h ^ (h >>> 13)) * 1274126177L;
+        return ((h ^ (h >>> 16)) & 0xFFFFL) / 65535.0;
+    }
+
+    private static Direction directionFromOrdinalOrLook(ServerPlayer player, int ordinal) {
+        if (ordinal >= 0 && ordinal < Direction.values().length) return Direction.values()[ordinal];
+        return Direction.orderedByNearest(player)[0];
+    }
+
+    private static String directionNameCn(Direction d) {
+        return switch (d) {
+            case UP -> "上方";
+            case DOWN -> "下方";
+            case NORTH -> "北方(-Z)";
+            case SOUTH -> "南方(+Z)";
+            case WEST -> "西方(-X)";
+            case EAST -> "东方(+X)";
+        };
+    }
+}
