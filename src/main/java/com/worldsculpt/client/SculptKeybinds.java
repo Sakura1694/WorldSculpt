@@ -40,6 +40,10 @@ public final class SculptKeybinds {
     public static final KeyMapping QUICK_CLEAR     = makeKey("quick_clear", GLFW.GLFW_KEY_KP_SUBTRACT);
     public static final KeyMapping DESELECT        = makeUnbound("deselect");
     public static final KeyMapping SELECT_DISPLAY_ENTITY = makeUnbound("select_display_entity");
+    public static final KeyMapping PROJECTION_LAYER_UP   = makeUnbound("projection_layer_up");
+    public static final KeyMapping PROJECTION_LAYER_DOWN = makeUnbound("projection_layer_down");
+    public static final KeyMapping PROJECTION_TOGGLE     = makeUnbound("projection_toggle");
+    public static final KeyMapping PROJECTION_LOAN_PLACE = makeUnbound("projection_loan_place");
 
     private SculptKeybinds() {}
 
@@ -79,6 +83,10 @@ public final class SculptKeybinds {
         event.register(QUICK_CLEAR);
         event.register(DESELECT);
         event.register(SELECT_DISPLAY_ENTITY);
+        event.register(PROJECTION_LAYER_UP);
+        event.register(PROJECTION_LAYER_DOWN);
+        event.register(PROJECTION_TOGGLE);
+        event.register(PROJECTION_LOAN_PLACE);
     }
 
     public static boolean isBoundToMiddleMouse(KeyMapping km) {

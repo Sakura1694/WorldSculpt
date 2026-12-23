@@ -6,8 +6,11 @@ import com.worldsculpt.common.DeformUtil;
 import com.worldsculpt.common.ExtrudeUtil;
 import com.worldsculpt.common.GeometryParams;
 import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.S2CLoanStatePacket;
 import com.worldsculpt.network.S2CPreviewDataPacket;
+import com.worldsculpt.network.S2CProjectionSyncPacket;
 import com.worldsculpt.network.S2CSelectionAttrsPacket;
 import com.worldsculpt.network.S2CSelectionScanPacket;
 import com.worldsculpt.network.S2CSyncStatePacket;
@@ -72,6 +75,7 @@ public final class ServerSculptEngine {
     public static final class PlayerSession {
         public final SculptRegion region = new SculptRegion();
         @Nullable public SculptClipboard clipboard = null;
+        public String clipboardName = "剪贴板";
         @Nullable public SculptRegion pendingMoveSource = null;
     }
 
@@ -132,10 +136,38 @@ public final class ServerSculptEngine {
         if (pkt.action == C2SActionPacket.ActionType.REQUEST_SYNC
                 || pkt.action == C2SActionPacket.ActionType.SCHEM_LIST) {
             syncState(player, "", false);
+            if (player.getServer() != null) {
+                syncLoanState(player, ProjectionLoanStorage.get(player.getServer()));
+            }
+            return;
+        }
+        // Survival players can safely use Blueprint Projections and Projection Loans (with anti-dupe ledger)!
+        if (pkt.action == C2SActionPacket.ActionType.REQUEST_PROJECTION
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_PLACE
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SET_LIMIT) {
+            try {
+                switch (pkt.action) {
+                    case REQUEST_PROJECTION -> handleRequestProjection(player, getSession(player), pkt.data);
+                    case PROJECTION_LOAN_PLACE -> handleProjectionLoanPlace(player, player.serverLevel(), pkt.data);
+                    case PROJECTION_LOAN_SYNC -> {
+                        if (player.getServer() != null) {
+                            syncLoanState(player, ProjectionLoanStorage.get(player.getServer()));
+                        }
+                    }
+                    case PROJECTION_LOAN_REPAY -> handleProjectionLoanRepay(player, pkt.data);
+                    case PROJECTION_LOAN_SET_LIMIT -> handleProjectionLoanSetLimit(player, pkt.data);
+                    default -> {}
+                }
+            } catch (Throwable t) {
+                WorldSculptMod.LOGGER.error("Projection/Loan error: " + pkt.action, t);
+                syncState(player, "操作失败: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()), true);
+            }
             return;
         }
         if (!hasPermission(player)) {
-            syncState(player, "需要创造模式或 OP 权限才能使用塑界工坊功能", true);
+            syncState(player, "需要创造模式或 OP 权限才能使用塑界工坊建造功能（蓝图投影与投影贷款可在生存模式下使用）", true);
             return;
         }
 
@@ -154,7 +186,7 @@ public final class ServerSculptEngine {
                     if (d.contains("magicRangeY")) session.region.setMagicRangeY(d.getInt("magicRangeY"));
                     String toast = d.getString("toast");
                     if (toast.isEmpty()) {
-                        String[] mNames = {"单材质", "全非空气", "混色白名单"};
+                        String[] mNames = {"单材质", "全非空", "混色白名单"};
                         String typeName = session.region.getMagicSelectType() == SculptRegion.MAGIC_SELECT_RANGE
                                 ? ("范围 XZ±" + session.region.getMagicRangeXZ() + " Y±" + session.region.getMagicRangeY())
                                 : ("连通[" + new String[]{"仅面邻", "含斜连", "隔1格", "隔2格"}[session.region.getMagicGap()] + "]");
@@ -206,6 +238,7 @@ public final class ServerSculptEngine {
                 case SCHEM_LOAD -> handleSchemLoad(player, session, d.getString("name"));
                 case SCHEM_DELETE -> handleSchemDelete(player, d.getString("name"));
                 case SCHEM_RANDOM_STAMP -> handleSchemRandomStamp(player, level, d);
+                case PROJECTION_FILL_LAYER -> handleProjectionFillLayer(player, level, session, d);
                 case GEOMETRY_APPLY -> handleGeometryApply(player, level, d);
                 case EXTRUDE_APPLY -> handleExtrudeApply(player, level, d);
                 case ROTATE_COPIES_APPLY -> handleRotateCopiesApply(player, level, session, d);
@@ -864,11 +897,251 @@ public final class ServerSculptEngine {
         }
         SculptClipboard cb = SchemCodec.readSchem(file);
         session.clipboard = cb;
+        session.clipboardName = file.getName();
         session.pendingMoveSource = null;
 
         S2CPreviewDataPacket preview = cb.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
         SculptNetwork.sendToPlayer(player, preview);
         syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）", false);
+    }
+
+    private static void handleRequestProjection(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
+        String fileName = d.getString("name");
+        if (fileName != null && !fileName.isEmpty()) {
+            File file = SchemCodec.resolveExistingFile(fileName);
+            if (file == null || !file.exists()) {
+                syncState(player, "找不到蓝图文件: " + fileName, true);
+                return;
+            }
+            SculptClipboard cb = SchemCodec.readSchem(file);
+            session.clipboard = cb;
+            session.clipboardName = file.getName();
+            session.pendingMoveSource = null;
+        }
+        if (session.clipboard == null) {
+            syncState(player, "请先在蓝图库选择一个蓝图或复制选区，再开启蓝图投影", true);
+            return;
+        }
+        SculptClipboard cb = session.clipboard;
+        int bytes = S2CProjectionSyncPacket.sendClipboard(player, session.clipboardName, cb);
+        syncState(player, "已同步蓝图投影「" + session.clipboardName + "」（" + cb.sizeX + "×" + cb.sizeY + "×" + cb.sizeZ
+                + "，非空气 " + cb.getNonAirCount() + " 格，传输 " + Math.max(1, bytes / 1024) + " KB）", false);
+    }
+
+    private static void handleProjectionFillLayer(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        if (session.clipboard == null) {
+            syncState(player, "服务端当前没有已载入的投影蓝图，请重新加载一次", true);
+            return;
+        }
+        if (LargeEditScheduler.hasActiveTask(player.getUUID())) {
+            syncState(player, "上一个大型分帧任务仍在执行（" + LargeEditScheduler.getActivePercent(player.getUUID()) + "%），请稍候", true);
+            return;
+        }
+        SculptClipboard cb = session.clipboard;
+        int originX = d.getInt("originX");
+        int originY = d.getInt("originY");
+        int originZ = d.getInt("originZ");
+        int rotY = Math.floorMod(d.getInt("rotY"), 4);
+        boolean flipX = d.getBoolean("flipX");
+        boolean flipZ = d.getBoolean("flipZ");
+        boolean ignoreAir = !d.contains("ignoreAir") || d.getBoolean("ignoreAir");
+        int mode = d.getInt("mode"); // 0 = all layers, 1 = single layer Y, 2 = layers 0..Y
+        int layerY = Math.max(0, Math.min(cb.sizeY - 1, d.getInt("layerY")));
+
+        if (mode == 0) {
+            // Full projection paste: compute targetPos so origin matches (originX, originY, originZ) with anchor (0,0,0)
+            BlockPos originPos = new BlockPos(originX, originY, originZ);
+            long est = ignoreAir ? cb.getNonAirCount() : cb.getVolume();
+            if (est > SculptHistory.TICK_SLICE_THRESHOLD || cb.getVolume() > 500_000L) {
+                LargeEditScheduler.enqueuePaste(player, level, cb, originPos, rotY, flipX, flipZ,
+                        ignoreAir, false, null, BlockPos.ZERO);
+                syncState(player, "已启动分帧一键粘贴整座投影（约 " + est + " 格，支持完整撤销）", false);
+                return;
+            }
+            SculptHistory.EditBatch batch = newBatch(player, level);
+            cb.paste(batch, level, originPos, rotY, flipX, flipZ, ignoreAir, true, BlockPos.ZERO);
+            int placed = batch.commit(player, "投影一键粘贴整座: " + session.clipboardName);
+            syncState(player, "已一键粘贴整座投影（放置 " + placed + " 格，可撤销）", false);
+            return;
+        }
+
+        int yStart = (mode == 1) ? layerY : 0;
+        int yEnd = layerY;
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockPos.MutableBlockPos worldPos = new BlockPos.MutableBlockPos();
+        for (int dy = yStart; dy <= yEnd; dy++) {
+            for (int dz = 0; dz < cb.sizeZ; dz++) {
+                for (int dx = 0; dx < cb.sizeX; dx++) {
+                    if (ignoreAir && cb.isAirAt(dx, dy, dz)) continue;
+                    BlockState st = cb.getBlock(dx, dy, dz);
+                    if (ignoreAir && st.isAir()) continue;
+                    BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
+                    worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                    BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
+                    CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
+                    batch.setBlock(worldPos, transformed, beNbt);
+                }
+            }
+        }
+        String desc = (mode == 1)
+                ? ("投影补全第 " + (layerY + 1) + " 层: " + session.clipboardName)
+                : ("投影补全 1~" + (layerY + 1) + " 层: " + session.clipboardName);
+        int placed = batch.commit(player, desc);
+        syncState(player, "已完成" + desc + "（更新 " + placed + " 格，可一键撤销）", false);
+    }
+
+    public static void syncLoanState(ServerPlayer player, ProjectionLoanStorage loans) {
+        UUID id = player.getUUID();
+        SculptNetwork.sendToPlayer(player, new S2CLoanStatePacket(
+                loans.getCreditLimit(),
+                loans.getTotalDebt(id),
+                player.hasPermissions(2),
+                loans.getDebtsCopy(id)
+        ));
+    }
+
+    private static void handleProjectionLoanPlace(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        if (level.getServer() == null) return;
+        BlockPos pos = BlockPos.of(d.getLong("pos"));
+        String stateStr = d.getString("state");
+        if (!level.isInWorldBounds(pos)) {
+            syncState(player, "目标位置超出世界高度范围", true);
+            return;
+        }
+        double distSq = player.getEyePosition().distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        double maxReach = player.isCreative() ? 64.0 : 12.0;
+        if (distSq > maxReach * maxReach) {
+            syncState(player, "目标方块距离过远（生存模式下需在 12 格以内）", true);
+            return;
+        }
+
+        BlockState targetState;
+        try {
+            targetState = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(
+                    net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
+        } catch (Exception e) {
+            syncState(player, "无效的投影方块状态: " + stateStr, true);
+            return;
+        }
+        if (targetState.isAir()) {
+            syncState(player, "该位置投影为空气，无需填充", true);
+            return;
+        }
+
+        BlockState current = level.getBlockState(pos);
+        if (current.equals(targetState)) {
+            syncState(player, "该格方块已经与投影完全一致", false);
+            return;
+        }
+
+        // Case A: Same block, only facing/state differs -> adjust orientation/state in-place for free!
+        if (current.getBlock() == targetState.getBlock()) {
+            level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+            syncState(player, "已自动修正朝向/状态: " + targetState.getBlock().getName().getString(), false);
+            return;
+        }
+
+        // Case B: Occupied by another solid non-replaceable block
+        if (!current.isAir() && !current.canBeReplaced()) {
+            syncState(player, "该格已有其他方块 (" + current.getBlock().getName().getString() + ")，请先挖掉再填充", true);
+            return;
+        }
+
+        // Case C: Creative mode -> free instant placement
+        if (player.isCreative()) {
+            SculptHistory.EditBatch batch = newBatch(player, level);
+            batch.setBlock(pos, targetState);
+            batch.commit(player, "投影快捷放置: " + targetState.getBlock().getName().getString());
+            syncState(player, "已放置投影方块: " + targetState.getBlock().getName().getString(), false);
+            return;
+        }
+
+        // Case D: Survival mode -> consume from inventory/paged-backpack/shulker first; if missing, borrow on credit!
+        net.minecraft.world.item.Item blockItem = targetState.getBlock().asItem();
+        if (blockItem != net.minecraft.world.item.Items.AIR) {
+            int consumed = PlayerInventoryHelper.consumeItem(player, blockItem, 1, true);
+            if (consumed > 0) {
+                level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+                syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
+                return;
+            }
+        }
+
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
+        if (!loans.canBorrow(player.getUUID(), 1)) {
+            syncLoanState(player, loans);
+            syncState(player, "信用额度已满 (" + loans.getTotalDebt(player.getUUID()) + "/" + loans.getCreditLimit()
+                    + ")！请先在「贷款账本」用背包材料还款，或由 OP 调高额度", true);
+            return;
+        }
+
+        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(targetState.getBlock());
+        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
+        level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+        loans.recordLoan(player.getUUID(), level.dimension(), pos, blockId);
+        syncLoanState(player, loans);
+
+        String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
+        syncState(player, "§e贷款放置 " + targetState.getBlock().getName().getString()
+                + "（总欠款 " + loans.getTotalDebt(player.getUUID()) + "/" + limStr + "）", false);
+    }
+
+    private static void handleProjectionLoanRepay(ServerPlayer player, CompoundTag d) {
+        if (player.getServer() == null) return;
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
+        Map<String, Integer> debts = loans.getDebtsCopy(player.getUUID());
+        if (debts.isEmpty()) {
+            syncLoanState(player, loans);
+            syncState(player, "你当前没有未还清的投影贷款！", false);
+            return;
+        }
+
+        String specificId = d.getString("blockId");
+        int totalPaid = 0;
+        int typesPaid = 0;
+        for (Map.Entry<String, Integer> entry : debts.entrySet()) {
+            String blockId = entry.getKey();
+            int owed = entry.getValue();
+            if (owed <= 0) continue;
+            if (specificId != null && !specificId.isEmpty() && !specificId.equals(blockId)) continue;
+
+            ResourceLocation rl = ResourceLocation.tryParse(blockId);
+            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
+            net.minecraft.world.level.block.Block b = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl);
+            net.minecraft.world.item.Item item = b.asItem();
+            if (item == net.minecraft.world.item.Items.AIR) continue;
+
+            int consumed = PlayerInventoryHelper.consumeItem(player, item, owed, true);
+            if (consumed > 0) {
+                int paid = loans.applyRepayment(player.getUUID(), blockId, consumed);
+                totalPaid += paid;
+                if (paid > 0) typesPaid++;
+            }
+        }
+
+        syncLoanState(player, loans);
+        if (totalPaid > 0) {
+            int rem = loans.getTotalDebt(player.getUUID());
+            syncState(player, "已成功还款 " + totalPaid + " 个方块（" + typesPaid + " 种材质），剩余总欠款: " + rem, false);
+        } else {
+            syncState(player, "背包/分页容器/潜影盒中未找到可抵扣的对应材料（若分页模组仅缓存当前页，请切页后再点还款）", true);
+        }
+    }
+
+    private static void handleProjectionLoanSetLimit(ServerPlayer player, CompoundTag d) {
+        if (player.getServer() == null) return;
+        if (!player.hasPermissions(2)) {
+            syncState(player, "修改服务器投影贷款额度需要 OP 权限", true);
+            return;
+        }
+        int newLimit = Math.max(0, Math.min(100_000, d.getInt("limit")));
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
+        loans.setCreditLimit(newLimit);
+        for (ServerPlayer sp : player.getServer().getPlayerList().getPlayers()) {
+            syncLoanState(sp, loans);
+        }
+        String desc = newLimit <= 0 ? "不限额度 (0)" : (newLimit + " 格");
+        syncState(player, "已将服务器投影贷款额度调整为: " + desc, false);
     }
 
     private static void handleSchemDelete(ServerPlayer player, String fileName) {

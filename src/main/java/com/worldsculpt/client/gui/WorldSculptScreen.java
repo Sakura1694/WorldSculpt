@@ -1,5 +1,6 @@
 package com.worldsculpt.client.gui;
 
+import com.worldsculpt.client.ClientProjection;
 import com.worldsculpt.client.ClientState;
 import com.worldsculpt.client.PaletteStorage;
 import com.worldsculpt.client.SculptKeybinds;
@@ -570,104 +571,265 @@ public class WorldSculptScreen extends Screen {
     // ==================== TAB 2: COPY, CUT-MOVE & .SCHEM/.LITEMATIC BLUEPRINT LIBRARY ====================
 
     private void buildBlueprintTab(int lx, int ly, ClientState state) {
-        addRenderableWidget(Button.builder(Component.literal("§a复制选区"), b -> {
-            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.COPY));
-            onClose();
-        }).bounds(lx, ly, 78, 18).build());
-        addRenderableWidget(Button.builder(Component.literal("§e剪切移动"), b -> {
-            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PREPARE_MOVE));
-            onClose();
-        }).bounds(lx + 81, ly, 78, 18).build());
-        addRenderableWidget(Button.builder(Component.literal(state.blueprintAutoContinue ? "§e贴后:连贴" : "§b贴后:询问"), b -> {
-            state.blueprintAutoContinue = !state.blueprintAutoContinue;
+        ClientProjection proj = ClientProjection.get();
+        int sub = Math.floorMod(state.lastBlueprintSubTab, 2);
+        addSubMenuBar(2, ly, 17, sub == 0 ? lx : lx + 122, 118);
+
+        addRenderableWidget(Button.builder(Component.literal(sub == 0 ? "§b[粘贴与蓝图库]" : "粘贴与蓝图库"), b -> {
+            state.lastBlueprintSubTab = 0;
+            listScrollRow = 0;
             rebuildWidgetsForTab();
-        }).bounds(lx + 162, ly, 78, 18).build());
-
-        addRenderableWidget(Button.builder(Component.literal("转(" + (state.pasteRotY * 90) + "°)"), b -> {
-            state.pasteRotY = (state.pasteRotY + 1) % 4;
-            state.markBlueprintDirty();
+        }).bounds(lx, ly, 118, 17).build());
+        String projTabLbl = proj.active ? (sub == 1 ? "§b[蓝图投影 ●]" : "§a蓝图投影 ●") : (sub == 1 ? "§b[蓝图投影]" : "蓝图投影");
+        addRenderableWidget(Button.builder(Component.literal(projTabLbl), b -> {
+            state.lastBlueprintSubTab = 1;
             rebuildWidgetsForTab();
-        }).bounds(lx, ly + 21, 54, 17).build());
-        addRenderableWidget(Button.builder(Component.literal(state.pasteFlipX ? "§bX镜✓" : "X镜"), b -> {
-            state.pasteFlipX = !state.pasteFlipX; state.markBlueprintDirty(); rebuildWidgetsForTab();
-        }).bounds(lx + 56, ly + 21, 38, 17).build());
-        addRenderableWidget(Button.builder(Component.literal(state.pasteFlipZ ? "§bZ镜✓" : "Z镜"), b -> {
-            state.pasteFlipZ = !state.pasteFlipZ; state.markBlueprintDirty(); rebuildWidgetsForTab();
-        }).bounds(lx + 96, ly + 21, 38, 17).build());
-        addRenderableWidget(Button.builder(Component.literal("§e" + ClientState.getAnchorLabel(state.pasteAnchorMode)), b -> {
-            state.pasteAnchorMode = (state.pasteAnchorMode + 1) % 6;
-            state.markBlueprintDirty();
-            rebuildWidgetsForTab();
-        }).bounds(lx + 136, ly + 21, 60, 17).build());
-        addRenderableWidget(Button.builder(Component.literal(state.pasteIgnoreAir ? "§a滤空" : "含空"), b -> {
-            state.pasteIgnoreAir = !state.pasteIgnoreAir; rebuildWidgetsForTab();
-        }).bounds(lx + 198, ly + 21, 42, 17).build());
+        }).bounds(lx + 122, ly, 118, 17).build());
 
-        addSubMenuBar(2, ly, 59, 0, 0);
-        EditBox schemBox = new EditBox(font, lx, ly + 42, 150, 16, Component.literal("蓝图名"));
-        schemBox.setValue(auxInputText);
-        setClippedHint(schemBox, "输入名称存为 .schem (支持读litematic)");
-        schemBox.setResponder(s -> auxInputText = s);
-        registerEditBox(schemBox);
-        addRenderableWidget(Button.builder(Component.literal("§b保存蓝图"), b -> {
-            CompoundTag t = new CompoundTag(); t.putString("name", auxInputText);
-            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_SAVE, t));
-            auxInputText = "";
-        }).bounds(lx + 154, ly + 41, 86, 18).build());
-
-        int maxVis = 6;
-        int maxScr = Math.max(0, state.schematics.size() - maxVis);
-        listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow));
-        int listY = ly + 66;
-        for (int i = 0; i < maxVis; i++) {
-            int idx = listScrollRow + i;
-            if (idx >= state.schematics.size()) break;
-            String fname = state.schematics.get(idx);
-            boolean checked = state.randomStampSelection.contains(fname);
-            int ry = listY + i * 21;
-
-            addRenderableWidget(Button.builder(Component.literal(checked ? "§a✓" : "○"), b -> {
-                if (state.randomStampSelection.contains(fname)) state.randomStampSelection.remove(fname);
-                else state.randomStampSelection.add(fname);
-                rebuildWidgetsForTab();
-            }).bounds(lx, ry, 18, 18).build());
-
-            String lower = fname.toLowerCase(Locale.ROOT);
-            String displayLabel;
-            if (lower.endsWith(".litematic")) {
-                String base = fname.substring(0, fname.length() - ".litematic".length());
-                displayLabel = "§e[LITE] §f" + font.plainSubstrByWidth(base, 128);
-            } else if (lower.endsWith(".schem")) {
-                String base = fname.substring(0, fname.length() - ".schem".length());
-                displayLabel = font.plainSubstrByWidth(base, 156);
-            } else {
-                displayLabel = font.plainSubstrByWidth(fname, 156);
-            }
-            addRenderableWidget(Button.builder(Component.literal(displayLabel), b -> {
-                CompoundTag t = new CompoundTag(); t.putString("name", fname);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_LOAD, t));
+        if (sub == 0) {
+            int by = ly + 23;
+            addRenderableWidget(Button.builder(Component.literal("§a复制选区"), b -> {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.COPY));
                 onClose();
-            }).bounds(lx + 20, ry, 180, 18).build());
+            }).bounds(lx, by, 78, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("§e剪切移动"), b -> {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PREPARE_MOVE));
+                onClose();
+            }).bounds(lx + 81, by, 78, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(state.blueprintAutoContinue ? "§e贴后:连贴" : "§b贴后:询问"), b -> {
+                state.blueprintAutoContinue = !state.blueprintAutoContinue;
+                rebuildWidgetsForTab();
+            }).bounds(lx + 162, by, 78, 16).build());
 
-            addRenderableWidget(Button.builder(Component.literal("§c删"), b -> {
-                CompoundTag t = new CompoundTag(); t.putString("name", fname);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_DELETE, t));
-            }).bounds(lx + 202, ry, 38, 18).build());
-        }
+            addRenderableWidget(Button.builder(Component.literal("转(" + (state.pasteRotY * 90) + "°)"), b -> {
+                state.pasteRotY = (state.pasteRotY + 1) % 4;
+                state.markBlueprintDirty();
+                rebuildWidgetsForTab();
+            }).bounds(lx, by + 18, 54, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(state.pasteFlipX ? "§bX镜✓" : "X镜"), b -> {
+                state.pasteFlipX = !state.pasteFlipX; state.markBlueprintDirty(); rebuildWidgetsForTab();
+            }).bounds(lx + 56, by + 18, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(state.pasteFlipZ ? "§bZ镜✓" : "Z镜"), b -> {
+                state.pasteFlipZ = !state.pasteFlipZ; state.markBlueprintDirty(); rebuildWidgetsForTab();
+            }).bounds(lx + 96, by + 18, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("§e" + ClientState.getAnchorLabel(state.pasteAnchorMode)), b -> {
+                state.pasteAnchorMode = (state.pasteAnchorMode + 1) % 6;
+                state.markBlueprintDirty();
+                rebuildWidgetsForTab();
+            }).bounds(lx + 136, by + 18, 60, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(state.pasteIgnoreAir ? "§a滤空" : "含空"), b -> {
+                state.pasteIgnoreAir = !state.pasteIgnoreAir; rebuildWidgetsForTab();
+            }).bounds(lx + 198, by + 18, 42, 16).build());
 
-        addRenderableWidget(Button.builder(Component.literal(state.randomStampRotate ? "随机转:开" : "随机转:关"), b -> {
-            state.randomStampRotate = !state.randomStampRotate; rebuildWidgetsForTab();
-        }).bounds(lx, ly + 204, 76, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("§a启动随机盖章(" + state.randomStampSelection.size() + "个)"), b -> {
-            if (state.randomStampSelection.isEmpty()) {
-                state.showToast("请先勾选左侧 ○ 选择至少 1 个蓝图", true);
-                return;
+            EditBox schemBox = new EditBox(font, lx, by + 37, 150, 16, Component.literal("蓝图名"));
+            schemBox.setValue(auxInputText);
+            setClippedHint(schemBox, "输入名称存为 .schem (支持读litematic)");
+            schemBox.setResponder(s -> auxInputText = s);
+            registerEditBox(schemBox);
+            addRenderableWidget(Button.builder(Component.literal("§b保存蓝图"), b -> {
+                CompoundTag t = new CompoundTag(); t.putString("name", auxInputText);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_SAVE, t));
+                auxInputText = "";
+            }).bounds(lx + 154, by + 36, 86, 17).build());
+
+            int maxVis = 6;
+            int maxScr = Math.max(0, state.schematics.size() - maxVis);
+            listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow));
+            int listY = by + 57;
+            for (int i = 0; i < maxVis; i++) {
+                int idx = listScrollRow + i;
+                if (idx >= state.schematics.size()) break;
+                String fname = state.schematics.get(idx);
+                boolean checked = state.randomStampSelection.contains(fname);
+                int ry = listY + i * 20;
+
+                addRenderableWidget(Button.builder(Component.literal(checked ? "§a✓" : "○"), b -> {
+                    if (state.randomStampSelection.contains(fname)) state.randomStampSelection.remove(fname);
+                    else state.randomStampSelection.add(fname);
+                    rebuildWidgetsForTab();
+                }).bounds(lx, ry, 18, 17).build());
+
+                String lower = fname.toLowerCase(Locale.ROOT);
+                String displayLabel;
+                if (lower.endsWith(".litematic")) {
+                    String base = fname.substring(0, fname.length() - ".litematic".length());
+                    displayLabel = "§e[LITE] §f" + font.plainSubstrByWidth(base, 108);
+                } else if (lower.endsWith(".schem")) {
+                    String base = fname.substring(0, fname.length() - ".schem".length());
+                    displayLabel = font.plainSubstrByWidth(base, 140);
+                } else {
+                    displayLabel = font.plainSubstrByWidth(fname, 140);
+                }
+                addRenderableWidget(Button.builder(Component.literal(displayLabel), b -> {
+                    CompoundTag t = new CompoundTag(); t.putString("name", fname);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_LOAD, t));
+                    onClose();
+                }).bounds(lx + 20, ry, 154, 17).build());
+
+                addRenderableWidget(Button.builder(Component.literal("§b投"), b -> {
+                    CompoundTag t = new CompoundTag(); t.putString("name", fname);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REQUEST_PROJECTION, t));
+                    state.lastBlueprintSubTab = 1;
+                    onClose();
+                }).bounds(lx + 176, ry, 30, 17).build());
+
+                addRenderableWidget(Button.builder(Component.literal("§c删"), b -> {
+                    CompoundTag t = new CompoundTag(); t.putString("name", fname);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SCHEM_DELETE, t));
+                }).bounds(lx + 208, ry, 32, 17).build());
             }
-            state.randomStampActive = true;
-            state.toolMode = ClientState.ToolMode.BLUEPRINT;
-            state.showToast("进入随机盖章模式：右键地面随机放置已勾选蓝图！", false);
-            onClose();
-        }).bounds(lx + 80, ly + 204, 160, 20).build());
+
+            addRenderableWidget(Button.builder(Component.literal(state.randomStampRotate ? "随机转:开" : "随机转:关"), b -> {
+                state.randomStampRotate = !state.randomStampRotate; rebuildWidgetsForTab();
+            }).bounds(lx, ly + 204, 76, 19).build());
+            addRenderableWidget(Button.builder(Component.literal("§a启动随机盖章(" + state.randomStampSelection.size() + "个)"), b -> {
+                if (state.randomStampSelection.isEmpty()) {
+                    state.showToast("请先勾选左侧 ○ 选择至少 1 个蓝图", true);
+                    return;
+                }
+                state.randomStampActive = true;
+                state.toolMode = ClientState.ToolMode.BLUEPRINT;
+                state.showToast("进入随机盖章模式：右键地面随机放置已勾选蓝图！", false);
+                onClose();
+            }).bounds(lx + 80, ly + 204, 160, 19).build());
+
+        } else {
+            // Sub-tab 1: Persistent Blueprint Projection (Hologram + Layer Mode + Validation + Material List)
+            int py = ly + 23;
+            addRenderableWidget(Button.builder(Component.literal("§a投影当前蓝图"), b -> {
+                SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_PROJECTION));
+                onClose();
+            }).bounds(lx, py, 82, 17).build());
+
+            addRenderableWidget(Button.builder(Component.literal(proj.positioningMode ? "§e定位中..." : "§e重定位置"), b -> {
+                if (!proj.active) {
+                    state.showToast("当前没有激活的投影，请先点「投影当前蓝图」或在蓝图库点「投」", true);
+                    return;
+                }
+                proj.positioningMode = !proj.positioningMode;
+                proj.visible = true;
+                proj.markDirty();
+                if (proj.positioningMode) {
+                    state.showToast("移动准星选择投影位置，右键锁定到世界（←/→旋转，Shift+滚轮调高度）", false);
+                    onClose();
+                } else {
+                    rebuildWidgetsForTab();
+                }
+            }).bounds(lx + 85, py, 76, 17).build());
+
+            addRenderableWidget(Button.builder(Component.literal(proj.visible ? "§b投影:显示" : "§7投影:隐藏"), b -> {
+                proj.visible = !proj.visible;
+                proj.markDirty();
+                rebuildWidgetsForTab();
+            }).bounds(lx + 164, py, 76, 17).build());
+
+            // Level-3 Gold Bar: Layer Mode (All / Single / Below)
+            int l3y = py + 21;
+            int activeLM = Math.floorMod(proj.layerMode, 3);
+            addSubMenuBar(3, l3y, 16, lx + activeLM * 81, 78);
+            String[] lmNames = {"全层显示", "仅单层", "显示至本层"};
+            for (int i = 0; i < 3; i++) {
+                final int lm = i;
+                addRenderableWidget(Button.builder(Component.literal(activeLM == i ? "§e" + lmNames[i] : lmNames[i]), b -> {
+                    proj.layerMode = lm;
+                    proj.markDirty();
+                    rebuildWidgetsForTab();
+                }).bounds(lx + i * 81, l3y, 78, 16).build());
+            }
+
+            // Row 3: Layer Y Stepper + Render Radius + Material List button
+            int r3y = py + 44;
+            int maxLayer = Math.max(1, proj.sizeY);
+            addRenderableWidget(Button.builder(Component.literal("-"), b -> {
+                proj.stepLayer(-1);
+                rebuildWidgetsForTab();
+            }).bounds(lx, r3y, 18, 16).build());
+            addCompactNumberBox(lx + 19, r3y, 32, 16, proj.layerY + 1, 1, maxLayer, v -> {
+                proj.layerY = Math.max(0, Math.min(Math.max(0, proj.sizeY - 1), v - 1));
+                if (proj.layerMode == ClientProjection.LAYER_ALL) proj.layerMode = ClientProjection.LAYER_SINGLE;
+                proj.markDirty();
+            });
+            addRenderableWidget(Button.builder(Component.literal("+"), b -> {
+                proj.stepLayer(1);
+                rebuildWidgetsForTab();
+            }).bounds(lx + 52, r3y, 18, 16).build());
+
+            addRenderableWidget(Button.builder(Component.literal("§7视距"), b -> {}).bounds(lx + 72, r3y, 26, 16).build()).active = false;
+            addCompactNumberBox(lx + 99, r3y, 28, 16, proj.renderRadius, 16, 128, v -> {
+                proj.renderRadius = v;
+                proj.markDirty();
+            });
+            addRenderableWidget(Button.builder(Component.literal("§e材料清单"), b -> {
+                if (!proj.active) {
+                    state.showToast("请先开启一个蓝图投影再查看材料清单", true);
+                    return;
+                }
+                Minecraft.getInstance().setScreen(new MaterialListScreen(this));
+            }).bounds(lx + 130, r3y, 52, 16).build());
+            String loanLbl = proj.loanTotalDebt > 0 ? ("§6贷(" + proj.loanTotalDebt + ")") : "§6贷款账本";
+            addRenderableWidget(Button.builder(Component.literal(loanLbl), b ->
+                    Minecraft.getInstance().setScreen(new LoanLedgerScreen(this)))
+                    .bounds(lx + 184, r3y, 56, 16).build());
+
+            // Row 4: 1-block World Position fine-tuning
+            int r4y = py + 64;
+            addRenderableWidget(Button.builder(Component.literal("X-"), b -> { proj.moveOrigin(-1, 0, 0); rebuildWidgetsForTab(); }).bounds(lx, r4y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("X+"), b -> { proj.moveOrigin(1, 0, 0); rebuildWidgetsForTab(); }).bounds(lx + 40, r4y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("Y-"), b -> { proj.moveOrigin(0, -1, 0); rebuildWidgetsForTab(); }).bounds(lx + 81, r4y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("Y+"), b -> { proj.moveOrigin(0, 1, 0); rebuildWidgetsForTab(); }).bounds(lx + 121, r4y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("Z-"), b -> { proj.moveOrigin(0, 0, -1); rebuildWidgetsForTab(); }).bounds(lx + 162, r4y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("Z+"), b -> { proj.moveOrigin(0, 0, 1); rebuildWidgetsForTab(); }).bounds(lx + 202, r4y, 38, 16).build());
+
+            // Row 5: Rotate / Mirror / Validation / Extra Block detection
+            int r5y = py + 84;
+            addRenderableWidget(Button.builder(Component.literal("转" + (proj.rotY * 90) + "°"), b -> {
+                proj.rotateCW(); rebuildWidgetsForTab();
+            }).bounds(lx, r5y, 46, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(proj.flipX ? "§bX镜✓" : "X镜"), b -> {
+                proj.toggleFlipX(); rebuildWidgetsForTab();
+            }).bounds(lx + 48, r5y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(proj.flipZ ? "§bZ镜✓" : "Z镜"), b -> {
+                proj.toggleFlipZ(); rebuildWidgetsForTab();
+            }).bounds(lx + 88, r5y, 38, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(proj.validationEnabled ? "§c纠错✓" : "纠错:关"), b -> {
+                proj.validationEnabled = !proj.validationEnabled; proj.markDirty(); rebuildWidgetsForTab();
+            }).bounds(lx + 128, r5y, 54, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(proj.showExtraBlocks ? "§d多余✓" : "多余:关"), b -> {
+                proj.showExtraBlocks = !proj.showExtraBlocks; proj.markDirty(); rebuildWidgetsForTab();
+            }).bounds(lx + 184, r5y, 56, 16).build());
+
+            // Row 6: Creative/OP Auto-Fill current layer or full build + Clear Projection
+            int r6y = py + 104;
+            addRenderableWidget(Button.builder(Component.literal("§a补全当前层"), b -> {
+                if (!proj.active) { state.showToast("当前没有激活的投影", true); return; }
+                sendProjectionFill(proj, proj.layerMode == ClientProjection.LAYER_BELOW ? 2 : 1);
+                onClose();
+            }).bounds(lx, r6y, 78, 18).build());
+            addRenderableWidget(Button.builder(Component.literal("§d一键贴整座"), b -> {
+                if (!proj.active) { state.showToast("当前没有激活的投影", true); return; }
+                sendProjectionFill(proj, 0);
+                onClose();
+            }).bounds(lx + 81, r6y, 80, 18).build());
+            addRenderableWidget(Button.builder(Component.literal("§c清除投影"), b -> {
+                proj.resetAll();
+                state.showToast("已清除世界中的蓝图投影", false);
+                rebuildWidgetsForTab();
+            }).bounds(lx + 164, r6y, 76, 18).build());
+        }
+    }
+
+    private static void sendProjectionFill(ClientProjection proj, int mode) {
+        CompoundTag t = new CompoundTag();
+        t.putInt("originX", proj.originX);
+        t.putInt("originY", proj.originY);
+        t.putInt("originZ", proj.originZ);
+        t.putInt("rotY", proj.rotY);
+        t.putBoolean("flipX", proj.flipX);
+        t.putBoolean("flipZ", proj.flipZ);
+        t.putBoolean("ignoreAir", ClientState.get().pasteIgnoreAir);
+        t.putInt("mode", mode);
+        t.putInt("layerY", proj.layerY);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_FILL_LAYER, t));
     }
 
     // ==================== TAB 3: PARAMETRIC 3D GEOMETRY, TORUS, CURVES & EXTRUDE ====================
@@ -1641,6 +1803,27 @@ public class WorldSculptScreen extends Screen {
             }
             if (hist.isEmpty()) {
                 gg.drawString(font, "§7暂无操作历史", centerX + 6, top + 112, 0xFF8899AA, false);
+            }
+        } else if (activeTab == 2 && state.lastBlueprintSubTab == 1) {
+            ClientProjection proj = ClientProjection.get();
+            int sy = top + 206;
+            if (proj.active) {
+                String s1 = "§b投影: §f" + proj.name + " §7(" + proj.sizeX + "×" + proj.sizeY + "×" + proj.sizeZ + ")";
+                String s2 = "§7原点(" + proj.originX + "," + proj.originY + "," + proj.originZ + ") | " + proj.getLayerModeLabel();
+                String s3 = "§7视距内: §a✓" + proj.sliceCorrectCount + " §f缺" + proj.sliceMissingCount
+                        + " §c错" + proj.sliceWrongBlockCount + " §6向" + proj.sliceWrongStateCount;
+                String s4 = proj.positioningMode
+                        ? "§e定位中: 关闭面板后右键锚定 | ←/→转 | Shift+滚轮调高"
+                        : "§7准星对投影块可看材质+中键吸取 | 红=错块 橙=朝向 紫=多余";
+                gg.drawString(font, font.plainSubstrByWidth(s1, CENTER_W - 6), centerX + 4, sy, 0xFFFFFFFF, false);
+                gg.drawString(font, font.plainSubstrByWidth(s2, CENTER_W - 6), centerX + 4, sy + 14, 0xFFB8CCE0, false);
+                gg.drawString(font, font.plainSubstrByWidth(s3, CENTER_W - 6), centerX + 4, sy + 28, 0xFFD0DCEB, false);
+                gg.drawString(font, font.plainSubstrByWidth(s4, CENTER_W - 6), centerX + 4, sy + 44, 0xFF88A0B8, false);
+            } else {
+                gg.drawString(font, "§7当前未开启蓝图投影", centerX + 4, sy + 4, 0xFF9FB4CC, false);
+                gg.drawString(font, "§7① 在「粘贴与蓝图库」点蓝图右侧「§b投§7」直接投影", centerX + 4, sy + 20, 0xFF88A0B8, false);
+                gg.drawString(font, "§7② 或先复制选区/加载蓝图，再点上方「§a投影当前蓝图§7」", centerX + 4, sy + 34, 0xFF88A0B8, false);
+                gg.drawString(font, "§7支持生存模式分层对照建造、纠错高亮与材料清单统计", centerX + 4, sy + 48, 0xFF7D93AC, false);
             }
         } else if (activeTab == 3 && state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
             gg.drawString(font, "§b用法: 1.点下方启动 → 2.左键定起点 → 3.右键生成", centerX + 4, top + 170, 0xFF8CE2FF, false);

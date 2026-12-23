@@ -104,6 +104,14 @@ public final class SculptClipboard {
         return (long) sizeX * sizeY * sizeZ;
     }
 
+    public List<BlockState> getPaletteList() {
+        return palette;
+    }
+
+    public int getRawPaletteIndex(int flatIndex) {
+        return blocksInt != null ? blocksInt[flatIndex] : (blocksShort[flatIndex] & 0xFFFF);
+    }
+
     public boolean isAirAt(int dx, int dy, int dz) {
         if (!inBounds(dx, dy, dz)) return true;
         int idx = index(dx, dy, dz);

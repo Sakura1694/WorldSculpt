@@ -48,6 +48,14 @@ public final class SculptNetwork {
         CHANNEL.registerMessage(packetId++, S2CDisplayStatePacket.class,
                 S2CDisplayStatePacket::encode, S2CDisplayStatePacket::decode, S2CDisplayStatePacket::handle,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+
+        CHANNEL.registerMessage(packetId++, S2CProjectionSyncPacket.class,
+                S2CProjectionSyncPacket::encode, S2CProjectionSyncPacket::decode, S2CProjectionSyncPacket::handle,
+                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+
+        CHANNEL.registerMessage(packetId++, S2CLoanStatePacket.class,
+                S2CLoanStatePacket::encode, S2CLoanStatePacket::decode, S2CLoanStatePacket::handle,
+                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
     }
 
     public static void sendToServer(Object msg) {

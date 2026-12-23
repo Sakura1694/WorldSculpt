@@ -22,5 +22,9 @@
   "key.worldsculpt.quick_fill": "快捷填充选区",
   "key.worldsculpt.quick_clear": "快捷清空选区",
   "key.worldsculpt.deselect": "取消当前选区/取消选中实体",
-  "key.worldsculpt.select_display_entity": "实体：选中/多选/取消展示实体"
+  "key.worldsculpt.select_display_entity": "实体：选中/多选/取消展示实体",
+  "key.worldsculpt.projection_layer_up": "投影：切换至上一层",
+  "key.worldsculpt.projection_layer_down": "投影：切换至下一层",
+  "key.worldsculpt.projection_toggle": "投影：显示/隐藏蓝图投影",
+  "key.worldsculpt.projection_loan_place": "投影：放置/贷款填充准星投影方块"
 }

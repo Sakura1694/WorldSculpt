@@ -47,6 +47,12 @@ public final class C2SActionPacket {
         SCHEM_DELETE,
         SCHEM_LIST,
         SCHEM_RANDOM_STAMP,
+        REQUEST_PROJECTION,    // streams full RLE+Gzip blueprint to client for persistent hologram projection
+        PROJECTION_FILL_LAYER, // Creative/OP helper: auto-fill current projection layer (or all layers) with Undo
+        PROJECTION_LOAN_PLACE, // Survival/Creative: place aimed projection block (consume inventory or borrow on credit)
+        PROJECTION_LOAN_SYNC,  // Request player's current loan ledger & server credit limit
+        PROJECTION_LOAN_REPAY, // Repay specific or all owed blocks from expanded/paged inventory + backpacks/shulkers
+        PROJECTION_LOAN_SET_LIMIT, // OP-only: adjust server projection credit limit (0 = unlimited)
 
         // Geometry, Curves & Extrude
         GEOMETRY_APPLY,

@@ -230,6 +230,7 @@ public final class ClientInit {
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null) return;
             ClientState state = ClientState.get();
+            ClientProjection.get().clientTick();
 
             // Live crosshair hover highlight detection for Display Entities!
             if (mc.screen == null) {
@@ -509,6 +510,48 @@ public final class ClientInit {
                 state.caps.symmetryEnabled = true;
                 state.pushCapabilitiesToServer("对称轴已设到 (" + target.getX() + ", " + target.getY() + ", " + target.getZ() + ") 并开启对称");
             }
+            while (SculptKeybinds.PROJECTION_LAYER_UP.consumeClick()) {
+                ClientProjection proj = ClientProjection.get();
+                if (proj.active) {
+                    proj.stepLayer(1);
+                    state.showToast("蓝图投影切换至: " + proj.getLayerModeLabel(), false);
+                } else {
+                    state.showToast("当前没有激活的蓝图投影", true);
+                }
+            }
+            while (SculptKeybinds.PROJECTION_LAYER_DOWN.consumeClick()) {
+                ClientProjection proj = ClientProjection.get();
+                if (proj.active) {
+                    proj.stepLayer(-1);
+                    state.showToast("蓝图投影切换至: " + proj.getLayerModeLabel(), false);
+                } else {
+                    state.showToast("当前没有激活的蓝图投影", true);
+                }
+            }
+            while (SculptKeybinds.PROJECTION_TOGGLE.consumeClick()) {
+                ClientProjection proj = ClientProjection.get();
+                if (proj.active) {
+                    proj.visible = !proj.visible;
+                    proj.markDirty();
+                    state.showToast(proj.visible ? "已显示蓝图投影" : "已隐藏蓝图投影", false);
+                } else {
+                    state.showToast("当前没有激活的蓝图投影", true);
+                }
+            }
+            while (SculptKeybinds.PROJECTION_LOAN_PLACE.consumeClick()) {
+                ClientProjection proj = ClientProjection.get();
+                if (!proj.active || !proj.visible) {
+                    state.showToast("当前没有激活的蓝图投影", true);
+                } else if (proj.hoveredBlock == null) {
+                    state.showToast("请将准星对准蓝图投影中缺失或朝向错误的方块", true);
+                } else {
+                    CompoundTag t = new CompoundTag();
+                    t.putLong("pos", proj.hoveredBlock.worldPos().asLong());
+                    t.putString("state", net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(proj.hoveredBlock.expectedState()));
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_PLACE, t));
+                    proj.markDirty();
+                }
+            }
         }
 
         private static Vec3 getHorizontalForward(float yRotDeg) {
@@ -522,6 +565,17 @@ public final class ClientInit {
         }
 
         private void toggleBlueprintFlip(ClientState state, boolean isX) {
+            ClientProjection proj = ClientProjection.get();
+            if (proj.active && proj.positioningMode) {
+                if (isX) {
+                    proj.toggleFlipX();
+                    state.showToast("投影 X 轴镜像: " + (proj.flipX ? "开启" : "关闭"), false);
+                } else {
+                    proj.toggleFlipZ();
+                    state.showToast("投影 Z 轴镜像: " + (proj.flipZ ? "开启" : "关闭"), false);
+                }
+                return;
+            }
             if (state.toolMode != ClientState.ToolMode.BLUEPRINT) return;
             if (isX) {
                 state.pasteFlipX = !state.pasteFlipX;
@@ -535,6 +589,12 @@ public final class ClientInit {
         }
 
         private void rotateActivePreview(ClientState state, int deltaStep) {
+            ClientProjection proj = ClientProjection.get();
+            if (proj.active && proj.positioningMode) {
+                if (deltaStep > 0) proj.rotateCW(); else proj.rotateCCW();
+                state.showToast("投影旋转: " + (proj.rotY * 90) + "°", false);
+                return;
+            }
             if (state.displayPreviewActive) {
                 state.displayPreviewRotYDeg = (state.displayPreviewRotYDeg + deltaStep * state.displayRotStep) % 360f;
                 state.showToast("实体预览旋转: " + (int) state.displayPreviewRotYDeg + "°", false);
@@ -644,6 +704,15 @@ public final class ClientInit {
             }
 
             if (!mc.player.isShiftKeyDown()) return;
+
+            ClientProjection projScroll = ClientProjection.get();
+            if (projScroll.active && projScroll.positioningMode) {
+                event.setCanceled(true);
+                state.pasteOffset = state.pasteOffset.offset(0, dir, 0);
+                projScroll.markDirty();
+                state.showToast("投影高度微调 Y: " + (state.pasteOffset.getY() >= 0 ? "+" : "") + state.pasteOffset.getY(), false);
+                return;
+            }
 
             if (state.displayPreviewActive) {
                 event.setCanceled(true);
@@ -764,6 +833,26 @@ public final class ClientInit {
             if (mc.player == null || mc.level == null || mc.screen != null) return;
             ClientState state = ClientState.get();
 
+            // Persistent Blueprint Projection Positioning Mode: Right-click = Anchor to world, Left-click = Stop moving!
+            ClientProjection projBtn = ClientProjection.get();
+            if (projBtn.active && projBtn.positioningMode) {
+                if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+                    event.setCanceled(true);
+                    projBtn.positioningMode = false;
+                    projBtn.markDirty();
+                    state.showToast("蓝图投影已锚定在 (" + projBtn.originX + ", " + projBtn.originY + ", " + projBtn.originZ
+                            + ")！可在「蓝图→蓝图投影」切层、微调或查看材料清单", false);
+                    return;
+                }
+                if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+                    event.setCanceled(true);
+                    projBtn.positioningMode = false;
+                    projBtn.markDirty();
+                    state.showToast("已锁定当前投影位置", false);
+                    return;
+                }
+            }
+
             // Display Entity Copy / Cut-Move 3D Preview: Right-click = Paste/Commit, Left-click = Lock/Unlock!
             if (state.displayPreviewActive) {
                 if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
@@ -803,11 +892,43 @@ public final class ClientInit {
             if (mc.player == null || mc.level == null || mc.screen != null) return;
             ClientState state = ClientState.get();
 
-            // Smart Middle-Click Eyedropper & Conflict Avoidance
+            // Smart Middle-Click Eyedropper (including Blueprint Projection Hologram Pick!)
             if (event.isPickBlock()) {
                 boolean selectIsMid = SculptKeybinds.isBoundToMiddleMouse(SculptKeybinds.MODE_SELECT);
                 boolean shift = Screen.hasShiftDown();
                 boolean ctrl = Screen.hasControlDown();
+
+                // 1. Pick directly from hovered Blueprint Projection block (works in Survival hotbar + Creative!)
+                ClientProjection projPick = ClientProjection.get();
+                if (projPick.active && projPick.visible && projPick.hoveredBlock != null && (shift || !selectIsMid)) {
+                    Block reqBlock = projPick.hoveredBlock.expectedState().getBlock();
+                    ResourceLocation id = ForgeRegistries.BLOCKS.getKey(reqBlock);
+                    if (id != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(false);
+                        state.setSingleBlock(id.toString());
+                        ItemStack targetStack = new ItemStack(reqBlock.asItem());
+                        if (!targetStack.isEmpty()) {
+                            int foundSlot = -1;
+                            for (int i = 0; i < 9; i++) {
+                                if (mc.player.getInventory().getItem(i).is(targetStack.getItem())) {
+                                    foundSlot = i;
+                                    break;
+                                }
+                            }
+                            if (foundSlot >= 0) {
+                                mc.player.getInventory().selected = foundSlot;
+                            } else if (mc.player.isCreative() && mc.gameMode != null) {
+                                int slot = mc.player.getInventory().selected;
+                                ItemStack give = new ItemStack(targetStack.getItem(), 1);
+                                mc.player.getInventory().setItem(slot, give);
+                                mc.gameMode.handleCreativeModeItemAdd(give, 36 + slot);
+                            }
+                        }
+                        state.showToast("已吸取投影方块: " + reqBlock.getName().getString(), false);
+                        return;
+                    }
+                }
 
                 if (shift || ctrl || (!selectIsMid && state.toolMode != ClientState.ToolMode.NORMAL)) {
                     BlockHitResult hit = ClientState.raytraceBlock(64.0);
@@ -1113,22 +1234,25 @@ public final class ClientInit {
             if (mc.player == null || mc.screen != null || mc.options.hideGui) return;
 
             ClientState state = ClientState.get();
+            ClientProjection proj = ClientProjection.get();
             boolean anyCapOn = state.caps.noClip || state.caps.angelPlacement || state.caps.fastPlace
                     || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
                     || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
-                    || state.hasSelectedDisplays() || state.displayPreviewActive;
+                    || state.hasSelectedDisplays() || state.displayPreviewActive
+                    || (proj.active && proj.visible);
             long now = System.currentTimeMillis();
             boolean showToast = now < state.toastExpireMs && !state.toastMessage.isEmpty();
             boolean showHoverPill = state.hoveredDisplayEntityId >= 0;
-            if (!showCard && !showToast && !showHoverPill) return;
+            boolean showProjPill = !showHoverPill && proj.active && proj.visible && !proj.positioningMode && proj.hoveredBlock != null;
+            if (!showCard && !showToast && !showHoverPill && !showProjPill) return;
 
             GuiGraphics gg = event.getGuiGraphics();
             Font font = mc.font;
             int screenW = mc.getWindow().getGuiScaledWidth();
             int screenH = mc.getWindow().getGuiScaledHeight();
 
-            // Crisp Crosshair-Adjacent Hover Pill so player ALWAYS knows crosshair is locked onto an interactive Display Entity!
+            // A. Crosshair-Adjacent Display Entity Hover Pill
             if (showHoverPill) {
                 Entity he = mc.level.getEntity(state.hoveredDisplayEntityId);
                 if (he instanceof Display disp && !disp.isRemoved()) {
@@ -1144,6 +1268,33 @@ public final class ClientInit {
                     gg.renderOutline(px, py, pw, 14, isSel ? 0xFFFFD84D : 0xFF55FF88);
                     gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
                 }
+            } else if (showProjPill) {
+                // B. Crosshair-Adjacent Blueprint Projection Block Pill (shows exact required block, properties, & loan key!)
+                ClientProjection.HoverInfo hov = proj.hoveredBlock;
+                String reqName = hov.expectedState().getBlock().getName().getString();
+                String props = formatCompactBlockProps(hov.expectedState());
+                String loanK = SculptKeybinds.shortName(SculptKeybinds.PROJECTION_LOAN_PLACE);
+                String actionTip = loanK.isEmpty() ? "中键吸取" : ("[" + loanK + "]放/贷 | 中键吸");
+                String pill;
+                int borderColor;
+                if (hov.status() == ClientProjection.STATUS_WRONG_BLOCK) {
+                    String curName = hov.actualState().getBlock().getName().getString();
+                    pill = "§c✕ 放错方块: §f需 " + reqName + props + " §7(当前:" + curName + ")";
+                    borderColor = 0xFFFF4444;
+                } else if (hov.status() == ClientProjection.STATUS_WRONG_STATE) {
+                    pill = "§6▲ 朝向/状态错: §f" + reqName + " §e" + props
+                            + (loanK.isEmpty() ? "" : " §7| §a[" + loanK + "]修正");
+                    borderColor = 0xFFFFA522;
+                } else {
+                    pill = "§b投影需要: §f" + reqName + "§7" + props + " | §e" + actionTip;
+                    borderColor = 0xFF5AE2FF;
+                }
+                int pw = font.width(pill) + 12;
+                int px = (screenW - pw) / 2;
+                int py = screenH / 2 + 12;
+                gg.fill(px, py, px + pw, py + 14, 0xD0101722);
+                gg.renderOutline(px, py, pw, 14, borderColor);
+                gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
             }
 
             PaletteStorage.StorageData cfg = PaletteStorage.get();
@@ -1183,8 +1334,11 @@ public final class ClientInit {
                 int alphaByte = Math.round(Math.max(0f, Math.min(1f, cfg.hudAlpha)) * 255f) & 0xFF;
                 int bgColor = (alphaByte << 24) | 0x121722;
                 gg.fill(0, 0, w, h, bgColor);
-                int accent = state.displayPreviewActive ? 0xFFFFB84D
-                        : (state.hasSelectedDisplays() ? 0xFFFFD84D : state.toolMode.accentColor);
+                int accent = (proj.active && proj.positioningMode) ? 0xFFFFD84D
+                        : state.displayPreviewActive ? 0xFFFFB84D
+                        : state.hasSelectedDisplays() ? 0xFFFFD84D
+                        : (proj.active && proj.visible && state.toolMode == ClientState.ToolMode.NORMAL) ? 0xFF5AE2FF
+                        : state.toolMode.accentColor;
                 gg.fill(0, 0, 3, h, accent);
                 if (alphaByte > 20) {
                     gg.renderOutline(0, 0, w, h, 0x66FFFFFF);
@@ -1192,7 +1346,9 @@ public final class ClientInit {
 
                 gg.drawString(font, "塑界工坊", 9, 6, 0xFFE8F1FF, false);
                 String modeLabel;
-                if (state.displayPreviewActive) {
+                if (proj.active && proj.positioningMode) {
+                    modeLabel = "[投影定位中]";
+                } else if (state.displayPreviewActive) {
                     modeLabel = state.displayPreviewIsCut ? "[实体移动预览]" : "[实体粘贴预览]";
                 } else if (state.hasSelectedDisplays()) {
                     modeLabel = "[已选 " + state.selectedDisplayIds.size() + " 实体]";
@@ -1200,6 +1356,8 @@ public final class ClientInit {
                     modeLabel = "[" + state.liveSubMode.label + "]";
                 } else if (state.isMovePreview && state.toolMode == ClientState.ToolMode.BLUEPRINT) {
                     modeLabel = "[移动预览]";
+                } else if (proj.active && proj.visible && state.toolMode == ClientState.ToolMode.NORMAL) {
+                    modeLabel = "[蓝图投影]";
                 } else {
                     modeLabel = "[" + state.toolMode.label + "]";
                 }
@@ -1239,6 +1397,22 @@ public final class ClientInit {
             }
         }
 
+        private static String formatCompactBlockProps(net.minecraft.world.level.block.state.BlockState st) {
+            String ser = net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(st);
+            int br = ser.indexOf('[');
+            if (br < 0) return "";
+            String inside = ser.substring(br + 1, ser.length() - 1);
+            StringBuilder out = new StringBuilder();
+            for (String part : inside.split(",")) {
+                if (part.startsWith("facing=") || part.startsWith("half=") || part.startsWith("type=")
+                        || part.startsWith("axis=") || part.startsWith("open=") || part.startsWith("hinge=")) {
+                    if (!out.isEmpty()) out.append(",");
+                    out.append(part);
+                }
+            }
+            return out.isEmpty() ? "" : (" [" + out + "]");
+        }
+
         private String buildRotKeyPair() {
             String ccw = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_ROT_CCW);
             String cw = SculptKeybinds.shortName(SculptKeybinds.PREVIEW_ROT_CW);
@@ -1248,6 +1422,11 @@ public final class ClientInit {
         }
 
         private String buildHudInfoLine(ClientState s) {
+            ClientProjection proj = ClientProjection.get();
+            if (proj.active && proj.positioningMode) {
+                return "投影定位: " + proj.name + " | 转" + (proj.rotY * 90) + "°"
+                        + (proj.flipX ? " X镜" : "") + (proj.flipZ ? " Z镜" : "");
+            }
             if (s.displayPreviewActive) {
                 return (s.displayPreviewIsCut ? "剪切移动 " : "复制粘贴 ") + s.displayPreviewBoxes.size()
                         + " 个实体 | 转" + (int) s.displayPreviewRotYDeg + "°"
@@ -1295,6 +1474,11 @@ public final class ClientInit {
                     case EXTRUDE -> "面推拉深度: " + (s.extrudeDepth > 0 ? "+" : "") + s.extrudeDepth;
                 };
             }
+            if (proj.active && proj.visible) {
+                String debtStr = proj.loanTotalDebt > 0 ? (" | §6欠" + proj.loanTotalDebt) : "";
+                return proj.getLayerModeLabel() + " | 缺" + proj.sliceMissingCount
+                        + " 错" + proj.sliceWrongBlockCount + " 向" + proj.sliceWrongStateCount + debtStr;
+            }
             if (s.hasSelection && s.selMin != null && s.selMax != null) {
                 String[] shapes = {"长方体", "多边形", "凸多面体", "椭球", "圆柱", "魔棒"};
                 String sh = shapes[Math.max(0, Math.min(5, s.selectionShape))];
@@ -1324,6 +1508,7 @@ public final class ClientInit {
         }
 
         private String buildHudHintLine(ClientState s) {
+            ClientProjection proj = ClientProjection.get();
             String guiK = SculptKeybinds.shortNameOr(SculptKeybinds.OPEN_GUI, "面板");
             String rotK = buildRotKeyPair();
             String undoK = SculptKeybinds.shortNameOr(SculptKeybinds.UNDO, "Ctrl+Z");
@@ -1333,6 +1518,9 @@ public final class ClientInit {
                     ? (flipX + "/" + flipZ + "镜像")
                     : (!rotK.isEmpty() ? "Shift+" + rotK + "镜" : "");
 
+            if (proj.active && proj.positioningMode) {
+                return "右键锚定到世界 | " + (rotK.isEmpty() ? "" : rotK + "转 | ") + "Shift+滚轮调高";
+            }
             if (s.displayPreviewActive) {
                 return "右键/Ctrl+V落位 | 左键锁 | " + (rotK.isEmpty() ? "" : rotK + "转 | ") + "Shift+轮Y | Ctrl+D取消";
             }
@@ -1360,7 +1548,13 @@ public final class ClientInit {
                     }
                     yield "右键生成 | 左键锁定" + (rotK.isEmpty() ? "" : " | " + rotK + "调") + " | Shift+滚轮";
                 }
-                default -> guiK + "面板 | " + SculptKeybinds.shortNameOr(SculptKeybinds.MODE_SELECT, "选区") + "选区 | Shift+中键吸管";
+                default -> {
+                    if (proj.active && proj.visible) {
+                        String lk = SculptKeybinds.shortNameOr(SculptKeybinds.PROJECTION_LOAN_PLACE, "贷款键");
+                        yield guiK + "面板(材料/还款) | " + lk + "放/贷 | 红=错块 橙=朝向";
+                    }
+                    yield guiK + "面板 | " + SculptKeybinds.shortNameOr(SculptKeybinds.MODE_SELECT, "选区") + "选区 | Shift+中键吸管";
+                }
             };
         }
     }

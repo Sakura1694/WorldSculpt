@@ -207,6 +207,7 @@ public final class ClientState {
 
     // Persistent UI memory (prevents sub-tabs from resetting on screen reopen!)
     public int lastTab = 0;
+    public int lastBlueprintSubTab = 0;
     public int lastBuildSubTab = 0;
     public int lastArraySubTab = 0;
     public int lastAdjustMode = 0;
@@ -331,6 +332,7 @@ public final class ClientState {
         selectedDisplayIds.clear();
         hoveredDisplayEntityId = -1;
         clearDisplayPreview();
+        ClientProjection.get().resetAll();
         blueprintMesh = new GhostMesh();
         liveMesh = new GhostMesh();
         blueprintMeshDirty = true;

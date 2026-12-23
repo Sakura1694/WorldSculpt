@@ -190,10 +190,29 @@ public final class ServerEvents {
         if (!(event.getPlayer() instanceof ServerPlayer sp)) return;
         if (!(event.getLevel() instanceof ServerLevel level)) return;
 
+        // Anti-dupe safeguard for unpaid Blueprint Projection Loan blocks (works for ALL players including Survival!):
+        // Mining an unpaid loaned block drops NO items and automatically cancels 1 unit of debt for its owner!
+        BlockPos brokenPos = event.getPos();
+        if (level.getServer() != null) {
+            ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
+            ProjectionLoanStorage.LoanedBlock unpaid = loans.consumeUnpaidOnBreak(level.dimension(), brokenPos);
+            if (unpaid != null) {
+                event.setCanceled(true);
+                SculptHistory.setBlockRaw(level, brokenPos, Blocks.AIR.defaultBlockState(), null, Block.UPDATE_ALL);
+                ServerPlayer ownerPlayer = level.getServer().getPlayerList().getPlayer(unpaid.owner());
+                if (ownerPlayer != null) {
+                    ServerSculptEngine.syncLoanState(ownerPlayer, loans);
+                    if (ownerPlayer == sp) {
+                        ServerEvents.syncPlayerState(sp, "已拆除未还清的贷款方块：无掉落，自动核销 1 格欠款（剩余 " + loans.getTotalDebt(sp.getUUID()) + "）", false);
+                    }
+                }
+                return;
+            }
+        }
+
         BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
         if (caps == null || !hasBuilderPermission(sp)) return;
 
-        BlockPos brokenPos = event.getPos();
         int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
         BlockState air = Blocks.AIR.defaultBlockState();
 
