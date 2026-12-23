@@ -548,6 +548,7 @@ public final class ClientInit {
                     CompoundTag t = new CompoundTag();
                     t.putLong("pos", proj.hoveredBlock.worldPos().asLong());
                     t.putString("state", net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(proj.hoveredBlock.expectedState()));
+                    t.putString("reqId", java.util.UUID.randomUUID().toString());
                     SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_PLACE, t));
                     proj.markDirty();
                 }

@@ -53,6 +53,7 @@ public final class C2SActionPacket {
         PROJECTION_LOAN_SYNC,  // Request player's current loan ledger & server credit limit
         PROJECTION_LOAN_REPAY, // Repay specific or all owed blocks from expanded/paged inventory + backpacks/shulkers
         PROJECTION_LOAN_SET_LIMIT, // OP-only: adjust server projection credit limit (0 = unlimited)
+        PROJECTION_LOAN_RECONCILE, // OP-only: clear an UNCERTAIN/PENDING settlement after audit
 
         // Geometry, Curves & Extrude
         GEOMETRY_APPLY,

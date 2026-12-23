@@ -146,7 +146,8 @@ public final class ServerSculptEngine {
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_PLACE
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY
-                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SET_LIMIT) {
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SET_LIMIT
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_RECONCILE) {
             try {
                 switch (pkt.action) {
                     case REQUEST_PROJECTION -> handleRequestProjection(player, getSession(player), pkt.data);
@@ -158,6 +159,7 @@ public final class ServerSculptEngine {
                     }
                     case PROJECTION_LOAN_REPAY -> handleProjectionLoanRepay(player, pkt.data);
                     case PROJECTION_LOAN_SET_LIMIT -> handleProjectionLoanSetLimit(player, pkt.data);
+                    case PROJECTION_LOAN_RECONCILE -> handleProjectionLoanReconcile(player);
                     default -> {}
                 }
             } catch (Throwable t) {
@@ -992,16 +994,162 @@ public final class ServerSculptEngine {
 
     public static void syncLoanState(ServerPlayer player, ProjectionLoanStorage loans) {
         UUID id = player.getUUID();
+        ProjectionLoanStorage.SettlementTx unresolved = loans.getUnresolvedTransaction(id);
         SculptNetwork.sendToPlayer(player, new S2CLoanStatePacket(
                 loans.getCreditLimit(),
                 loans.getTotalDebt(id),
                 player.hasPermissions(2),
-                loans.getDebtsCopy(id)
+                loans.getDebtsCopy(id),
+                unresolved != null ? unresolved.txId() : "",
+                unresolved != null ? unresolved.reason() : ""
         ));
+    }
+
+    public record RepayOutcome(
+            boolean paused,
+            boolean replayed,
+            int totalPaid,
+            int typesPaid,
+            String message,
+            boolean isError
+    ) {}
+
+    /**
+     * Transactional server-side repayment settlement shared by network handler and unit tests.
+     * - Enforces replay deduplication by clientReqId and blocks blind retries when an UNCERTAIN tx exists.
+     * - Creates a persisted server-side transaction ID before every inventory debit.
+     * - Verifies exact returned debit count before crediting the ledger.
+     * - Never falls back to vanilla or treats INCOMPLETE/UNCERTAIN PocketPages failures as 0 stock.
+     */
+    static RepayOutcome executeRepaySettlement(ServerPlayer player, ProjectionLoanStorage loans,
+                                               @Nullable String specificId, @Nullable String clientReqId) {
+        UUID pid = player.getUUID();
+        String reqId = clientReqId != null ? clientReqId : "";
+
+        if (loans.isRequestReplayed(pid, reqId)) {
+            return new RepayOutcome(false, true, 0, 0, "该笔还款请求已处理，已自动拦截重复提交", false);
+        }
+
+        ProjectionLoanStorage.SettlementTx stuck = loans.getUnresolvedTransaction(pid);
+        if (stuck != null) {
+            return new RepayOutcome(true, false, 0, 0,
+                    "存在未对账事务 [" + stuck.txId() + "]（" + stuck.reason()
+                            + "），已暂停结算并保留欠款，请核对后由 OP 确认对账", true);
+        }
+
+        Map<String, Integer> debts = loans.getDebtsCopy(pid);
+        if (debts.isEmpty()) {
+            return new RepayOutcome(false, false, 0, 0, "你当前没有未还清的投影贷款！", false);
+        }
+
+        int totalPaid = 0;
+        int typesPaid = 0;
+        long totalLockedHint = 0L;
+        long totalNestedHint = 0L;
+
+        for (Map.Entry<String, Integer> entry : debts.entrySet()) {
+            String blockId = entry.getKey();
+            int owed = entry.getValue();
+            if (owed <= 0) continue;
+            if (specificId != null && !specificId.isEmpty() && !specificId.equals(blockId)) continue;
+
+            ResourceLocation rl = ResourceLocation.tryParse(blockId);
+            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
+            net.minecraft.world.level.block.Block b = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl);
+            net.minecraft.world.item.Item item = b.asItem();
+            if (item == net.minecraft.world.item.Items.AIR) continue;
+
+            // Server generates a unique persisted txId before touching inventory
+            ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, "", "REPAY", blockId, owed);
+            if (tx == null) {
+                return new RepayOutcome(true, false, totalPaid, typesPaid,
+                        "检测到并发或未对账结算事务，已暂停本轮还款并保留剩余欠款", true);
+            }
+
+            PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, item, owed, true);
+
+            if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
+                // Guaranteed 0 debit happened: abort pending tx, keep all debt intact, pause settlement!
+                loans.abortIncompleteTransaction(pid, tx.txId());
+                WorldSculptMod.LOGGER.warn("Projection loan repay paused (INCOMPLETE) tx={} player={} block={}: {}",
+                        tx.txId(), pid, blockId, res.message());
+                String prefix = totalPaid > 0 ? ("已先还清 " + totalPaid + " 个；") : "";
+                return new RepayOutcome(true, false, totalPaid, typesPaid,
+                        prefix + "库存状态不完整，已暂停结算并保留欠款: " + res.message(), true);
+            }
+
+            if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN) {
+                // Ambiguous outcome during debit: persist UNCERTAIN, prohibit blind retry!
+                loans.markTransactionUncertain(pid, tx.txId(), res.message());
+                WorldSculptMod.LOGGER.error("Projection loan repay UNCERTAIN tx={} player={} block={} reqAmount={}: {}",
+                        tx.txId(), pid, blockId, owed, res.message());
+                return new RepayOutcome(true, false, totalPaid, typesPaid,
+                        "扣款结果不明（事务 " + tx.txId() + "），已暂停结算并保留欠款等待对账，请勿盲目重试: " + res.message(), true);
+            }
+
+            // Status.OK: strictly verify actual returned debit count before settling ledger
+            int actualConsumed = res.consumed();
+            if (actualConsumed < 0 || actualConsumed > owed) {
+                loans.markTransactionUncertain(pid, tx.txId(),
+                        "异常扣除返回值 " + actualConsumed + "（欠款 " + owed + "）");
+                WorldSculptMod.LOGGER.error("Projection loan repay abnormal count tx={} player={} block={} actual={} owed={}",
+                        tx.txId(), pid, blockId, actualConsumed, owed);
+                return new RepayOutcome(true, false, totalPaid, typesPaid,
+                        "扣款返回值异常（事务 " + tx.txId() + "），已暂停结算等待对账", true);
+            }
+
+            if (actualConsumed > 0) {
+                int paid = loans.applyRepayment(pid, blockId, actualConsumed);
+                totalPaid += paid;
+                if (paid > 0) typesPaid++;
+                loans.completeTransaction(pid, tx.txId(), "");
+            } else {
+                loans.abortIncompleteTransaction(pid, tx.txId());
+                totalLockedHint += res.lockedMatchedHint();
+                totalNestedHint += res.nestedReadOnlyHint();
+            }
+        }
+
+        // Record outer clientReqId once the entire request finished cleanly without INCOMPLETE/UNCERTAIN
+        if (totalPaid > 0 && !reqId.isEmpty()) {
+            loans.recordCompletedRequestId(pid, reqId);
+        }
+
+        if (totalPaid > 0) {
+            int rem = loans.getTotalDebt(pid);
+            return new RepayOutcome(false, false, totalPaid, typesPaid,
+                    "已成功还款 " + totalPaid + " 个方块（" + typesPaid + " 种材质），剩余总欠款: " + rem, false);
+        }
+        if (totalLockedHint > 0) {
+            return new RepayOutcome(false, false, 0, 0,
+                    "检测到对应材料均位于已锁定槽位或冻结页中（" + totalLockedHint + " 个），无法自动扣除，请先解锁后再还款", true);
+        }
+        if (totalNestedHint > 0) {
+            return new RepayOutcome(false, false, 0, 0,
+                    "检测到 PocketPages 隐藏页潜影盒中含有该材料（" + totalNestedHint + " 个），无法直接安全写回，请取出到普通格或副手后再还款", true);
+        }
+        return new RepayOutcome(false, false, 0, 0,
+                "背包/分页中未找到可扣除的对应材料", true);
     }
 
     private static void handleProjectionLoanPlace(ServerPlayer player, ServerLevel level, CompoundTag d) {
         if (level.getServer() == null) return;
+        UUID pid = player.getUUID();
+        String reqId = d.getString("reqId");
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
+
+        if (loans.isRequestReplayed(pid, reqId)) {
+            syncLoanState(player, loans);
+            syncState(player, "该次放置请求已处理，已拦截重复提交", false);
+            return;
+        }
+        ProjectionLoanStorage.SettlementTx stuck = loans.getUnresolvedTransaction(pid);
+        if (stuck != null) {
+            syncLoanState(player, loans);
+            syncState(player, "存在未对账事务 [" + stuck.txId() + "]，已暂停投影扣款与贷款，请由 OP 确认对账", true);
+            return;
+        }
+
         BlockPos pos = BlockPos.of(d.getLong("pos"));
         String stateStr = d.getString("state");
         if (!level.isInWorldBounds(pos)) {
@@ -1056,76 +1204,81 @@ public final class ServerSculptEngine {
             return;
         }
 
-        // Case D: Survival mode -> consume from inventory/paged-backpack/shulker first; if missing, borrow on credit!
-        net.minecraft.world.item.Item blockItem = targetState.getBlock().asItem();
-        if (blockItem != net.minecraft.world.item.Items.AIR) {
-            int consumed = PlayerInventoryHelper.consumeItem(player, blockItem, 1, true);
-            if (consumed > 0) {
-                level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
-                syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
-                return;
-            }
-        }
+        // Case D: Survival mode -> transactional debit from inventory/PocketPagesAPI v1 first;
+        // ONLY if authoritative status is OK and stock is 0, borrow 1 on credit!
+        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(targetState.getBlock());
+        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
 
-        ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
-        if (!loans.canBorrow(player.getUUID(), 1)) {
+        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE", blockId, 1);
+        if (tx == null) {
             syncLoanState(player, loans);
-            syncState(player, "信用额度已满 (" + loans.getTotalDebt(player.getUUID()) + "/" + loans.getCreditLimit()
-                    + ")！请先在「贷款账本」用背包材料还款，或由 OP 调高额度", true);
+            syncState(player, "检测到重复或并发事务，已暂停放置", true);
             return;
         }
 
-        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(targetState.getBlock());
-        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
+        net.minecraft.world.item.Item blockItem = targetState.getBlock().asItem();
+        PlayerInventoryHelper.ConsumeResult res = (blockItem != net.minecraft.world.item.Items.AIR)
+                ? PlayerInventoryHelper.consumeForLoan(player, blockItem, 1, true)
+                : PlayerInventoryHelper.ConsumeResult.ok(0, 0L, 0L);
+
+        if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
+            // NEVER treat INCOMPLETE as 0 stock or silently loan on credit!
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            syncState(player, "库存检测不完整，已暂停放置与记账: " + res.message(), true);
+            return;
+        }
+        if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN) {
+            loans.markTransactionUncertain(pid, tx.txId(), res.message());
+            WorldSculptMod.LOGGER.error("Projection loan place UNCERTAIN tx={} player={} block={}: {}",
+                    tx.txId(), pid, blockId, res.message());
+            syncLoanState(player, loans);
+            syncState(player, "扣款结果不明（事务 " + tx.txId() + "），已暂停放置等待对账", true);
+            return;
+        }
+
+        if (res.consumed() == 1) {
+            level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+            loans.completeTransaction(pid, tx.txId(), reqId);
+            syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
+            return;
+        }
+        if (res.consumed() != 0) {
+            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + res.consumed());
+            syncLoanState(player, loans);
+            syncState(player, "扣款数量异常（事务 " + tx.txId() + "），已暂停放置等待对账", true);
+            return;
+        }
+
+        // Authoritative 0 unlocked stock -> borrow on credit if within limit
+        if (!loans.canBorrow(pid, 1)) {
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            String extra = res.lockedMatchedHint() > 0 ? "（你有匹配材料被锁定在槽位/冻结页中）"
+                    : (res.nestedReadOnlyHint() > 0 ? "（PocketPages 隐藏页潜影盒中检测到材料，请取出使用）" : "");
+            syncState(player, "信用额度已满 (" + loans.getTotalDebt(pid) + "/" + loans.getCreditLimit()
+                    + ")！" + extra + "请先在「贷款账本」还款，或由 OP 调高额度", true);
+            return;
+        }
+
         level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
-        loans.recordLoan(player.getUUID(), level.dimension(), pos, blockId);
+        loans.recordLoan(pid, level.dimension(), pos, blockId);
+        loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
 
         String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
         syncState(player, "§e贷款放置 " + targetState.getBlock().getName().getString()
-                + "（总欠款 " + loans.getTotalDebt(player.getUUID()) + "/" + limStr + "）", false);
+                + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
     }
 
     private static void handleProjectionLoanRepay(ServerPlayer player, CompoundTag d) {
         if (player.getServer() == null) return;
         ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
-        Map<String, Integer> debts = loans.getDebtsCopy(player.getUUID());
-        if (debts.isEmpty()) {
-            syncLoanState(player, loans);
-            syncState(player, "你当前没有未还清的投影贷款！", false);
-            return;
-        }
-
         String specificId = d.getString("blockId");
-        int totalPaid = 0;
-        int typesPaid = 0;
-        for (Map.Entry<String, Integer> entry : debts.entrySet()) {
-            String blockId = entry.getKey();
-            int owed = entry.getValue();
-            if (owed <= 0) continue;
-            if (specificId != null && !specificId.isEmpty() && !specificId.equals(blockId)) continue;
-
-            ResourceLocation rl = ResourceLocation.tryParse(blockId);
-            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
-            net.minecraft.world.level.block.Block b = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl);
-            net.minecraft.world.item.Item item = b.asItem();
-            if (item == net.minecraft.world.item.Items.AIR) continue;
-
-            int consumed = PlayerInventoryHelper.consumeItem(player, item, owed, true);
-            if (consumed > 0) {
-                int paid = loans.applyRepayment(player.getUUID(), blockId, consumed);
-                totalPaid += paid;
-                if (paid > 0) typesPaid++;
-            }
-        }
-
+        String reqId = d.getString("reqId");
+        RepayOutcome outcome = executeRepaySettlement(player, loans, specificId, reqId);
         syncLoanState(player, loans);
-        if (totalPaid > 0) {
-            int rem = loans.getTotalDebt(player.getUUID());
-            syncState(player, "已成功还款 " + totalPaid + " 个方块（" + typesPaid + " 种材质），剩余总欠款: " + rem, false);
-        } else {
-            syncState(player, "背包/分页容器/潜影盒中未找到可抵扣的对应材料（若分页模组仅缓存当前页，请切页后再点还款）", true);
-        }
+        syncState(player, outcome.message(), outcome.isError());
     }
 
     private static void handleProjectionLoanSetLimit(ServerPlayer player, CompoundTag d) {
@@ -1142,6 +1295,24 @@ public final class ServerSculptEngine {
         }
         String desc = newLimit <= 0 ? "不限额度 (0)" : (newLimit + " 格");
         syncState(player, "已将服务器投影贷款额度调整为: " + desc, false);
+    }
+
+    private static void handleProjectionLoanReconcile(ServerPlayer player) {
+        if (player.getServer() == null) return;
+        if (!player.hasPermissions(2)) {
+            syncState(player, "解除未对账结算锁定需要 OP 权限（请先核对服务端日志与背包库存）", true);
+            return;
+        }
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
+        ProjectionLoanStorage.SettlementTx cleared = loans.reconcileClearTransaction(player.getUUID());
+        syncLoanState(player, loans);
+        if (cleared != null) {
+            WorldSculptMod.LOGGER.info("OP {} reconciled loan settlement tx={} ({} {} x{})",
+                    player.getScoreboardName(), cleared.txId(), cleared.kind(), cleared.blockId(), cleared.requestedAmount());
+            syncState(player, "已确认对账并解除事务锁定 [" + cleared.txId() + "]", false);
+        } else {
+            syncState(player, "当前没有待对账的异常事务", false);
+        }
     }
 
     private static void handleSchemDelete(ServerPlayer player, String fileName) {

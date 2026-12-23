@@ -17,11 +17,14 @@ import net.minecraft.world.level.block.Block;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Projection Loan Ledger & Repayment Screen ("先盖后还" 账本与还款面板).
  * - Shows owed blocks with icons and shulker/stack formatting
- * - One-click Repay All / Repay Single from expanded/paged inventory, backpacks & shulker boxes
+ * - One-click Repay All / Repay Single with per-request UUID replay protection
+ * - Supports PocketPages 3.1.0+ API v1 (cross-page / scrolled rows) and vanilla inventories
+ * - Displays unresolved/uncertain settlement banner and OP reconcile button when needed
  * - OP-adjustable server credit limit (0 = unlimited, default 1024)
  */
 public class LoanLedgerScreen extends Screen {
@@ -30,6 +33,7 @@ public class LoanLedgerScreen extends Screen {
     private int listX, listY, listW, listH;
     private int scrollOffset = 0;
     private String limitInputText;
+    private boolean lastHasUnresolvedTx = false;
     private static final int ROW_H = 22;
 
     public LoanLedgerScreen(Screen parent) {
@@ -43,14 +47,18 @@ public class LoanLedgerScreen extends Screen {
     protected void init() {
         clearWidgets();
         pw = Math.min(390, width - 28);
-        ph = Math.min(308, height - 28);
+        ph = Math.min(316, height - 28);
         px = (width - pw) / 2;
         py = (height - ph) / 2;
 
         ClientProjection proj = ClientProjection.get();
+        lastHasUnresolvedTx = !proj.loanUnresolvedTxId.isEmpty();
+
         int barY = py + 36;
         addRenderableWidget(Button.builder(Component.literal("§a★ 一键用背包材料还款"), b -> {
-            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY));
+            CompoundTag t = new CompoundTag();
+            t.putString("reqId", UUID.randomUUID().toString());
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY, t));
         }).bounds(px + 10, barY, 134, 18).build());
 
         addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
@@ -77,10 +85,20 @@ public class LoanLedgerScreen extends Screen {
             }).bounds(px + 254, barY, 86, 18).build());
         }
 
+        int listTopOffset = 60;
+        if (lastHasUnresolvedTx) {
+            listTopOffset = 84;
+            if (proj.loanCanEditLimit) {
+                addRenderableWidget(Button.builder(Component.literal("§cOP确认对账"), b -> {
+                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PROJECTION_LOAN_RECONCILE));
+                }).bounds(px + pw - 92, py + 59, 82, 18).build());
+            }
+        }
+
         listX = px + 10;
-        listY = py + 60;
+        listY = py + listTopOffset;
         listW = pw - 20;
-        listH = ph - 96;
+        listH = ph - listTopOffset - 38;
 
         addRenderableWidget(Button.builder(Component.literal("返回面板"), b -> onClose())
                 .bounds(px + pw - 74, py + ph - 24, 64, 18).build());
@@ -98,17 +116,30 @@ public class LoanLedgerScreen extends Screen {
 
     @Override
     public void render(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        ClientProjection proj = ClientProjection.get();
+        boolean hasUnresolved = !proj.loanUnresolvedTxId.isEmpty();
+        if (hasUnresolved != lastHasUnresolvedTx) {
+            init();
+        }
+
         gg.fill(0, 0, width, height, 0x77000000);
         gg.fill(px, py, px + pw, py + ph, 0xF0141923);
         gg.fill(px, py, px + pw, py + 32, 0xFF1B2333);
         gg.renderOutline(px, py, pw, ph, 0xFFFFD84D);
 
-        ClientProjection proj = ClientProjection.get();
         String limStr = proj.loanCreditLimit <= 0 ? "不限" : String.valueOf(proj.loanCreditLimit);
         gg.drawString(font, "§6投影贷款账本（先盖后还）", px + 10, py + 6, 0xFFFFFFFF, false);
         String summary = "§e当前总欠款: §f" + proj.loanTotalDebt + " §7/ 额度 " + limStr
                 + " §7| 共 " + proj.loanDebts.size() + " 种材料";
         gg.drawString(font, summary, px + 10, py + 19, 0xFFD0DCEB, false);
+
+        if (hasUnresolved) {
+            gg.fill(px + 10, py + 58, px + pw - 10, py + 79, 0xCC4A1616);
+            gg.renderOutline(px + 10, py + 58, pw - 20, 21, 0xFFFF5555);
+            String warn = "§c⚠ 待对账事务[" + proj.loanUnresolvedTxId + "]: §f" + proj.loanUnresolvedTxReason;
+            int maxW = proj.loanCanEditLimit ? (pw - 110) : (pw - 28);
+            gg.drawString(font, font.plainSubstrByWidth(warn, maxW), px + 14, py + 65, 0xFFFFD0D0, false);
+        }
 
         gg.fill(listX, listY, listX + listW, listY + listH, 0xCC0A0E16);
         gg.renderOutline(listX, listY, listW, listH, 0xFF2B3548);
@@ -157,7 +188,7 @@ public class LoanLedgerScreen extends Screen {
         }
 
         String tip1 = "§7防刷保护: 挖掉未还清的贷款方块不掉落物品，并自动核销 1 格欠款";
-        String tip2 = "§7自动扫描全部背包格/分页背包容器/潜影盒（点击单项可直接还该材料）";
+        String tip2 = "§7已原生支持 PocketPages 3.1.0+ API v1 跨页扣料（自动保护锁定格与冻结页）";
         gg.drawString(font, font.plainSubstrByWidth(tip1, pw - 90), px + 10, py + ph - 32, 0xFF8FA6C0, false);
         gg.drawString(font, font.plainSubstrByWidth(tip2, pw - 90), px + 10, py + ph - 20, 0xFF748CA6, false);
 
@@ -174,6 +205,7 @@ public class LoanLedgerScreen extends Screen {
                 if (mouseX >= bx && mouseX < bx + 44) {
                     CompoundTag t = new CompoundTag();
                     t.putString("blockId", rows.get(rowIdx).getKey());
+                    t.putString("reqId", UUID.randomUUID().toString());
                     SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY, t));
                     return true;
                 }

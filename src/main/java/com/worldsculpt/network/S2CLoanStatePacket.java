@@ -11,19 +11,29 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * Syncs a player's Blueprint Projection Loan ledger & server credit limit to the client.
+ * Syncs a player's Blueprint Projection Loan ledger, server credit limit,
+ * and any unresolved/uncertain settlement transaction requiring reconciliation.
  */
 public final class S2CLoanStatePacket {
     public final int creditLimit;
     public final int totalDebt;
     public final boolean canEditLimit;
     public final Map<String, Integer> debts;
+    public final String unresolvedTxId;
+    public final String unresolvedTxReason;
 
     public S2CLoanStatePacket(int creditLimit, int totalDebt, boolean canEditLimit, Map<String, Integer> debts) {
+        this(creditLimit, totalDebt, canEditLimit, debts, "", "");
+    }
+
+    public S2CLoanStatePacket(int creditLimit, int totalDebt, boolean canEditLimit, Map<String, Integer> debts,
+                              String unresolvedTxId, String unresolvedTxReason) {
         this.creditLimit = creditLimit;
         this.totalDebt = totalDebt;
         this.canEditLimit = canEditLimit;
         this.debts = debts != null ? debts : Map.of();
+        this.unresolvedTxId = unresolvedTxId != null ? unresolvedTxId : "";
+        this.unresolvedTxReason = unresolvedTxReason != null ? unresolvedTxReason : "";
     }
 
     public static void encode(S2CLoanStatePacket pkt, FriendlyByteBuf buf) {
@@ -35,6 +45,8 @@ public final class S2CLoanStatePacket {
             buf.writeUtf(e.getKey(), 256);
             buf.writeVarInt(e.getValue());
         }
+        buf.writeUtf(pkt.unresolvedTxId, 64);
+        buf.writeUtf(pkt.unresolvedTxReason, 256);
     }
 
     public static S2CLoanStatePacket decode(FriendlyByteBuf buf) {
@@ -46,13 +58,17 @@ public final class S2CLoanStatePacket {
         for (int i = 0; i < n; i++) {
             map.put(buf.readUtf(256), buf.readVarInt());
         }
-        return new S2CLoanStatePacket(lim, tot, canEdit, map);
+        String txId = buf.isReadable() ? buf.readUtf(64) : "";
+        String txReason = buf.isReadable() ? buf.readUtf(256) : "";
+        return new S2CLoanStatePacket(lim, tot, canEdit, map, txId, txReason);
     }
 
     public static void handle(S2CLoanStatePacket pkt, Supplier<NetworkEvent.Context> ctxSupplier) {
         NetworkEvent.Context ctx = ctxSupplier.get();
         ctx.enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () ->
-                ClientProjection.get().applyLoanState(pkt.creditLimit, pkt.totalDebt, pkt.canEditLimit, pkt.debts)));
+                ClientProjection.get().applyLoanState(
+                        pkt.creditLimit, pkt.totalDebt, pkt.canEditLimit, pkt.debts,
+                        pkt.unresolvedTxId, pkt.unresolvedTxReason)));
         ctx.setPacketHandled(true);
     }
 }

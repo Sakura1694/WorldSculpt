@@ -123,15 +123,24 @@ public final class ClientProjection {
     public int loanTotalDebt = 0;
     public boolean loanCanEditLimit = false;
     public final Map<String, Integer> loanDebts = new java.util.LinkedHashMap<>();
+    public String loanUnresolvedTxId = "";
+    public String loanUnresolvedTxReason = "";
 
     private ClientProjection() {}
 
     public void applyLoanState(int creditLimit, int totalDebt, boolean canEditLimit, Map<String, Integer> debts) {
+        applyLoanState(creditLimit, totalDebt, canEditLimit, debts, "", "");
+    }
+
+    public void applyLoanState(int creditLimit, int totalDebt, boolean canEditLimit, Map<String, Integer> debts,
+                               String unresolvedTxId, String unresolvedTxReason) {
         this.loanCreditLimit = creditLimit;
         this.loanTotalDebt = totalDebt;
         this.loanCanEditLimit = canEditLimit;
         this.loanDebts.clear();
         if (debts != null) this.loanDebts.putAll(debts);
+        this.loanUnresolvedTxId = unresolvedTxId != null ? unresolvedTxId : "";
+        this.loanUnresolvedTxReason = unresolvedTxReason != null ? unresolvedTxReason : "";
         this.sliceDirty = true;
     }
 
@@ -153,6 +162,8 @@ public final class ClientProjection {
         hoveredBlock = null;
         loanDebts.clear();
         loanTotalDebt = 0;
+        loanUnresolvedTxId = "";
+        loanUnresolvedTxReason = "";
         sliceDirty = true;
     }
 
