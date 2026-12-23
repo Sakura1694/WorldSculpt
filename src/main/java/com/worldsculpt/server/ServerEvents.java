@@ -73,8 +73,15 @@ public final class ServerEvents {
     }
 
     @SubscribeEvent
+    public void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
+        LargeEditScheduler.tick(event.getServer());
+    }
+
+    @SubscribeEvent
     public void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof ServerPlayer sp) {
+            LargeEditScheduler.cleanupPlayer(sp.getUUID(), sp.getServer());
             PLAYER_CAPS.remove(sp.getUUID());
             PLAYER_HISTORY.remove(sp.getUUID());
             ServerSculptEngine.cleanupPlayer(sp.getUUID());

@@ -84,6 +84,20 @@ public class WorldSculptScreen extends Screen {
     private final List<RailButtonInfo> railButtons = new ArrayList<>();
     private record RailButtonInfo(int x, int y, int w, int h, String tooltip) {}
 
+    private final List<SubMenuBar> subMenuBars = new ArrayList<>();
+    private record SubMenuBar(int level, int stripY, int stripH, int activeX, int activeW) {}
+
+    private void addSubMenuBar(int level, int stripY, int stripH, int activeX, int activeW) {
+        subMenuBars.add(new SubMenuBar(level, stripY, stripH, activeX, activeW));
+    }
+
+    /** Clips EditBox hint text strictly inside box width so vanilla MC 1.20.1 never draws overflow onto adjacent buttons. */
+    private void setClippedHint(EditBox box, String rawHint) {
+        int maxW = Math.max(24, box.getWidth() - 10);
+        String clipped = font.plainSubstrByWidth(rawHint, maxW);
+        box.setHint(Component.literal(clipped));
+    }
+
     public WorldSculptScreen() {
         super(Component.literal("塑界工坊 WorldSculpt"));
         this.activeTab = Math.max(0, Math.min(6, ClientState.get().lastTab));
@@ -151,6 +165,7 @@ public class WorldSculptScreen extends Screen {
     private void rebuildWidgetsForTab() {
         clearWidgets();
         railButtons.clear();
+        subMenuBars.clear();
         allEditBoxes.clear();
         searchBox = null;
         swatchRowX = -1;
@@ -303,8 +318,10 @@ public class WorldSculptScreen extends Screen {
 
     private void buildRegionTab(int lx, int ly, ClientState state) {
         int cw = CENTER_W - 4; // 240
-        // Row 1: 6 Selection Shapes
+        // Row 1 (Level-2 Sub-menu): 6 Selection Shapes
         String[] shapes = {"长方", "多边", "凸体", "椭球", "圆柱", "魔棒"};
+        int activeShape = Math.max(0, Math.min(5, state.selectionShape));
+        addSubMenuBar(2, ly, 16, lx + activeShape * 40, 38);
         for (int i = 0; i < 6; i++) {
             final int sh = i;
             String lbl = (state.selectionShape == i ? "§b" : "") + shapes[i];
@@ -319,6 +336,7 @@ public class WorldSculptScreen extends Screen {
         }
 
         // Row 2: Enter Selection Mode + Undo Last Point + History
+        int r2y = ly + 23;
         String selKey = SculptKeybinds.shortName(SculptKeybinds.MODE_SELECT);
         String enterLbl = state.toolMode == ClientState.ToolMode.SELECTION
                 ? "§a● 选区模式中"
@@ -326,20 +344,20 @@ public class WorldSculptScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal(enterLbl), b -> {
             state.toolMode = (state.toolMode == ClientState.ToolMode.SELECTION) ? ClientState.ToolMode.NORMAL : ClientState.ToolMode.SELECTION;
             onClose();
-        }).bounds(lx, ly + 19, 98, 16).build());
+        }).bounds(lx, r2y, 98, 16).build());
 
         addRenderableWidget(Button.builder(Component.literal("撤回上点"), b ->
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SELECT_UNDO_POINT)))
-                .bounds(lx + 101, ly + 19, 64, 16).build());
+                .bounds(lx + 101, r2y, 64, 16).build());
 
         addRenderableWidget(Button.builder(Component.literal(showHistoryPopup ? "§e返回操作" : "历史(" + state.historyEntries.size() + ")"), b -> {
             showHistoryPopup = !showHistoryPopup;
             rebuildWidgetsForTab();
-        }).bounds(lx + 168, ly + 19, 72, 16).build());
+        }).bounds(lx + 168, r2y, 72, 16).build());
 
         if (showHistoryPopup) return;
 
-        int rowY = ly + 39;
+        int rowY = ly + 42;
 
         // Optional Magic Wand dedicated config strip (Connected[Face/Diag/Gap1/Gap2] vs Range[XZ,Y] + Material rule)
         if (state.selectionShape == 5) {
@@ -504,6 +522,7 @@ public class WorldSculptScreen extends Screen {
     // ==================== TAB 1: SMART REPLACE ====================
 
     private void buildReplaceTab(int lx, int ly, ClientState state) {
+        addSubMenuBar(2, ly, 18, 0, 0);
         addRenderableWidget(Button.builder(Component.literal("重扫选区"), b ->
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION)))
                 .bounds(lx, ly, 68, 18).build());
@@ -531,7 +550,7 @@ public class WorldSculptScreen extends Screen {
                 if (state.selectedReplaceSources.contains(bc.blockId())) state.selectedReplaceSources.remove(bc.blockId());
                 else state.selectedReplaceSources.add(bc.blockId());
                 rebuildWidgetsForTab();
-            }).bounds(lx, ly + 22 + i * 20, 240, 18).build());
+            }).bounds(lx, ly + 25 + i * 20, 240, 18).build());
         }
 
         String repLbl = state.selectedReplaceSources.isEmpty()
@@ -548,7 +567,7 @@ public class WorldSculptScreen extends Screen {
         }).bounds(lx, ly + 204, 240, 20).build());
     }
 
-    // ==================== TAB 2: COPY, CUT-MOVE & .SCHEM BLUEPRINT LIBRARY ====================
+    // ==================== TAB 2: COPY, CUT-MOVE & .SCHEM/.LITEMATIC BLUEPRINT LIBRARY ====================
 
     private void buildBlueprintTab(int lx, int ly, ClientState state) {
         addRenderableWidget(Button.builder(Component.literal("§a复制选区"), b -> {
@@ -584,9 +603,10 @@ public class WorldSculptScreen extends Screen {
             state.pasteIgnoreAir = !state.pasteIgnoreAir; rebuildWidgetsForTab();
         }).bounds(lx + 198, ly + 21, 42, 17).build());
 
+        addSubMenuBar(2, ly, 59, 0, 0);
         EditBox schemBox = new EditBox(font, lx, ly + 42, 150, 16, Component.literal("蓝图名"));
         schemBox.setValue(auxInputText);
-        schemBox.setHint(Component.literal("输入名称保存 (支持读取 .schem/.litematic)"));
+        setClippedHint(schemBox, "输入名称存为 .schem (支持读litematic)");
         schemBox.setResponder(s -> auxInputText = s);
         registerEditBox(schemBox);
         addRenderableWidget(Button.builder(Component.literal("§b保存蓝图"), b -> {
@@ -598,7 +618,7 @@ public class WorldSculptScreen extends Screen {
         int maxVis = 6;
         int maxScr = Math.max(0, state.schematics.size() - maxVis);
         listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow));
-        int listY = ly + 64;
+        int listY = ly + 66;
         for (int i = 0; i < maxVis; i++) {
             int idx = listScrollRow + i;
             if (idx >= state.schematics.size()) break;
@@ -656,6 +676,10 @@ public class WorldSculptScreen extends Screen {
         GeometryParams gp = state.geoParams;
         boolean isExtrude = (state.liveSubMode == ClientState.LiveSubMode.EXTRUDE && state.toolMode == ClientState.ToolMode.LIVE_PREVIEW);
 
+        int l2X = isExtrude ? (lx + 192) : (gp.shapeType == 0 ? lx : gp.shapeType == 1 ? lx + 48 : gp.shapeType == 3 ? lx + 96 : lx + 144);
+        int l2W = isExtrude ? 48 : 46;
+        addSubMenuBar(2, ly, 17, l2X, l2W);
+
         addRenderableWidget(Button.builder(Component.literal(!isExtrude && gp.shapeType == 0 ? "§b[锥台]" : "锥台"), b -> {
             gp.shapeType = GeometryParams.SHAPE_NGON_FRUSTUM;
             state.liveSubMode = ClientState.LiveSubMode.GEOMETRY;
@@ -685,19 +709,23 @@ public class WorldSculptScreen extends Screen {
             onClose();
         }).bounds(lx + 192, ly, 48, 17).build());
 
+        int l3Y = ly + 23;
         if (gp.shapeType == GeometryParams.SHAPE_NGON_FRUSTUM) {
             int[] sideOpts = {0, 3, 4, 5, 6, 8, 12};
             String[] sideLbls = {"圆", "3", "4", "5", "6", "8", "12"};
+            int activeSideIdx = 0;
+            for (int i = 0; i < sideOpts.length; i++) if (gp.sides == sideOpts[i]) activeSideIdx = i;
+            addSubMenuBar(3, l3Y, 16, lx + activeSideIdx * 34, 32);
             for (int i = 0; i < sideOpts.length; i++) {
                 final int sv = sideOpts[i];
                 addRenderableWidget(Button.builder(Component.literal(gp.sides == sv ? "§e" + sideLbls[i] : sideLbls[i]), b -> {
                     gp.sides = sv; state.markLiveDirty(); rebuildWidgetsForTab();
-                }).bounds(lx + i * 34, ly + 21, 32, 16).build());
+                }).bounds(lx + i * 34, l3Y, 32, 16).build());
             }
 
-            addNumericStepper(lx, ly + 42, "底半径", gp.bottomRadiusX, 1, 64, v -> { gp.bottomRadiusX = v; gp.bottomRadiusZ = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 63, "顶半径(0尖顶)", gp.topRadiusX, 0, 64, v -> { gp.topRadiusX = v; gp.topRadiusZ = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 84, "立体高度", gp.height, 1, 96, v -> { gp.height = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 45, "底半径", gp.bottomRadiusX, 1, 64, v -> { gp.bottomRadiusX = v; gp.bottomRadiusZ = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 65, "顶半径(0尖顶)", gp.topRadiusX, 0, 64, v -> { gp.topRadiusX = v; gp.topRadiusZ = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 85, "立体高度", gp.height, 1, 96, v -> { gp.height = v; state.markLiveDirty(); }, 1);
 
             addRenderableWidget(Button.builder(Component.literal("金字塔"), b -> {
                 gp.sides = 4; gp.topRadiusX = 0; gp.topRadiusZ = 0; gp.slopeMode = 0; gp.rotationDeg = 0; state.markLiveDirty(); rebuildWidgetsForTab();
@@ -739,15 +767,16 @@ public class WorldSculptScreen extends Screen {
 
         } else if (gp.shapeType == GeometryParams.SHAPE_SPHERE_DOME) {
             String[] dModes = {"完整球体", "上半穹顶", "下半碗状"};
+            addSubMenuBar(3, l3Y, 16, lx + Math.floorMod(gp.domeMode, 3) * 81, 78);
             for (int i = 0; i < 3; i++) {
                 final int dm = i;
                 addRenderableWidget(Button.builder(Component.literal(gp.domeMode == dm ? "§e" + dModes[i] : dModes[i]), b -> {
                     gp.domeMode = dm; state.markLiveDirty(); rebuildWidgetsForTab();
-                }).bounds(lx + i * 81, ly + 23, 78, 17).build());
+                }).bounds(lx + i * 81, l3Y, 78, 16).build());
             }
-            addNumericStepper(lx, ly + 46, "X 半径", gp.bottomRadiusX, 1, 64, v -> { gp.bottomRadiusX = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 68, "Y 高度半径", gp.height, 1, 64, v -> { gp.height = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 90, "Z 半径", gp.bottomRadiusZ, 1, 64, v -> { gp.bottomRadiusZ = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 47, "X 半径", gp.bottomRadiusX, 1, 64, v -> { gp.bottomRadiusX = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 69, "Y 高度半径", gp.height, 1, 64, v -> { gp.height = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 91, "Z 半径", gp.bottomRadiusZ, 1, 64, v -> { gp.bottomRadiusZ = v; state.markLiveDirty(); }, 1);
             addRenderableWidget(Button.builder(Component.literal(gp.hollow ? "§b空心壳(厚" + gp.wallThickness + ")" : "§a实心"), b -> {
                 gp.hollow = !gp.hollow; state.markLiveDirty(); rebuildWidgetsForTab();
             }).bounds(lx, ly + 116, 118, 18).build());
@@ -756,17 +785,18 @@ public class WorldSculptScreen extends Screen {
             }).bounds(lx + 122, ly + 116, 118, 18).build());
 
         } else if (gp.shapeType == GeometryParams.SHAPE_TORUS) {
-            // Brand new Torus / Ring generator!
+            // Torus / Ring generator
             String[] axNames = {"平躺(Y轴)", "竖直(X轴)", "竖直(Z轴)"};
+            addSubMenuBar(3, l3Y, 16, lx + Math.floorMod(gp.axis, 3) * 81, 78);
             for (int i = 0; i < 3; i++) {
                 final int ax = i;
                 addRenderableWidget(Button.builder(Component.literal(gp.axis == ax ? "§e" + axNames[i] : axNames[i]), b -> {
                     gp.axis = ax; state.markLiveDirty(); rebuildWidgetsForTab();
-                }).bounds(lx + i * 81, ly + 23, 78, 17).build());
+                }).bounds(lx + i * 81, l3Y, 78, 16).build());
             }
-            addNumericStepper(lx, ly + 46, "圆环主半径 R", gp.torusMajorRadius, 2, 64, v -> { gp.torusMajorRadius = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 68, "环管截面半径 r", gp.torusMinorRadius, 1, 20, v -> { gp.torusMinorRadius = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 90, "空心壁厚", gp.wallThickness, 1, 8, v -> { gp.wallThickness = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 47, "圆环主半径 R", gp.torusMajorRadius, 2, 64, v -> { gp.torusMajorRadius = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 69, "环管截面半径 r", gp.torusMinorRadius, 1, 20, v -> { gp.torusMinorRadius = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 91, "空心壁厚", gp.wallThickness, 1, 8, v -> { gp.wallThickness = v; state.markLiveDirty(); }, 1);
 
             addRenderableWidget(Button.builder(Component.literal(gp.hollow ? "§b空心圆管✓" : "§a实心圆环"), b -> {
                 gp.hollow = !gp.hollow; state.markLiveDirty(); rebuildWidgetsForTab();
@@ -785,14 +815,15 @@ public class WorldSculptScreen extends Screen {
         } else {
             // Curve / Bridge
             String[] cModes = {"直线", "贝塞尔拱桥", "悬链绳索"};
+            addSubMenuBar(3, l3Y, 16, lx + Math.floorMod(gp.curveType, 3) * 81, 78);
             for (int i = 0; i < 3; i++) {
                 final int cm = i;
                 addRenderableWidget(Button.builder(Component.literal(gp.curveType == cm ? "§e" + cModes[i] : cModes[i]), b -> {
                     gp.curveType = cm; state.markLiveDirty(); rebuildWidgetsForTab();
-                }).bounds(lx + i * 81, ly + 23, 78, 17).build());
+                }).bounds(lx + i * 81, l3Y, 78, 16).build());
             }
-            addNumericStepper(lx, ly + 46, "拱高/下垂度", gp.curveArchHeight, -48, 48, v -> { gp.curveArchHeight = v; state.markLiveDirty(); }, 1);
-            addNumericStepper(lx, ly + 68, "线条粗细", gp.curveThickness, 1, 6, v -> { gp.curveThickness = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 47, "拱高/下垂度", gp.curveArchHeight, -48, 48, v -> { gp.curveArchHeight = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 69, "线条粗细", gp.curveThickness, 1, 6, v -> { gp.curveThickness = v; state.markLiveDirty(); }, 1);
             addRenderableWidget(Button.builder(Component.literal(gp.terrainHug ? "§a贴地道路模式✓" : "贴地道路模式:关"), b -> {
                 gp.terrainHug = !gp.terrainHug; state.markLiveDirty(); rebuildWidgetsForTab();
             }).bounds(lx, ly + 94, 124, 18).build());
@@ -832,6 +863,7 @@ public class WorldSculptScreen extends Screen {
     private void buildArrayDeformTab(int lx, int ly, ClientState state) {
         DeformUtil.Params dp = state.deformParams;
 
+        addSubMenuBar(2, ly, 17, state.lastArraySubTab == 0 ? lx : lx + 122, 118);
         addRenderableWidget(Button.builder(Component.literal(state.lastArraySubTab == 0 ? "§b[环形旋转阵列]" : "环形旋转阵列"), b -> {
             state.lastArraySubTab = 0; rebuildWidgetsForTab();
         }).bounds(lx, ly, 118, 17).build());
@@ -840,17 +872,17 @@ public class WorldSculptScreen extends Screen {
         }).bounds(lx + 122, ly, 118, 17).build());
 
         if (state.lastArraySubTab == 0) {
-            addNumericStepper(lx, ly + 21, "副本总数 N", dp.copyCount, 2, 36, v -> { dp.copyCount = v; state.markLiveDirty(); }, 1);
+            addNumericStepper(lx, ly + 24, "副本总数 N", dp.copyCount, 2, 36, v -> { dp.copyCount = v; state.markLiveDirty(); }, 1);
 
             addRenderableWidget(Button.builder(Component.literal(dp.equidistant ? "§a角度:等距(360/N)" : "§e角度:自定义间隔"), b -> {
                 dp.equidistant = !dp.equidistant; state.markLiveDirty(); rebuildWidgetsForTab();
-            }).bounds(lx, ly + 42, 118, 17).build());
+            }).bounds(lx, ly + 45, 118, 17).build());
             String[] flipLbls = {"上下翻转:关", "§e上下翻转:全翻", "§b上下翻转:交替"};
             addRenderableWidget(Button.builder(Component.literal(flipLbls[Math.floorMod(dp.flipYMode, 3)]), b -> {
                 dp.flipYMode = (dp.flipYMode + 1) % 3; state.markLiveDirty(); rebuildWidgetsForTab();
-            }).bounds(lx + 122, ly + 42, 118, 17).build());
+            }).bounds(lx + 122, ly + 45, 118, 17).build());
 
-            int nextY = ly + 63;
+            int nextY = ly + 66;
             if (!dp.equidistant) {
                 addNumericStepper(lx, nextY, "公转间隔角(°)", (int) dp.stepDegrees, -180, 180, v -> { dp.stepDegrees = v; state.markLiveDirty(); }, 5);
                 nextY += 21;
@@ -900,22 +932,24 @@ public class WorldSculptScreen extends Screen {
             }).bounds(lx + 160, ly + 201, 80, 20).build());
 
         } else {
-            // 3D Deformer
+            // 3D Deformer (Level-3 Sub-menu)
             String[] dNames = {"扭转", "锥化", "弯曲", "错切", "任意转"};
-            int dy = ly + 22;
+            int dy = ly + 23;
+            int activeDef = Math.max(0, Math.min(4, dp.mode - 1));
+            addSubMenuBar(3, dy, 17, lx + activeDef * 48, 46);
             for (int i = 0; i < 5; i++) {
                 final int m = i + 1;
-                addRenderableWidget(Button.builder(Component.literal(dp.mode == m ? "§d" + dNames[i] : dNames[i]), b -> {
+                addRenderableWidget(Button.builder(Component.literal(dp.mode == m ? "§e" + dNames[i] : dNames[i]), b -> {
                     dp.mode = m; state.markLiveDirty(); rebuildWidgetsForTab();
-                }).bounds(lx + i * 48, dy, 46, 18).build());
+                }).bounds(lx + i * 48, dy, 46, 17).build());
             }
 
             if (dp.mode == DeformUtil.MODE_TAPER || dp.mode == DeformUtil.MODE_SHEAR) {
                 int pct = (int) Math.round(dp.factor * 100);
-                addNumericStepper(lx, dy + 26, dp.mode == DeformUtil.MODE_TAPER ? "顶端缩放%" : "错切斜率%", pct, -150, 220,
+                addNumericStepper(lx, dy + 27, dp.mode == DeformUtil.MODE_TAPER ? "顶端缩放%" : "错切斜率%", pct, -150, 220,
                         v -> { dp.factor = v / 100.0; state.markLiveDirty(); }, 10);
             } else {
-                addNumericStepper(lx, dy + 26, "变形角度(°)", (int) dp.degrees, -360, 360,
+                addNumericStepper(lx, dy + 27, "变形角度(°)", (int) dp.degrees, -360, 360,
                         v -> { dp.degrees = v; state.markLiveDirty(); }, 15);
             }
 
@@ -949,6 +983,7 @@ public class WorldSculptScreen extends Screen {
     // ==================== TAB 5: 12 TERRAIN BRUSHES + 13TH AXIOM SHATTER TOOL ====================
 
     private void buildBrushTab(int lx, int ly, ClientState state) {
+        addSubMenuBar(2, ly, 78, 0, 0);
         String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点"};
         for (int i = 0; i < bNames.length; i++) {
             final int bi = i;
@@ -967,18 +1002,18 @@ public class WorldSculptScreen extends Screen {
             ShatterUtil.Params sp = state.shatterParams;
             addRenderableWidget(Button.builder(Component.literal(sp.shape == 0 ? "形状:球体" : "形状:立方体"), b -> {
                 sp.shape = 1 - sp.shape; rebuildWidgetsForTab();
-            }).bounds(lx, ly + 82, 76, 17).build());
+            }).bounds(lx, ly + 85, 76, 17).build());
             String[] axNames = {"轴:3D", "轴:XY面", "轴:XZ面", "轴:YZ面"};
             addRenderableWidget(Button.builder(Component.literal(axNames[sp.noiseAxis]), b -> {
                 sp.noiseAxis = (sp.noiseAxis + 1) % 4; rebuildWidgetsForTab();
-            }).bounds(lx + 79, ly + 82, 64, 17).build());
+            }).bounds(lx + 79, ly + 85, 64, 17).build());
             addRenderableWidget(Button.builder(Component.literal(sp.useSelectedBlock ? "§a填选定块✓" : "挖空气裂缝"), b -> {
                 sp.useSelectedBlock = !sp.useSelectedBlock; rebuildWidgetsForTab();
-            }).bounds(lx + 146, ly + 82, 94, 17).build());
+            }).bounds(lx + 146, ly + 85, 94, 17).build());
 
-            addNumericStepper(lx, ly + 103, "刷子半径", state.brushRadius, 1, 24, v -> state.brushRadius = v, 1);
-            addNumericStepper(lx, ly + 124, "缩放大小(Scale)", sp.scale, 4, 64, v -> sp.scale = v, 2);
-            addNumericStepper(lx, ly + 145, "裂缝宽度(Width)", sp.width, 1, 6, v -> sp.width = v, 1);
+            addNumericStepper(lx, ly + 106, "刷子半径", state.brushRadius, 1, 24, v -> state.brushRadius = v, 1);
+            addNumericStepper(lx, ly + 126, "缩放大小(Scale)", sp.scale, 4, 64, v -> sp.scale = v, 2);
+            addNumericStepper(lx, ly + 146, "裂缝宽度(Width)", sp.width, 1, 6, v -> sp.width = v, 1);
 
             addRenderableWidget(Button.builder(Component.literal("随机种子:" + Math.abs(sp.seed % 100000)), b -> {
                 sp.seed = new Random().nextLong();
@@ -999,8 +1034,8 @@ public class WorldSculptScreen extends Screen {
                 onClose();
             }).bounds(lx, ly + 201, 240, 20).build());
         } else {
-            addNumericStepper(lx, ly + 84, "笔刷半径", state.brushRadius, 1, 24, v -> state.brushRadius = v, 1);
-            addNumericStepper(lx, ly + 106, "强度/深度", state.brushStrength, 1, 8, v -> state.brushStrength = v, 1);
+            addNumericStepper(lx, ly + 86, "笔刷半径", state.brushRadius, 1, 24, v -> state.brushRadius = v, 1);
+            addNumericStepper(lx, ly + 107, "强度/深度", state.brushStrength, 1, 8, v -> state.brushStrength = v, 1);
 
             String[] masks = {"全部方块", "仅空气", "仅非空气", "仅表层", "忽略液体"};
             for (int i = 0; i < masks.length; i++) {
@@ -1027,6 +1062,8 @@ public class WorldSculptScreen extends Screen {
 
     private void buildBuilderStudioTab(int lx, int ly, ClientState state) {
         String[] subTabs = {"对称与速度", "展示实体工坊", "色板库"};
+        int activeSub = Math.floorMod(state.lastBuildSubTab, 3);
+        addSubMenuBar(2, ly, 17, lx + activeSub * 81, 78);
         for (int i = 0; i < 3; i++) {
             final int si = i;
             addRenderableWidget(Button.builder(Component.literal(state.lastBuildSubTab == si ? "§b[" + subTabs[i] + "]" : subTabs[i]), b -> {
@@ -1037,7 +1074,7 @@ public class WorldSculptScreen extends Screen {
         }
 
         if (state.lastBuildSubTab == 0) {
-            int sy = ly + 21;
+            int sy = ly + 23;
             addRenderableWidget(Button.builder(Component.literal(state.caps.symmetryEnabled ? "§a对称建造: 开启" : "对称建造: 关闭"), b -> {
                 state.caps.symmetryEnabled = !state.caps.symmetryEnabled;
                 state.pushCapabilitiesToServer(state.caps.symmetryEnabled ? "开启对称建造" : "关闭对称建造");
@@ -1055,6 +1092,7 @@ public class WorldSculptScreen extends Screen {
                 rebuildWidgetsForTab();
             }).bounds(lx + 118, sy, 122, 17).build());
 
+            addSubMenuBar(3, sy + 20, 36, 0, 0);
             String[] symModes = {"X镜像", "Z镜像", "XZ四象限", "Y上下镜", "3D旋转轴", "线性阵列"};
             for (int i = 0; i < 6; i++) {
                 final int sm = i;
@@ -1141,8 +1179,8 @@ public class WorldSculptScreen extends Screen {
             }).bounds(lx, fy + 46, 240, 18).build());
 
         } else if (state.lastBuildSubTab == 1) {
-            // Display Entity Studio v1.3.0: Multi-select + In-place Replace + Linked Barrier Collision + Cut/Copy/Paste!
-            int dy = ly + 20;
+            // Display Entity Studio v1.4.0: Multi-select + In-place Replace + Linked Barrier Collision + Cut/Copy/Paste!
+            int dy = ly + 23;
             // Row 1: Spawn new Display entities
             addRenderableWidget(Button.builder(Component.literal("§a+方块展示"), b -> {
                 CompoundTag t = new CompoundTag();
@@ -1164,7 +1202,7 @@ public class WorldSculptScreen extends Screen {
             // Row 2: Floating Text input + Select all in region + Clear selection
             EditBox textBox = new EditBox(font, lx, dy + 19, 126, 16, Component.literal("展示文字"));
             textBox.setValue(state.displayTextInput);
-            textBox.setHint(Component.literal("文字 (&色码或下方色块)"));
+            setClippedHint(textBox, "文字(&色码/选色)");
             textBox.setResponder(s -> state.displayTextInput = s);
             registerEditBox(textBox);
             addRenderableWidget(Button.builder(Component.literal("§e选区全选"), b -> {
@@ -1329,16 +1367,16 @@ public class WorldSculptScreen extends Screen {
 
         } else {
             // Palette Library
-            EditBox palBox = new EditBox(font, lx, ly + 22, 154, 16, Component.literal("色板名"));
+            EditBox palBox = new EditBox(font, lx, ly + 25, 154, 16, Component.literal("色板名"));
             palBox.setValue(auxInputText);
-            palBox.setHint(Component.literal("输入名称保存当前混色板"));
+            setClippedHint(palBox, "输入名称保存混色板");
             palBox.setResponder(s -> auxInputText = s);
             registerEditBox(palBox);
             addRenderableWidget(Button.builder(Component.literal("§a保存色板"), b -> {
                 PaletteStorage.addPalette(auxInputText, state.activePattern);
                 auxInputText = "";
                 rebuildWidgetsForTab();
-            }).bounds(lx + 158, ly + 21, 82, 18).build());
+            }).bounds(lx + 158, ly + 24, 82, 18).build());
 
             List<PaletteStorage.SavedPalette> pals = PaletteStorage.get().savedPalettes;
             int maxVis = 6;
@@ -1348,7 +1386,7 @@ public class WorldSculptScreen extends Screen {
                 int idx = listScrollRow + i;
                 if (idx >= pals.size()) break;
                 PaletteStorage.SavedPalette sp = pals.get(idx);
-                int ry = ly + 46 + i * 24;
+                int ry = ly + 49 + i * 24;
                 addRenderableWidget(Button.builder(Component.literal("§b" + sp.name + " §7(" + sp.entries.size() + "种)"), b -> {
                     state.applySavedPalette(sp);
                     state.showToast("已载入色板: " + sp.name, false);
@@ -1382,7 +1420,7 @@ public class WorldSculptScreen extends Screen {
 
         searchBox = new EditBox(font, rx, ry, 144, 16, Component.literal("搜索方块"));
         searchBox.setValue(searchQuery);
-        searchBox.setHint(Component.literal("中文/全拼/首字母/@mod"));
+        setClippedHint(searchBox, "中文/全拼/首字母/@mod");
         searchBox.setResponder(s -> {
             searchQuery = s;
             gridScrollRow = 0;
@@ -1560,15 +1598,36 @@ public class WorldSculptScreen extends Screen {
         gg.fill(left + RAIL_W + 2, top + 24, left + RAIL_W + 3, top + PANEL_H - 4, 0x555AE2FF);
         gg.fill(rightX - 5, top + 24, rightX - 4, top + PANEL_H - 4, 0x555AE2FF);
 
-        // Distinct category tab strip + glowing cyan divider + recessed inner workspace card!
+        // Level-1 category tab strip + glowing cyan divider
         gg.fill(centerX - 2, top + 24, centerX + CENTER_W + 2, top + 46, 0xFF171F2E);
         gg.fill(centerX - 2, top + 46, centerX + CENTER_W + 2, top + 47, 0xAA5AE2FF);
         int activeTabX = centerX + activeTab * 35;
         gg.fill(activeTabX, top + 44, activeTabX + 33, top + 47, 0xFF5AE2FF);
 
-        // Recessed darker content backdrop below tabs
+        // Outer center container
         gg.fill(centerX - 1, top + 49, centerX + CENTER_W + 2, top + PANEL_H - 5, 0xCC0D121B);
         gg.renderOutline(centerX - 1, top + 49, CENTER_W + 3, PANEL_H - 54, 0xFF23344A);
+
+        // Level-2 (cyan) & Level-3 (gold) sub-menu strips + active underlines + recessed functional workspace card!
+        int workspaceTop = top + 50;
+        for (SubMenuBar bar : subMenuBars) {
+            int sy0 = Math.max(top + 50, bar.stripY - 2);
+            int sy1 = bar.stripY + bar.stripH + 2;
+            int stripBg = (bar.level == 2) ? 0xFF141C2B : 0xFF111825;
+            int divColor = (bar.level == 2) ? 0x995AE2FF : 0x88FFD84D;
+            int hiColor = (bar.level == 2) ? 0xFF5AE2FF : 0xFFFFD84D;
+            gg.fill(centerX, sy0, centerX + CENTER_W + 1, sy1, stripBg);
+            gg.fill(centerX, sy1, centerX + CENTER_W + 1, sy1 + 1, divColor);
+            if (bar.activeW > 0) {
+                gg.fill(bar.activeX, sy1 - 2, bar.activeX + bar.activeW, sy1 + 1, hiColor);
+            }
+            if (sy1 + 3 > workspaceTop) workspaceTop = sy1 + 3;
+        }
+        if (!subMenuBars.isEmpty() && workspaceTop < top + PANEL_H - 16) {
+            int wsH = (top + PANEL_H - 7) - workspaceTop;
+            gg.fill(centerX + 1, workspaceTop, centerX + CENTER_W, top + PANEL_H - 7, 0xCC090D15);
+            gg.renderOutline(centerX + 1, workspaceTop, CENTER_W - 1, wsH, 0xFF1E3046);
+        }
 
         gg.drawString(font, "§b塑界工坊", left + 7, top + 8, 0xFFFFFFFF, false);
 

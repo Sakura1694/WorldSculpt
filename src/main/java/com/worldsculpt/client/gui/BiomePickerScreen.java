@@ -91,7 +91,7 @@ public final class BiomePickerScreen extends Screen {
         py = (height - ph) / 2;
 
         searchBox = new EditBox(font, px + 10, py + 26, pw - 20, 18, Component.literal("搜索群系"));
-        searchBox.setHint(Component.literal("搜索群系：中文 / 全拼 / 首字母 / @mod ..."));
+        searchBox.setHint(Component.literal(font.plainSubstrByWidth("搜索群系: 中文/全拼/首字母/@mod", Math.max(40, pw - 32))));
         searchBox.setResponder(this::applyFilter);
         addRenderableWidget(searchBox);
         setInitialFocus(searchBox);

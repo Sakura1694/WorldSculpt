@@ -780,6 +780,10 @@ public final class ServerSculptEngine {
         if (session.clipboard == null) {
             throw new IllegalStateException("剪贴板为空，请先复制选区或加载蓝图！");
         }
+        if (LargeEditScheduler.hasActiveTask(player.getUUID())) {
+            syncState(player, "上一个大型分帧任务仍在执行（" + LargeEditScheduler.getActivePercent(player.getUUID()) + "%），请稍候完成", true);
+            return;
+        }
         SculptClipboard cb = session.clipboard;
         BlockPos targetPos = BlockPos.of(d.getLong("pos"));
         int rotYSteps = d.getInt("rotY");
@@ -801,6 +805,22 @@ public final class ServerSculptEngine {
             }
         }
 
+        long estBlocks = ignoreAir ? cb.getNonAirCount() : cb.getVolume();
+        if (cutMove && session.pendingMoveSource != null) {
+            estBlocks += session.pendingMoveSource.getVolume();
+        }
+
+        // Automatically use tick-sliced placement for massive builds (> 100k blocks) to prevent lag/disconnects!
+        if (estBlocks > SculptHistory.TICK_SLICE_THRESHOLD || cb.getVolume() > 500_000L) {
+            SculptRegion cutSrc = cutMove ? session.pendingMoveSource : null;
+            if (cutMove) session.pendingMoveSource = null;
+            LargeEditScheduler.enqueuePaste(player, level, cb, targetPos, rotYSteps, flipX, flipZ,
+                    ignoreAir, cutMove, cutSrc, new BlockPos(ax, ay, az));
+            String verb = cutMove ? "移动建筑" : "粘贴大型蓝图";
+            syncState(player, "已启动分帧" + verb + "（约 " + estBlocks + " 格，完成后支持 100% 完整撤销）", false);
+            return;
+        }
+
         SculptHistory.EditBatch batch = newBatch(player, level);
         if (cutMove && session.pendingMoveSource != null) {
             SculptRegion src = session.pendingMoveSource;
@@ -811,8 +831,8 @@ public final class ServerSculptEngine {
 
         cb.paste(batch, level, targetPos, rotYSteps, flipX, flipZ, ignoreAir, true, new BlockPos(ax, ay, az));
         String verb = cutMove ? "已移动建筑到 " : "已粘贴蓝图到 ";
-        batch.commit(player, verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")");
-        syncState(player, verb + "(" + targetPos.getX() + ", " + targetPos.getY() + ", " + targetPos.getZ() + ")", false);
+        int placed = batch.commit(player, verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")");
+        syncState(player, verb + "(" + targetPos.getX() + ", " + targetPos.getY() + ", " + targetPos.getZ() + ")（" + placed + " 格）", false);
     }
 
     private static void handleSchemSave(ServerPlayer player, ServerLevel level, PlayerSession session, String rawName)

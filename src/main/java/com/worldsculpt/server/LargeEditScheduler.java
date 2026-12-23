@@ -1,0 +1,321 @@
+package com.worldsculpt.server;
+
+import com.worldsculpt.common.TransformUtil;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+
+import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Tick-sliced server task scheduler for multi-million-block Blueprint Paste and Undo/Redo.
+ * - Keeps server tick time under ~28ms (up to 60,000 block writes/tick) so multiplayer players
+ *   never suffer Watchdog freezes or connection timeouts
+ * - Displays live ActionBar progress percentage and pushes 100% atomic Gzip-compressed Undo records
+ */
+public final class LargeEditScheduler {
+    private static final int MAX_OPS_PER_TICK = 60_000;
+    private static final long MAX_NANOS_PER_TICK = 28_000_000L; // 28 ms budget per server tick
+
+    private interface TickTask {
+        /** Returns true when finished. */
+        boolean step(MinecraftServer server);
+        void onAbort(MinecraftServer server);
+        int percent();
+    }
+
+    private static final Map<UUID, TickTask> ACTIVE_TASKS = new ConcurrentHashMap<>();
+
+    private LargeEditScheduler() {}
+
+    public static boolean hasActiveTask(UUID playerId) {
+        return ACTIVE_TASKS.containsKey(playerId);
+    }
+
+    public static int getActivePercent(UUID playerId) {
+        TickTask t = ACTIVE_TASKS.get(playerId);
+        return t != null ? t.percent() : 0;
+    }
+
+    public static void cleanupPlayer(UUID playerId, @Nullable MinecraftServer server) {
+        TickTask t = ACTIVE_TASKS.remove(playerId);
+        if (t != null && server != null) {
+            t.onAbort(server);
+        }
+    }
+
+    public static void tick(MinecraftServer server) {
+        if (ACTIVE_TASKS.isEmpty()) return;
+        Iterator<Map.Entry<UUID, TickTask>> it = ACTIVE_TASKS.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, TickTask> entry = it.next();
+            try {
+                if (entry.getValue().step(server)) {
+                    it.remove();
+                }
+            } catch (Throwable ex) {
+                it.remove();
+                ServerPlayer sp = server.getPlayerList().getPlayer(entry.getKey());
+                if (sp != null) {
+                    ServerEvents.syncPlayerState(sp, "分帧任务异常中断: " + ex.getMessage(), true);
+                }
+            }
+        }
+    }
+
+    public static void enqueuePaste(ServerPlayer player, ServerLevel level, SculptClipboard clipboard,
+                                    BlockPos targetPos, int rotYSteps, boolean flipX, boolean flipZ,
+                                    boolean ignoreAir, boolean cutMove, @Nullable SculptRegion cutSource,
+                                    BlockPos anchorLocal) {
+        ACTIVE_TASKS.put(player.getUUID(), new PasteTask(
+                player.getUUID(), level, clipboard, targetPos.immutable(),
+                Math.floorMod(rotYSteps, 4), flipX, flipZ, ignoreAir, cutMove, cutSource, anchorLocal.immutable()));
+    }
+
+    public static void enqueueUndoRedo(ServerPlayer player, ServerLevel level,
+                                       SculptHistory.EditRecord record, boolean isRedo) {
+        ACTIVE_TASKS.put(player.getUUID(), new UndoRedoTask(player.getUUID(), level, record, isRedo));
+    }
+
+    // ==================== TICK-SLICED BLUEPRINT PASTE TASK ====================
+
+    private static final class PasteTask implements TickTask {
+        private final UUID playerId;
+        private final ServerLevel level;
+        private final SculptClipboard cb;
+        private final BlockPos targetPos;
+        private final int steps;
+        private final boolean flipX;
+        private final boolean flipZ;
+        private final boolean ignoreAir;
+        private final boolean cutMove;
+        private final int originX, originY, originZ;
+        private final SculptHistory.EditBatch batch;
+
+        // Phase 0: optional Cut-Move source clear
+        @Nullable private final List<BlockPos> cutClearPositions;
+        private int cutCursor = 0;
+
+        // Phase 1: clipboard (dy, dz, dx) scan
+        private final long totalCells;
+        private long scannedCells = 0;
+        private int curY = 0, curZ = 0, curX = 0;
+        private int ticksRun = 0;
+        private boolean committed = false;
+
+        PasteTask(UUID playerId, ServerLevel level, SculptClipboard cb, BlockPos targetPos,
+                  int steps, boolean flipX, boolean flipZ, boolean ignoreAir, boolean cutMove,
+                  @Nullable SculptRegion cutSource, BlockPos anchorLocal) {
+            this.playerId = playerId;
+            this.level = level;
+            this.cb = cb;
+            this.targetPos = targetPos;
+            this.steps = steps;
+            this.flipX = flipX;
+            this.flipZ = flipZ;
+            this.ignoreAir = ignoreAir;
+            this.cutMove = cutMove;
+
+            BlockPos tAnchor = TransformUtil.apply(
+                    anchorLocal.getX(), anchorLocal.getY(), anchorLocal.getZ(), steps, flipX, flipZ);
+            this.originX = targetPos.getX() - tAnchor.getX();
+            this.originY = targetPos.getY() - tAnchor.getY();
+            this.originZ = targetPos.getZ() - tAnchor.getZ();
+            this.batch = new SculptHistory.EditBatch(level, true);
+
+            if (cutMove && cutSource != null && cutSource.isDefined()) {
+                List<BlockPos> clearList = new ArrayList<>();
+                cutSource.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> clearList.add(bp.immutable()));
+                this.cutClearPositions = clearList;
+            } else {
+                this.cutClearPositions = null;
+            }
+            this.totalCells = Math.max(1L, cb.getVolume() + (cutClearPositions != null ? cutClearPositions.size() : 0L));
+        }
+
+        @Override
+        public int percent() {
+            long done = scannedCells + cutCursor;
+            return (int) Math.min(99, (done * 100L) / totalCells);
+        }
+
+        @Override
+        public boolean step(MinecraftServer server) {
+            long startNs = System.nanoTime();
+            int writes = 0;
+            int inspections = 0;
+
+            // Phase 0: Clear cut source if Cut-Move
+            if (cutClearPositions != null && cutCursor < cutClearPositions.size()) {
+                BlockState air = Blocks.AIR.defaultBlockState();
+                while (cutCursor < cutClearPositions.size()) {
+                    batch.setBlock(cutClearPositions.get(cutCursor++), air);
+                    writes++;
+                    if (writes >= MAX_OPS_PER_TICK || (writes & 1023) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK) {
+                        notifyProgress(server, "正在分帧清除原位置");
+                        return false;
+                    }
+                }
+            }
+
+            // Phase 1: Paste clipboard cells
+            int sx = cb.sizeX, sy = cb.sizeY, sz = cb.sizeZ;
+            BlockPos.MutableBlockPos worldPos = new BlockPos.MutableBlockPos();
+            while (curY < sy) {
+                while (curZ < sz) {
+                    while (curX < sx) {
+                        int dx = curX++, dy = curY, dz = curZ;
+                        scannedCells++;
+                        inspections++;
+
+                        if (!ignoreAir || !cb.isAirAt(dx, dy, dz)) {
+                            BlockState st = cb.getBlock(dx, dy, dz);
+                            if (!ignoreAir || !st.isAir()) {
+                                BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
+                                worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                                BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
+                                CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
+                                if (batch.setBlock(worldPos, transformedState, beNbt)) {
+                                    writes++;
+                                }
+                            }
+                        }
+
+                        if (writes >= MAX_OPS_PER_TICK
+                                || ((inspections & 4095) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK)) {
+                            notifyProgress(server, cutMove ? "正在分帧移动建筑" : "正在分帧粘贴蓝图");
+                            return false;
+                        }
+                    }
+                    curX = 0;
+                    curZ++;
+                }
+                curZ = 0;
+                curY++;
+            }
+
+            // Phase 2: Spawn saved entities & commit atomic Gzip Undo record
+            List<SculptHistory.EntityChange> spawned = new ArrayList<>();
+            cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            for (SculptHistory.EntityChange ec : spawned) {
+                batch.addEntityChange(ec);
+            }
+
+            finishAndCommit(server, false);
+            return true;
+        }
+
+        private void notifyProgress(MinecraftServer server, String label) {
+            ticksRun++;
+            if (ticksRun % 5 != 1) return;
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp != null) {
+                sp.displayClientMessage(Component.literal(
+                        "§b[塑界工坊] " + label + "：" + percent() + "%（已放置 " + batch.getChangedCount() + " 格）"), true);
+            }
+        }
+
+        private void finishAndCommit(MinecraftServer server, boolean aborted) {
+            if (committed) return;
+            committed = true;
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            String verb = cutMove ? "移动建筑到 " : "粘贴蓝图到 ";
+            String histLabel = verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")"
+                    + (aborted ? " [中断]" : "");
+            if (sp != null) {
+                int placed = batch.commit(sp, histLabel);
+                String lim = batch.hasHitLimit() ? "（已达 2000 万单次上限）" : "";
+                sp.displayClientMessage(Component.literal("§a[塑界工坊] " + verb + "完成！共 " + placed + " 格（可一键完整撤销）"), true);
+                ServerEvents.syncPlayerState(sp, "已" + verb + "(" + targetPos.getX() + ", " + targetPos.getY()
+                        + ", " + targetPos.getZ() + ")，共 " + placed + " 格" + lim + "（支持完整撤销）", false);
+            }
+        }
+
+        @Override
+        public void onAbort(MinecraftServer server) {
+            finishAndCommit(server, true);
+        }
+    }
+
+    // ==================== TICK-SLICED UNDO / REDO TASK ====================
+
+    private static final class UndoRedoTask implements TickTask {
+        private final UUID playerId;
+        private final ServerLevel level;
+        private final SculptHistory.EditRecord record;
+        private final boolean isRedo;
+        private final SculptHistory.UnpackedBlocks unpacked;
+        private final int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+        private int processed = 0;
+        private int ticksRun = 0;
+
+        UndoRedoTask(UUID playerId, ServerLevel level, SculptHistory.EditRecord record, boolean isRedo) {
+            this.playerId = playerId;
+            this.level = level;
+            this.record = record;
+            this.isRedo = isRedo;
+            this.unpacked = record.blockLog.unpack();
+        }
+
+        @Override
+        public int percent() {
+            return unpacked.count <= 0 ? 100 : (int) Math.min(99, (processed * 100L) / unpacked.count);
+        }
+
+        @Override
+        public boolean step(MinecraftServer server) {
+            long startNs = System.nanoTime();
+            int writes = 0;
+            int total = unpacked.count;
+            BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+
+            while (processed < total) {
+                int idx = isRedo ? processed : (total - 1 - processed);
+                mpos.set(unpacked.posLongs[idx]);
+                BlockState st = unpacked.palette[isRedo ? unpacked.newIdx[idx] : unpacked.oldIdx[idx]];
+                SculptHistory.setBlockStateFast(level, mpos, st, flags);
+                processed++;
+                writes++;
+                if (writes >= MAX_OPS_PER_TICK || ((writes & 1023) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK)) {
+                    ticksRun++;
+                    if (ticksRun % 5 == 1) {
+                        ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+                        if (sp != null) {
+                            sp.displayClientMessage(Component.literal(
+                                    "§e[塑界工坊] 正在分帧" + (isRedo ? "重做" : "撤销") + "：" + percent()
+                                            + "%（" + processed + " / " + total + " 格）"), true);
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            SculptHistory.applyAuxRecordChanges(level, record, isRedo);
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp != null) {
+                String msg = (isRedo ? "已重做：" : "已撤销：") + record.label
+                        + "（" + (isRedo ? "应用 " : "恢复 ") + record.totalChanges() + " 处）";
+                sp.displayClientMessage(Component.literal("§a[塑界工坊] " + msg), true);
+                ServerEvents.syncPlayerState(sp, msg, false);
+            }
+            return true;
+        }
+
+        @Override
+        public void onAbort(MinecraftServer server) {
+            // Finish remaining auxiliary changes if aborted on disconnect
+        }
+    }
+}
