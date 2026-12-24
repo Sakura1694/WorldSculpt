@@ -1,6 +1,25 @@
-# WorldSculpt（塑界工坊）v2.2.4
+# WorldSculpt（塑界工坊）v2.3.0
 
 面向 **Minecraft 1.20.1 + Forge 47.3.0** 的纯原生独立 3D 可视化建筑与雕塑模组（零 WorldEdit 依赖，支持未装本 Mod 的原版联机客户端自由进服，完美兼容 Embeddium + Oculus + ComplementaryReimagined 光影）。
+
+## v2.3.0 跨版本蓝图替换、双端精准实体碰撞、满盒、0-100%全透明玻璃UI与变形线框升级
+- **跨版本蓝图 3 项优化**：
+  - `.schem` / `.litematic` 多余属性容错解析 + 1.20.3+/1.21 常见改名方块映射（如 `short_grass → grass`），方块存在时不再因新版本属性整块变空气；
+  - 保留不支持方块的原始 ID、数量与位置，加载/投影时自动预警；
+  - 蓝图面板新增一键替换缺失方块（单种替换 / 全部统一替换为右侧选定方块 / 恢复跳过），实时同步粘贴预览与投影。
+- **双端精准展示实体碰撞箱（方案 B）**：[`DisplayCollisionPhysics`](src/main/java/com/worldsculpt/common/DisplayCollisionPhysics.java) 直接读取真实 `BlockState.getCollisionShape()` × 缩放/旋转/平移并在客户端+服务端缓存运行（微秒级开销、不再往地图塞屏障块）；放大玻璃板/半砖/栅栏严丝合缝贴合视觉，Billboard 面向玩家模式固定按基础静态盒判定防多人卡模。
+- **0–100% 全透明玻璃化 UI & 左侧快捷栏「满盒」+ 可折叠**：
+  - 顶部改为可拖动 `0%–100%` 透明度滑块，面板、全部按钮与右侧物品/画材格子底色全部联动透明（拉到 0% 仅留清晰文字与细框，悬停自动发光）；
+  - 左侧快捷栏新增「满盒（Full Hitbox）」智能扩展玻璃板/栅栏/火把等非完整装饰方块选框为 `1×1×1`（自动排除箱子/工作台/门/拉杆等交互方块），并支持顶部 `◀收/▶展` 一键折叠；
+  - 全面补齐选区页、笔刷页与阵列页细分功能的中文悬停介绍。
+- **群系边界修复 + 放置预览替换判定 + 统一 6 方向 `Shift+滚轮`**：
+  - 修复客户端 `WORLD_SURFACE` 高度图使 `±48` 格 3D 群系边界光幕与分界线清晰可见；
+  - 放置预览接入 `BlockPlaceContext`，准确处理单层积雪、草丛、藤蔓与半砖叠加落点；
+  - `Shift + 滚轮` 按面朝 6 方向逐格推拉全面统一至「蓝图投影」「复制/粘贴/剪切移动」「已框选选区」三大场景；
+  - 蓝图投影新增「定位」按钮，一键点亮最近错/漏方块的 12 秒金色光柱并提示方位距离。
+- **变形 3D 扭曲线框预览 + 螺旋叠加扭转**：
+  - 3D 变形器（扭转/锥化/弯曲/错切/任意转）实时绘制 12 条细分的青色弯曲/扭曲包围盒线框；
+  - 环形螺旋阵列新增「螺旋扭转(°)」参数，可在螺旋上升与自旋基础上叠加内部扭转。
 
 ## v2.2.4 蓝图粘贴防中断容错修复
 - **修复外部蓝图粘贴中途触发 `NullPointerException` 导致只贴了一两层的问题**：下载的跨版本（1.19 / 1.20.4 / 1.21）或含模组方块实体的蓝图（告示牌、箱子、头颅、旗帜、饰纹陶罐等）在 `BlockEntity.load(nbt)` 时可能因 NBT 字段格式差异抛出 `NullPointerException`，此前会直接中断整次粘贴且丢失撤销记录。现已在 [`SculptHistory.setBlockRaw`](src/main/java/com/worldsculpt/server/SculptHistory.java)、[`TransformUtil.transformBlockState`](src/main/java/com/worldsculpt/common/TransformUtil.java)、[`SculptClipboard`](src/main/java/com/worldsculpt/server/SculptClipboard.java) 与 [`LargeEditScheduler`](src/main/java/com/worldsculpt/server/LargeEditScheduler.java) 中加入逐方块 / 逐方块实体 / 逐实体容错保护，遇到不兼容 NBT 时保留方块并跳过异常 NBT，确保整栋建筑完整粘贴且 100% 可撤销。
@@ -100,4 +119,4 @@ WorldSculpt 服务端通过 [`PocketPagesAdapter`](src/main/java/com/worldsculpt
 gradle clean build
 ```
 
-编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.4.jar`。
+编译产物位于 `build/libs/worldsculpt-1.20.1-2.3.0.jar`。

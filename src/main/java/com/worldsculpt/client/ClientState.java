@@ -336,6 +336,13 @@ public final class ClientState {
         }
     }
 
+    public record MissingBlockEntry(String blockId, int count, String replacement) {}
+
+    public final Set<Integer> collisionDisplayIds = new java.util.HashSet<>();
+    public final List<MissingBlockEntry> missingBlocks = new ArrayList<>();
+    @Nullable public BlockPos nearestProjectionTarget = null;
+    public long nearestProjectionTargetUntilMs = 0L;
+
     public void applyDisplayState(S2CDisplayStatePacket pkt) {
         if (pkt.kind == S2CDisplayStatePacket.KIND_SELECT_IDS) {
             selectedDisplayIds.clear();
@@ -351,6 +358,15 @@ public final class ClientState {
             displayPreviewLocked = false;
         } else if (pkt.kind == S2CDisplayStatePacket.KIND_TEMPLATE_LIST) {
             entityTemplates = new ArrayList<>(pkt.templateNames);
+        } else if (pkt.kind == S2CDisplayStatePacket.KIND_COLLISION_STATE) {
+            for (int id : pkt.entityIds) {
+                if (pkt.isCut) {
+                    collisionDisplayIds.add(id);
+                } else {
+                    collisionDisplayIds.remove(id);
+                }
+                com.worldsculpt.common.DisplayCollisionPhysics.invalidate(id);
+            }
         }
     }
 
@@ -444,6 +460,19 @@ public final class ClientState {
         this.schematics = new ArrayList<>(pkt.schematics);
         this.historyEntries = new ArrayList<>(pkt.historyEntries);
         this.caps.readFromTag(pkt.capabilitiesTag);
+        this.missingBlocks.clear();
+        if (pkt.capabilitiesTag != null && pkt.capabilitiesTag.contains("wsMissingBlocks", 9)) {
+            net.minecraft.nbt.ListTag ml = pkt.capabilitiesTag.getList("wsMissingBlocks", 8);
+            for (int i = 0; i < ml.size(); i++) {
+                String[] parts = ml.getString(i).split("\\|", -1);
+                if (parts.length >= 2) {
+                    int cnt = 0;
+                    try { cnt = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) {}
+                    String rep = parts.length >= 3 ? parts[2] : "";
+                    this.missingBlocks.add(new MissingBlockEntry(parts[0], cnt, rep));
+                }
+            }
+        }
         if (!pkt.statusMessage.isEmpty()) {
             showToast(pkt.statusMessage, pkt.statusIsError);
         }
@@ -626,6 +655,82 @@ public final class ClientState {
         Vec3 end = eye.add(look.scale(maxDist));
         BlockHitResult hit = mc.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.ANY, mc.player));
         return hit.getType() == HitResult.Type.BLOCK ? hit : null;
+    }
+
+    /**
+     * Smart filter for Full Hitbox ("满盒"): returns true ONLY for non-full decorative blocks
+     * (glass panes, iron bars, fences, walls, torches, lanterns, end rods, slabs, stairs, trapdoors,
+     * vines, snow layers, carpets, buttons, signs, banners, flowers, etc.) while excluding interactive
+     * containers/workstations (chests, barrels, furnaces, crafting tables, doors, levers, etc.).
+     */
+    public static boolean isFullHitboxDecorativeBlock(BlockState st, net.minecraft.world.level.BlockGetter level, BlockPos pos) {
+        if (st == null || st.isAir() || !st.getFluidState().isEmpty()) return false;
+        if (st.isCollisionShapeFullBlock(level, pos)) return false;
+        if (st.hasBlockEntity()) return false; // Exclude chests, barrels, furnaces, shulkers, signs with UI, modded containers
+        net.minecraft.world.level.block.Block b = st.getBlock();
+        if (b instanceof net.minecraft.world.level.block.DoorBlock
+                || b instanceof net.minecraft.world.level.block.LeverBlock
+                || b instanceof net.minecraft.world.level.block.CraftingTableBlock
+                || b instanceof net.minecraft.world.level.block.AnvilBlock
+                || b instanceof net.minecraft.world.level.block.BedBlock
+                || b instanceof net.minecraft.world.level.block.StonecutterBlock
+                || b instanceof net.minecraft.world.level.block.LoomBlock
+                || b instanceof net.minecraft.world.level.block.CartographyTableBlock
+                || b instanceof net.minecraft.world.level.block.SmithingTableBlock
+                || b instanceof net.minecraft.world.level.block.GrindstoneBlock
+                || b instanceof net.minecraft.world.level.block.ComposterBlock) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Raycasts treating non-full decorative blocks as full 1x1x1 unit cubes (Voxim-style Full Hitbox).
+     */
+    @Nullable
+    public static BlockHitResult raytraceBlockFullHitbox(double maxDist) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) return null;
+        Vec3 eye = mc.player.getEyePosition(1.0f);
+        Vec3 look = mc.player.getViewVector(1.0f);
+        Vec3 end = eye.add(look.scale(maxDist));
+        BlockHitResult vanillaHit = mc.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player));
+        double maxT = vanillaHit.getType() == HitResult.Type.BLOCK ? eye.distanceTo(vanillaHit.getLocation()) : maxDist;
+
+        // DDA / step march along ray to test 1x1x1 full unit boxes for decorative non-full blocks
+        int steps = Math.max(1, (int) Math.ceil(maxT * 6.0));
+        BlockPos lastChecked = null;
+        for (int i = 1; i <= steps; i++) {
+            double dist = (maxT * i) / steps;
+            Vec3 p = eye.add(look.scale(dist));
+            BlockPos bp = BlockPos.containing(p);
+            if (bp.equals(lastChecked)) continue;
+            lastChecked = bp;
+            BlockState st = mc.level.getBlockState(bp);
+            if (!isFullHitboxDecorativeBlock(st, mc.level, bp)) continue;
+
+            net.minecraft.world.phys.AABB unitBox = new net.minecraft.world.phys.AABB(bp);
+            java.util.Optional<Vec3> hitLoc = unitBox.clip(eye, end);
+            if (hitLoc.isPresent()) {
+                Vec3 loc = hitLoc.get();
+                double d = eye.distanceTo(loc);
+                if (d < maxT - 1e-4) {
+                    Direction face = computeHitFace(bp, loc);
+                    return new BlockHitResult(loc, face, bp, false);
+                }
+            }
+        }
+        return vanillaHit.getType() == HitResult.Type.BLOCK ? vanillaHit : null;
+    }
+
+    private static Direction computeHitFace(BlockPos bp, Vec3 loc) {
+        double dx = loc.x - (bp.getX() + 0.5);
+        double dy = loc.y - (bp.getY() + 0.5);
+        double dz = loc.z - (bp.getZ() + 0.5);
+        double ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+        if (ay >= ax && ay >= az) return dy >= 0 ? Direction.UP : Direction.DOWN;
+        if (ax >= az) return dx >= 0 ? Direction.EAST : Direction.WEST;
+        return dz >= 0 ? Direction.SOUTH : Direction.NORTH;
     }
 
     /**

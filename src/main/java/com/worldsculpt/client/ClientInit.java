@@ -836,18 +836,32 @@ public final class ClientInit {
 
             if (state.toolMode == ClientState.ToolMode.SELECTION && state.hasSelection) {
                 event.setCanceled(true);
+                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                Direction moveDir = dir > 0 ? lookDir : lookDir.getOpposite();
                 CompoundTag t = new CompoundTag();
-                t.putInt("dir", -1);
+                t.putInt("dir", moveDir.get3DDataValue());
                 t.putInt("amt", 1);
-                SculptNetwork.sendToServer(new C2SActionPacket(
-                        dir > 0 ? C2SActionPacket.ActionType.EXPAND : C2SActionPacket.ActionType.CONTRACT, t));
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SHIFT, t));
                 return;
             }
 
             if (state.toolMode == ClientState.ToolMode.BLUEPRINT && !state.randomStampActive) {
                 event.setCanceled(true);
-                state.pasteOffset = state.pasteOffset.offset(0, dir, 0);
-                state.showToast("蓝图高度微调 Y: " + (state.pasteOffset.getY() >= 0 ? "+" : "") + state.pasteOffset.getY(), false);
+                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                int dx = lookDir.getStepX() * dir;
+                int dy = lookDir.getStepY() * dir;
+                int dz = lookDir.getStepZ() * dir;
+                String axisStr = dx != 0 ? (dx > 0 ? "+X" : "-X")
+                        : (dy != 0 ? (dy > 0 ? "+Y" : "-Y") : (dz > 0 ? "+Z" : "-Z"));
+                if (state.pasteLocked && state.lockedPasteTarget != null) {
+                    state.lockedPasteTarget = state.lockedPasteTarget.offset(dx, dy, dz);
+                    state.showToast("蓝图粘贴点沿 " + axisStr + " 移动 1 格 → (" + state.lockedPasteTarget.getX()
+                            + "," + state.lockedPasteTarget.getY() + "," + state.lockedPasteTarget.getZ() + ")", false);
+                } else {
+                    state.pasteOffset = state.pasteOffset.offset(dx, dy, dz);
+                    state.showToast("蓝图偏移沿 " + axisStr + " 微调 → (" + state.pasteOffset.getX()
+                            + "," + state.pasteOffset.getY() + "," + state.pasteOffset.getZ() + ")", false);
+                }
                 return;
             }
 
@@ -1253,6 +1267,22 @@ public final class ClientInit {
             }
 
             // === NORMAL MODE: AXIOM-STYLE BUILDER CAPABILITIES ===
+            if (state.toolMode == ClientState.ToolMode.NORMAL && event.isAttack() && state.caps.fullHitbox) {
+                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
+                BlockHitResult fullHit = ClientState.raytraceBlockFullHitbox(reach);
+                BlockHitResult vanillaHit = ClientState.raytraceBlock(reach);
+                if (fullHit != null && ClientState.isFullHitboxDecorativeBlock(mc.level.getBlockState(fullHit.getBlockPos()), mc.level, fullHit.getBlockPos())
+                        && (vanillaHit == null || !vanillaHit.getBlockPos().equals(fullHit.getBlockPos()))) {
+                    event.setCanceled(true);
+                    event.setSwingHand(true);
+                    CompoundTag t = new CompoundTag();
+                    t.putString("op", "replace");
+                    t.putLong("pos", fullHit.getBlockPos().asLong());
+                    t.putString("fallbackBlock", "minecraft:air");
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    return;
+                }
+            }
             if (state.toolMode == ClientState.ToolMode.NORMAL && event.isAttack() && state.caps.fluidInteract) {
                 double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
                 BlockHitResult fHit = ClientState.raytraceBlockWithFluids(reach);
@@ -1269,7 +1299,8 @@ public final class ClientInit {
             }
             if (state.toolMode == ClientState.ToolMode.NORMAL && event.isUseItem()) {
                 double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
-                BlockHitResult hit = ClientState.raytraceBlock(reach);
+                BlockHitResult vanillaHit = ClientState.raytraceBlock(reach);
+                BlockHitResult hit = state.caps.fullHitbox ? ClientState.raytraceBlockFullHitbox(reach) : vanillaHit;
                 String fallback = state.activePattern.isEmpty() ? "" : state.activePattern.get(0).blockId;
 
                 if (state.caps.fluidInteract && hit == null) {
@@ -1335,6 +1366,27 @@ public final class ClientInit {
                     return;
                 }
 
+                // Full Hitbox ("满盒") placement onto decorative non-full block's expanded 1x1x1 face!
+                if (state.caps.fullHitbox && hit != null
+                        && ClientState.isFullHitboxDecorativeBlock(mc.level.getBlockState(hit.getBlockPos()), mc.level, hit.getBlockPos())) {
+                    ItemStack held = mc.player.getMainHandItem();
+                    if (!held.isEmpty() && held.getItem() instanceof BlockItem) {
+                        event.setCanceled(true);
+                        event.setSwingHand(true);
+                        BlockPos targetPlacePos = hit.getBlockPos().relative(hit.getDirection());
+                        CompoundTag t = new CompoundTag();
+                        t.putString("op", "force_place");
+                        t.putLong("pos", targetPlacePos.asLong());
+                        t.putString("fallbackBlock", fallback);
+                        BlockState exact = ClientState.resolvePlacementState(mc, held, hit);
+                        if (exact != null) {
+                            t.putString("exactState", net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(exact));
+                        }
+                        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                        return;
+                    }
+                }
+
                 if (state.caps.angelPlacement && hit == null) {
                     event.setCanceled(true);
                     event.setSwingHand(true);
@@ -1353,6 +1405,14 @@ public final class ClientInit {
                     SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
                 }
             }
+        }
+
+        @SubscribeEvent
+        public void onClientPlayerTick(TickEvent.PlayerTickEvent event) {
+            if (event.phase != TickEvent.Phase.END) return;
+            if (!event.player.level().isClientSide) return;
+            com.worldsculpt.common.DisplayCollisionPhysics.resolvePlayerCollision(
+                    event.player, id -> ClientState.get().collisionDisplayIds.contains(id));
         }
 
         private void applyActiveBrushAtAim(ClientState state, boolean showMissToast) {

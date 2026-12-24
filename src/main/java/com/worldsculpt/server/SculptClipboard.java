@@ -56,6 +56,8 @@ public final class SculptClipboard {
 
     private final Map<BlockPos, CompoundTag> blockEntities = new HashMap<>();
     private final List<SavedEntity> entities = new ArrayList<>();
+    private final Map<String, List<Integer>> missingBlockPositions = new LinkedHashMap<>();
+    private final Map<String, String> remappedMissingBlocks = new LinkedHashMap<>();
 
     public SculptClipboard(int sizeX, int sizeY, int sizeZ, BlockPos sourceMin,
                            int pos1RelX, int pos1RelY, int pos1RelZ) {
@@ -192,6 +194,62 @@ public final class SculptClipboard {
 
     public List<SavedEntity> getEntities() {
         return entities;
+    }
+
+    public void recordMissingBlock(String rawBlockId, int dx, int dy, int dz) {
+        if (rawBlockId == null || rawBlockId.isEmpty() || !inBounds(dx, dy, dz)) return;
+        int idx = index(dx, dy, dz);
+        missingBlockPositions.computeIfAbsent(rawBlockId, k -> new ArrayList<>()).add(idx);
+        remappedMissingBlocks.putIfAbsent(rawBlockId, "");
+    }
+
+    public boolean hasMissingBlocks() {
+        return !missingBlockPositions.isEmpty();
+    }
+
+    public int getMissingTypeCount() {
+        return missingBlockPositions.size();
+    }
+
+    public int getTotalMissingBlockCount() {
+        int sum = 0;
+        for (List<Integer> list : missingBlockPositions.values()) sum += list.size();
+        return sum;
+    }
+
+    public List<String> buildMissingSummaryList() {
+        List<String> out = new ArrayList<>(missingBlockPositions.size());
+        for (Map.Entry<String, List<Integer>> e : missingBlockPositions.entrySet()) {
+            String rep = remappedMissingBlocks.getOrDefault(e.getKey(), "");
+            out.add(e.getKey() + "|" + e.getValue().size() + "|" + rep);
+        }
+        return out;
+    }
+
+    /**
+     * Remaps one missing block ID (or "*" for all missing IDs) to {@code replacement} (or AIR when null).
+     * Returns total cells updated.
+     */
+    public int remapMissingBlock(String targetMissingId, @Nullable BlockState replacement, @Nullable String replacementSpec) {
+        if (missingBlockPositions.isEmpty()) return 0;
+        BlockState targetState = replacement != null ? replacement : Blocks.AIR.defaultBlockState();
+        String repStr = (replacement != null && !targetState.isAir() && replacementSpec != null) ? replacementSpec : "";
+        int updated = 0;
+        int strideY = sizeX * sizeZ;
+        for (Map.Entry<String, List<Integer>> e : missingBlockPositions.entrySet()) {
+            String id = e.getKey();
+            if (!"*".equals(targetMissingId) && !id.equals(targetMissingId)) continue;
+            for (int flat : e.getValue()) {
+                int dy = flat / strideY;
+                int rem = flat % strideY;
+                int dz = rem / sizeX;
+                int dx = rem % sizeX;
+                setBlock(dx, dy, dz, targetState);
+                updated++;
+            }
+            remappedMissingBlocks.put(id, repStr);
+        }
+        return updated;
     }
 
     public static SculptClipboard captureFromRegion(ServerLevel level, SculptRegion region, boolean copyEntities) {

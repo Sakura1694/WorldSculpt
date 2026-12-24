@@ -69,8 +69,9 @@ public final class PaletteStorage {
         public float hudAlpha = 0.74f;
 
         // v2.0.0+ UI opacity, Peek-Hide mode, Placement Preview, Projection alpha/LOD & multi-blueprint bookmarks
-        public float uiAlpha = 0.92f;          // 0.25 .. 1.00 main GUI transparency
+        public float uiAlpha = 0.92f;          // 0.00 .. 1.00 main GUI transparency (0%..100%)
         public boolean peekToggleMode = false; // false = hold key to peek-hide; true = tap to toggle
+        public boolean leftRailCollapsed = false; // v2.3.0 collapsible left quick-rail
         public boolean placePreviewEnabled = false; // v2.1.0 primary block placement preview (default OFF)
         public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
         public boolean projectionFarLod = true;
@@ -129,7 +130,7 @@ public final class PaletteStorage {
                     loaded.hudAlpha = Math.max(0.0f, Math.min(1.0f, loaded.hudAlpha));
                     loaded.hudRelX = Math.max(0.0f, Math.min(0.95f, loaded.hudRelX));
                     loaded.hudRelY = Math.max(0.0f, Math.min(0.95f, loaded.hudRelY));
-                    loaded.uiAlpha = loaded.uiAlpha <= 0.01f ? 0.92f : Math.max(0.25f, Math.min(1.0f, loaded.uiAlpha));
+                    loaded.uiAlpha = Float.isNaN(loaded.uiAlpha) ? 0.92f : Math.max(0.0f, Math.min(1.0f, loaded.uiAlpha));
                     loaded.projectionAlpha = loaded.projectionAlpha <= 0.01f ? 0.58f : Math.max(0.15f, Math.min(0.95f, loaded.projectionAlpha));
                     loaded.projectionNearTexRadius = (loaded.projectionNearTexRadius <= 0 || loaded.projectionNearTexRadius == 56) ? 96 : Math.max(24, Math.min(256, loaded.projectionNearTexRadius));
                     data = loaded;

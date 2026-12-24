@@ -77,33 +77,18 @@ public final class DisplayCollisionUtil {
     }
 
     /**
-     * Rebuilds linked barrier collision voxels for {@code disp} if collision is enabled.
-     * Replaces ONLY air cells so existing architecture is never overwritten!
+     * Plan B (v2.3.0): Cleans up any legacy barrier blocks from older versions, refreshes exact dual-side
+     * sub-block collision cache, and broadcasts collision toggle state to all tracking players.
      */
     public static int syncBarriers(ServerLevel level, Display disp, List<SculptHistory.BlockChange> blockChanges) {
         clearBarriers(level, disp, blockChanges);
-        if (!hasCollision(disp)) return 0;
-
-        Set<BlockPos> occupied = computeOccupiedVoxels(disp);
-        List<Long> placedLongs = new ArrayList<>(occupied.size());
-        int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
-        BlockState barrier = Blocks.BARRIER.defaultBlockState();
-
-        for (BlockPos bp : occupied) {
-            if (!level.isInWorldBounds(bp)) continue;
-            BlockState cur = level.getBlockState(bp);
-            if (cur.isAir()) {
-                SculptHistory.setBlockRaw(level, bp, barrier, null, flags);
-                blockChanges.add(new SculptHistory.BlockChange(bp, cur, null, barrier, null));
-                placedLongs.add(bp.asLong());
-                if (placedLongs.size() >= MAX_BARRIERS_PER_ENTITY) break;
-            }
-        }
-
-        long[] packed = new long[placedLongs.size()];
-        for (int i = 0; i < placedLongs.size(); i++) packed[i] = placedLongs.get(i);
-        disp.getPersistentData().putLongArray(TAG_BARRIER_POSITIONS, packed);
-        return packed.length;
+        com.worldsculpt.common.DisplayCollisionPhysics.invalidate(disp.getId());
+        boolean enabled = hasCollision(disp);
+        com.worldsculpt.network.SculptNetwork.CHANNEL.send(
+                net.minecraftforge.network.PacketDistributor.TRACKING_ENTITY.with(() -> disp),
+                com.worldsculpt.network.S2CDisplayStatePacket.collisionState(disp.getId(), enabled)
+        );
+        return enabled ? com.worldsculpt.common.DisplayCollisionPhysics.getWorldCollisionBoxes(disp).size() : 0;
     }
 
     /**

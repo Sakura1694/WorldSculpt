@@ -41,6 +41,7 @@ public final class DeformUtil {
         public double selfRotX = 0.0;      // -180..180 per-copy cumulative self-spin X
         public double selfRotY = 0.0;      // -180..180 per-copy cumulative self-spin Y
         public double selfRotZ = 0.0;      // -180..180 per-copy cumulative self-spin Z
+        public double helicalTwistDeg = 0.0; // -360..360 internal twist applied to each spiral copy (v2.3.0)
         public int flipYMode = FLIP_Y_NONE;// 0=不翻转, 1=全部上下翻转, 2=奇偶交替上下翻转
         public BlockPos pivotPos = BlockPos.ZERO;
 
@@ -59,6 +60,7 @@ public final class DeformUtil {
             t.putDouble("sRotX", selfRotX);
             t.putDouble("sRotY", selfRotY);
             t.putDouble("sRotZ", selfRotZ);
+            t.putDouble("hTwist", helicalTwistDeg);
             t.putInt("flipY", flipYMode);
             t.putLong("pivot", pivotPos.asLong());
             t.putDouble("deg", degrees);
@@ -78,6 +80,7 @@ public final class DeformUtil {
             p.selfRotX = Math.max(-180.0, Math.min(180.0, t.getDouble("sRotX")));
             p.selfRotY = Math.max(-180.0, Math.min(180.0, t.getDouble("sRotY")));
             p.selfRotZ = Math.max(-180.0, Math.min(180.0, t.getDouble("sRotZ")));
+            p.helicalTwistDeg = Math.max(-360.0, Math.min(360.0, t.getDouble("hTwist")));
             p.flipYMode = Math.max(0, Math.min(2, t.getInt("flipY")));
             p.pivotPos = BlockPos.of(t.getLong("pivot"));
             p.degrees = Math.max(-360.0, Math.min(360.0, t.getDouble("deg")));
@@ -210,9 +213,12 @@ public final class DeformUtil {
                 if (c[2] < minZ) minZ = c[2]; if (c[2] > maxZ) maxZ = c[2];
             }
 
-            int ix0 = (int) Math.floor(minX) - 1, ix1 = (int) Math.ceil(maxX) + 1;
+            int twistPad = Math.abs(p.helicalTwistDeg) > 0.01 ? (int) Math.ceil(Math.hypot(hx, hz) * 0.5) + 1 : 0;
+            int ix0 = (int) Math.floor(minX) - 1 - twistPad, ix1 = (int) Math.ceil(maxX) + 1 + twistPad;
             int iy0 = (int) Math.floor(minY) - 1, iy1 = (int) Math.ceil(maxY) + 1;
-            int iz0 = (int) Math.floor(minZ) - 1, iz1 = (int) Math.ceil(maxZ) + 1;
+            int iz0 = (int) Math.floor(minZ) - 1 - twistPad, iz1 = (int) Math.ceil(maxZ) + 1 + twistPad;
+            double twistRad = Math.toRadians(p.helicalTwistDeg);
+            boolean hasTwist = Math.abs(p.helicalTwistDeg) > 0.01;
 
             for (int wx = ix0; wx <= ix1; wx++) {
                 float dx = (float) ((wx + 0.5) - copyCx);
@@ -224,9 +230,20 @@ public final class DeformUtil {
                         invTotalQ.transform(tmp);
 
                         double localY = flipY ? (-tmp.y + hy) : (tmp.y + hy);
-                        int lx = (int) Math.floor(tmp.x + hx);
+                        double rx = tmp.x;
+                        double rz = tmp.z;
+                        if (hasTwist) {
+                            double tNorm = (localY / Math.max(1.0, sy)) - 0.5;
+                            double ang = -twistRad * tNorm;
+                            double cT = Math.cos(ang), sT = Math.sin(ang);
+                            double nx = rx * cT - rz * sT;
+                            double nz = rx * sT + rz * cT;
+                            rx = nx;
+                            rz = nz;
+                        }
+                        int lx = (int) Math.floor(rx + hx);
                         int ly = (int) Math.floor(localY);
-                        int lz = (int) Math.floor(tmp.z + hz);
+                        int lz = (int) Math.floor(rz + hz);
                         if (lx < 0 || lx >= sx || ly < 0 || ly >= sy || lz < 0 || lz >= sz) continue;
 
                         T val = localSource.get(new BlockPos(lx, ly, lz));
@@ -354,5 +371,95 @@ public final class DeformUtil {
             }
         }
         return out;
+    }
+
+    /**
+     * Subdivides the 12 bounding-box edges of the selection and forward-transforms every sample point
+     * through the active 3D Deform modifier (Twist / Taper / Bend / Shear / Free Rotate) so the client
+     * can render a crisp, curved/twisted 3D wireframe preview!
+     */
+    public static List<double[][]> computeDeformedWireframeEdges(BlockPos sourceOrigin, int sx, int sy, int sz, Params p) {
+        int[][] edgeDefs = {
+                {0, 1}, {1, 2}, {2, 3}, {3, 0},
+                {4, 5}, {5, 6}, {6, 7}, {7, 4},
+                {0, 4}, {1, 5}, {2, 6}, {3, 7}
+        };
+        double hx = sx * 0.5, hy = sy * 0.5, hz = sz * 0.5;
+        double[][] corners = {
+                {-hx, -hy, -hz}, { hx, -hy, -hz}, { hx, -hy,  hz}, {-hx, -hy,  hz},
+                {-hx,  hy, -hz}, { hx,  hy, -hz}, { hx,  hy,  hz}, {-hx,  hy,  hz}
+        };
+        double cx = sourceOrigin.getX() + hx;
+        double cy = sourceOrigin.getY() + hy;
+        double cz = sourceOrigin.getZ() + hz;
+
+        int segs = 16;
+        List<double[][]> polylines = new ArrayList<>(12);
+        for (int[] e : edgeDefs) {
+            double[] a = corners[e[0]];
+            double[] b = corners[e[1]];
+            double[][] pts = new double[segs + 1][3];
+            for (int i = 0; i <= segs; i++) {
+                double f = (double) i / segs;
+                double rx = a[0] + (b[0] - a[0]) * f;
+                double ry = a[1] + (b[1] - a[1]) * f;
+                double rz = a[2] + (b[2] - a[2]) * f;
+                double[] d = forwardDeformPoint(rx, ry, rz, sx, sy, sz, p);
+                pts[i][0] = cx + d[0];
+                pts[i][1] = cy + d[1];
+                pts[i][2] = cz + d[2];
+            }
+            polylines.add(pts);
+        }
+        return polylines;
+    }
+
+    private static double[] forwardDeformPoint(double rx, double ry, double rz, int sx, int sy, int sz, Params p) {
+        double ax, u, v, axLen;
+        if (p.axis == 0) {
+            ax = rx; u = ry; v = rz; axLen = Math.max(1.0, sx);
+        } else if (p.axis == 2) {
+            ax = rz; u = rx; v = ry; axLen = Math.max(1.0, sz);
+        } else {
+            ax = ry; u = rx; v = rz; axLen = Math.max(1.0, sy);
+        }
+
+        double outAx = ax, outU = u, outV = v;
+        double tNorm = (ax / axLen) + 0.5;
+        double totalRad = Math.toRadians(p.degrees);
+
+        switch (p.mode) {
+            case MODE_TWIST -> {
+                double ang = totalRad * (tNorm - 0.5);
+                double c = Math.cos(ang), s = Math.sin(ang);
+                outU = u * c - v * s;
+                outV = u * s + v * c;
+            }
+            case MODE_FREE_ROTATE -> {
+                double c = Math.cos(totalRad), s = Math.sin(totalRad);
+                outU = u * c - v * s;
+                outV = u * s + v * c;
+            }
+            case MODE_TAPER -> {
+                double scale = 1.0 + (p.factor - 1.0) * Math.max(0.0, Math.min(1.0, tNorm));
+                outU = u * scale;
+                outV = v * scale;
+            }
+            case MODE_SHEAR -> outU = u + p.factor * ax;
+            case MODE_BEND -> {
+                if (Math.abs(totalRad) >= 1e-4) {
+                    double R = axLen / totalRad;
+                    double theta = ax / R;
+                    double dist = R - u;
+                    outAx = dist * Math.sin(theta);
+                    outU = R - dist * Math.cos(theta);
+                }
+            }
+            default -> {}
+        }
+
+        if (p.axis == 0) return new double[]{outAx, outU, outV};
+        if (p.axis == 2) return new double[]{outU, outV, outAx};
+        return new double[]{outU, outAx, outV};
     }
 }

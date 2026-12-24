@@ -18,6 +18,7 @@ public final class S2CDisplayStatePacket {
     public static final int KIND_SELECT_IDS        = 0;
     public static final int KIND_CLIPBOARD_PREVIEW = 1;
     public static final int KIND_TEMPLATE_LIST     = 2;
+    public static final int KIND_COLLISION_STATE   = 3;
 
     public record PreviewBox(float relX, float relY, float relZ,
                              float sizeX, float sizeY, float sizeZ, int entityKind) {}
@@ -47,6 +48,10 @@ public final class S2CDisplayStatePacket {
 
     public static S2CDisplayStatePacket templateList(List<String> names) {
         return new S2CDisplayStatePacket(KIND_TEMPLATE_LIST, new int[0], false, List.of(), names);
+    }
+
+    public static S2CDisplayStatePacket collisionState(int entityId, boolean enabled) {
+        return new S2CDisplayStatePacket(KIND_COLLISION_STATE, new int[]{entityId}, enabled, List.of(), List.of());
     }
 
     public static void encode(S2CDisplayStatePacket pkt, FriendlyByteBuf buf) {

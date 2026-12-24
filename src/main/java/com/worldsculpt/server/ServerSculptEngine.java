@@ -114,13 +114,21 @@ public final class ServerSculptEngine {
             List<BlockPos> extraPoints = reg.getExtraPoints();
 
             BuilderCapabilities caps = ServerEvents.getCaps(player);
+            CompoundTag capsTag = caps.toTag();
+            if (session.clipboard != null && session.clipboard.hasMissingBlocks()) {
+                ListTag missList = new ListTag();
+                for (String row : session.clipboard.buildMissingSummaryList()) {
+                    missList.add(net.minecraft.nbt.StringTag.valueOf(row));
+                }
+                capsTag.put("wsMissingBlocks", missList);
+            }
             SculptNetwork.sendToPlayer(player, new S2CSyncStatePacket(
                     true, perm, reg.getShape(), reg.getMagicMode(),
                     reg.getMagicSelectType(), reg.getMagicGap(), reg.getMagicRangeXZ(), reg.getMagicRangeY(),
                     reg.canUndoPoint(),
                     hasSel, pos1, pos2, min, max, volume,
                     extraPoints, SchemCodec.listSchematics(), ServerEvents.getHistory(player),
-                    caps.toTag(), statusMsg, isError
+                    capsTag, statusMsg, isError
             ));
         } catch (Throwable t) {
             WorldSculptMod.LOGGER.error("Failed to sync WorldSculpt state", t);
@@ -261,6 +269,7 @@ public final class ServerSculptEngine {
                 case GRADIENT_FILL_APPLY -> handleGradientFillApply(player, level, session, d);
                 case UNDO_TO_INDEX -> handleUndoToIndex(player, d.getInt("steps"));
                 case CLEAN_ILLEGAL_BLOCKS -> handleCleanIllegalBlocks(player, level, session, d);
+                case REMAP_MISSING_BLOCKS -> handleRemapMissingBlocks(player, session, d);
                 default -> {}
             }
         } catch (IllegalStateException | IllegalArgumentException e) {
@@ -918,7 +927,10 @@ public final class ServerSculptEngine {
 
         S2CPreviewDataPacket preview = cb.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
         SculptNetwork.sendToPlayer(player, preview);
-        syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）", false);
+        String missWarn = cb.hasMissingBlocks()
+                ? " ⚠ 含 " + cb.getMissingTypeCount() + " 种/" + cb.getTotalMissingBlockCount() + " 格不支持方块，可一键替换"
+                : "";
+        syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）" + missWarn, false);
     }
 
     private static void handleRequestProjection(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
@@ -940,8 +952,39 @@ public final class ServerSculptEngine {
         }
         SculptClipboard cb = session.clipboard;
         int bytes = S2CProjectionSyncPacket.sendClipboard(player, session.clipboardName, cb);
+        String missWarn = cb.hasMissingBlocks()
+                ? " ⚠ 含 " + cb.getMissingTypeCount() + " 种/" + cb.getTotalMissingBlockCount() + " 格不支持方块，可一键替换"
+                : "";
         syncState(player, "已同步蓝图投影「" + session.clipboardName + "」（" + cb.sizeX + "×" + cb.sizeY + "×" + cb.sizeZ
-                + "，非空气 " + cb.getNonAirCount() + " 格，传输 " + Math.max(1, bytes / 1024) + " KB）", false);
+                + "，非空气 " + cb.getNonAirCount() + " 格，传输 " + Math.max(1, bytes / 1024) + " KB）" + missWarn, false);
+    }
+
+    private static void handleRemapMissingBlocks(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
+        if (session.clipboard == null || !session.clipboard.hasMissingBlocks()) {
+            syncState(player, "当前蓝图没有缺失/不支持的方块需要替换", false);
+            return;
+        }
+        String missingId = d.getString("missingId");
+        if (missingId == null || missingId.isEmpty()) missingId = "*";
+        String replacementSpec = d.getString("replacement");
+        boolean refreshProj = d.getBoolean("refreshProjection");
+        BlockState repState = null;
+        if (replacementSpec != null && !replacementSpec.isEmpty() && !"minecraft:air".equals(replacementSpec)) {
+            repState = SchemCodec.parseBlockSpecLenient(replacementSpec);
+            if (repState == null) {
+                syncState(player, "替换目标方块无效: " + replacementSpec, true);
+                return;
+            }
+        }
+        int updated = session.clipboard.remapMissingBlock(missingId, repState, replacementSpec);
+        S2CPreviewDataPacket preview = session.clipboard.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
+        SculptNetwork.sendToPlayer(player, preview);
+        if (refreshProj) {
+            S2CProjectionSyncPacket.sendClipboard(player, session.clipboardName, session.clipboard);
+        }
+        String targetLabel = "*".equals(missingId) ? "全部缺失方块" : missingId;
+        String repLabel = (repState == null || repState.isAir()) ? "空气（跳过）" : replacementSpec;
+        syncState(player, "已将「" + targetLabel + "」替换为 " + repLabel + "（更新 " + updated + " 格）", false);
     }
 
     private static void handleProjectionFillLayer(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {

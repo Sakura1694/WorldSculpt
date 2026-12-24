@@ -106,9 +106,23 @@ public final class ServerEvents {
     }
 
     @SubscribeEvent
+    public void onStartTracking(net.minecraftforge.event.entity.player.PlayerEvent.StartTracking event) {
+        if (!(event.getEntity() instanceof ServerPlayer sp)) return;
+        if (event.getTarget() instanceof net.minecraft.world.entity.Display disp && DisplayCollisionUtil.hasCollision(disp)) {
+            com.worldsculpt.network.SculptNetwork.sendToPlayer(sp, com.worldsculpt.network.S2CDisplayStatePacket.collisionState(disp.getId(), true));
+        }
+    }
+
+    @SubscribeEvent
     public void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (!(event.player instanceof ServerPlayer sp)) return;
+
+        // Plan B: Dual-side exact sub-block collision for Display Entities (runs for ALL players)
+        com.worldsculpt.common.DisplayCollisionPhysics.resolvePlayerCollision(sp, id -> {
+            net.minecraft.world.entity.Entity e = sp.level().getEntity(id);
+            return e instanceof net.minecraft.world.entity.Display d && DisplayCollisionUtil.hasCollision(d);
+        });
 
         BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
         if (caps == null) return;

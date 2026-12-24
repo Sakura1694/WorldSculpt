@@ -86,8 +86,10 @@ public final class WorldPreviewRenderer {
                 || state.caps.symmetryEnabled
                 || state.placePreviewEnabled
                 || state.caps.fluidInteract
+                || state.caps.fullHitbox
                 || state.lightOverlayEnabled
                 || state.biomeOverlayEnabled
+                || state.nearestProjectionTarget != null
                 || (displayActive && (state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
@@ -105,9 +107,9 @@ public final class WorldPreviewRenderer {
         poseStack.pushPose();
         poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
 
-        // 0. Always-on 3D Biome Boundary Overlay (v2.2.0)
+        // 0. Always-on 3D Biome Boundary Overlay (v2.2.0 / fixed WORLD_SURFACE in v2.3.0)
         if (state.biomeOverlayEnabled) {
-            renderBiomeBoundaries(poseStack, buffers, mc);
+            renderBiomeBoundaries(poseStack, buffers, mc, overlayBoxes);
         }
 
         // 1. Multi-shape Selection visualization
@@ -134,12 +136,12 @@ public final class WorldPreviewRenderer {
             renderBrushPreview(poseStack, buffers, state, overlayBoxes);
         }
 
-        // 5. Symmetry Building 3D visual plane / arbitrary axis guide + unified live placement / fluid preview
+        // 5. Symmetry Building 3D visual plane / arbitrary axis guide + unified live placement / fluid / full-hitbox preview
         if (state.caps.symmetryEnabled) {
             renderSymmetryGuide(poseStack, buffers, mc, state, overlayBoxes);
         }
         if (state.toolMode == ClientState.ToolMode.NORMAL
-                && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract)) {
+                && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract || state.caps.fullHitbox)) {
             renderNormalBuildPreviews(poseStack, buffers, mc, state, overlayBoxes);
         }
 
@@ -151,6 +153,23 @@ public final class WorldPreviewRenderer {
         // 7. Persistent Blueprint Projection 2.0 (16x16x16 Chunked GPU VBO + Zone/Phase/Validation!)
         if (proj.active && proj.visible) {
             renderBlueprintProjection(poseStack, projMat, frustum, camPos, buffers, mc, proj, overlayBoxes);
+        }
+
+        // 7.5 Nearest Projection Missing/Error Block Beacon Pointer (v2.3.0)
+        if (state.nearestProjectionTarget != null) {
+            if (System.currentTimeMillis() > state.nearestProjectionTargetUntilMs) {
+                state.nearestProjectionTarget = null;
+            } else {
+                BlockPos tp = state.nearestProjectionTarget;
+                VertexConsumer lines = buffers.getBuffer(RenderType.lines());
+                float pulse = 0.65f + 0.35f * (float) Math.sin(System.currentTimeMillis() * 0.01);
+                drawWireBox(poseStack, lines, tp.getX() - 0.03, tp.getY() - 0.03, tp.getZ() - 0.03,
+                        tp.getX() + 1.03, tp.getY() + 1.03, tp.getZ() + 1.03, 1.0f, 0.90f, 0.15f, pulse);
+                drawLine(poseStack, lines, tp.getX() + 0.5, tp.getY() + 1.0, tp.getZ() + 0.5,
+                        tp.getX() + 0.5, tp.getY() + 28.0, tp.getZ() + 0.5, 1.0f, 0.92f, 0.25f, pulse);
+                overlayBoxes.add(new OverlayBox(tp.getX() - 0.01f, tp.getY() - 0.01f, tp.getZ() - 0.01f,
+                        tp.getX() + 1.01f, tp.getY() + 1.01f, tp.getZ() + 1.01f, 1.0f, 0.85f, 0.12f, 0.35f * pulse));
+            }
         }
 
         // 8. Mob-Spawn Light Level Overlay
@@ -481,12 +500,26 @@ public final class WorldPreviewRenderer {
             }
         } else if (state.liveSubMode == ClientState.LiveSubMode.DEFORM && state.selMin != null && state.selMax != null) {
             if (showWire) {
+                int sx = state.selMax.getX() - state.selMin.getX() + 1;
+                int sy = state.selMax.getY() - state.selMin.getY() + 1;
+                int sz = state.selMax.getZ() - state.selMin.getZ() + 1;
+                // Subtle reference tint on original selection box
                 overlayBoxes.add(new OverlayBox(state.selMin.getX(), state.selMin.getY(), state.selMin.getZ(),
                         state.selMax.getX() + 1, state.selMax.getY() + 1, state.selMax.getZ() + 1,
-                        0.95f, 0.35f, 0.28f, 0.10f));
+                        0.68f, 0.50f, 0.90f, 0.14f));
                 drawWireBox(ps, lines, state.selMin.getX(), state.selMin.getY(), state.selMin.getZ(),
                         state.selMax.getX() + 1, state.selMax.getY() + 1, state.selMax.getZ() + 1,
-                        1.0f, 0.72f, 0.28f, 0.85f);
+                        1.0f, 0.84f, 0.30f, 0.45f);
+                // Crisp curved/twisted 12-edge deformed cyan wireframe!
+                List<double[][]> edges = DeformUtil.computeDeformedWireframeEdges(state.selMin, sx, sy, sz, state.deformParams);
+                for (double[][] poly : edges) {
+                    for (int i = 1; i < poly.length; i++) {
+                        drawLine(ps, lines,
+                                poly[i - 1][0], poly[i - 1][1], poly[i - 1][2],
+                                poly[i][0], poly[i][1], poly[i][2],
+                                0.45f, 0.98f, 1.0f, 0.96f);
+                    }
+                }
             }
         } else if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY) {
             BlockPos curPos = state.getCurrentGeoOrigin();
@@ -537,7 +570,8 @@ public final class WorldPreviewRenderer {
         ClientState.GhostMesh mesh = state.getLiveGhostMesh();
 
         boolean hasCustomPerCopyWire = (state.liveSubMode == ClientState.LiveSubMode.ROTATE_COPIES
-                || state.liveSubMode == ClientState.LiveSubMode.STACK);
+                || state.liveSubMode == ClientState.LiveSubMode.STACK
+                || state.liveSubMode == ClientState.LiveSubMode.DEFORM);
         if (showWire && !hasCustomPerCopyWire && mesh.minBound != null && mesh.maxBound != null) {
             boolean isCarveExtrude = (state.liveSubMode == ClientState.LiveSubMode.EXTRUDE && state.extrudeDepth < 0);
             float wr = isCarveExtrude ? 1.0f : 0.40f;
@@ -694,13 +728,15 @@ public final class WorldPreviewRenderer {
      * Renders crisp 3D biome boundary lines along 4x4 QuartPos seams within ±32 blocks of the player (v2.2.0).
      * Samples only 17x17 = 289 cells per frame for near-zero CPU/GPU overhead and full shader compatibility.
      */
-    private static void renderBiomeBoundaries(PoseStack ps, MultiBufferSource.BufferSource buffers, Minecraft mc) {
+    private static void renderBiomeBoundaries(PoseStack ps, MultiBufferSource.BufferSource buffers,
+                                              Minecraft mc, List<OverlayBox> overlayBoxes) {
         if (mc.player == null || mc.level == null) return;
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
         int pqx = mc.player.blockPosition().getX() >> 2;
         int pqz = mc.player.blockPosition().getZ() >> 2;
         int playerY = mc.player.blockPosition().getY();
-        int qRadius = 8; // ±32 blocks
+        int minY = mc.level.getMinBuildHeight();
+        int qRadius = 12; // ±48 blocks
         int size = qRadius * 2 + 2;
 
         net.minecraft.world.level.biome.Biome[][] grid = new net.minecraft.world.level.biome.Biome[size][size];
@@ -711,10 +747,12 @@ public final class WorldPreviewRenderer {
             int wx = ((pqx - qRadius + ix) << 2) + 2;
             for (int iz = 0; iz < size; iz++) {
                 int wz = ((pqz - qRadius + iz) << 2) + 2;
-                int topY = mc.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, wx, wz);
-                // If player is deep underground (e.g. Lush Caves), sample at playerY so 3D cave biome seams show!
-                int sampleY = (playerY < topY - 10) ? playerY : Math.max(mc.level.getMinBuildHeight(), topY - 1);
-                surfY[ix][iz] = (playerY < topY - 10) ? playerY : topY;
+                // WORLD_SURFACE is synced to ClientLevel (unlike MOTION_BLOCKING_NO_LEAVES which returns minBuildHeight!)
+                int topY = mc.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
+                if (topY <= minY + 1) topY = playerY;
+                boolean underground = playerY < topY - 10;
+                int sampleY = underground ? playerY : Math.max(minY, topY - 1);
+                surfY[ix][iz] = underground ? playerY : topY;
                 mpos.set(wx, sampleY, wz);
                 grid[ix][iz] = mc.level.getBiome(mpos).value();
             }
@@ -733,22 +771,30 @@ public final class WorldPreviewRenderer {
                 net.minecraft.world.level.biome.Biome bEast = grid[ix + 1][iz];
                 if (bEast != null && bEast != b) {
                     double y0 = Math.max(surfY[ix][iz], surfY[ix + 1][iz]) + 0.08;
-                    double y1 = y0 + 2.4;
-                    drawLine(ps, lines, xEdge, y0, zStart, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.95f);
-                    drawLine(ps, lines, xEdge, y1, zStart, xEdge, y1, zEdge, 0.20f, 0.82f, 1.0f, 0.70f);
+                    double yMid = y0 + 3.0;
+                    double y1 = y0 + 6.0;
+                    drawLine(ps, lines, xEdge, y0, zStart, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.98f);
+                    drawLine(ps, lines, xEdge, yMid, zStart, xEdge, yMid, zEdge, 0.22f, 0.90f, 1.0f, 0.72f);
+                    drawLine(ps, lines, xEdge, y1, zStart, xEdge, y1, zEdge, 0.20f, 0.80f, 1.0f, 0.55f);
                     drawLine(ps, lines, xEdge, y0, zStart, xEdge, y1, zStart, 0.25f, 1.0f, 0.78f, 0.65f);
                     drawLine(ps, lines, xEdge, y0, zEdge, xEdge, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
+                    overlayBoxes.add(new OverlayBox(xEdge - 0.02f, (float) y0, zStart, xEdge + 0.02f, (float) y1, zEdge,
+                            0.20f, 0.95f, 0.82f, 0.14f));
                 }
 
                 // South seam (between iz and iz+1, along xStart..xEdge at z = zEdge)
                 net.minecraft.world.level.biome.Biome bSouth = grid[ix][iz + 1];
                 if (bSouth != null && bSouth != b) {
                     double y0 = Math.max(surfY[ix][iz], surfY[ix][iz + 1]) + 0.08;
-                    double y1 = y0 + 2.4;
-                    drawLine(ps, lines, xStart, y0, zEdge, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.95f);
-                    drawLine(ps, lines, xStart, y1, zEdge, xEdge, y1, zEdge, 0.20f, 0.82f, 1.0f, 0.70f);
+                    double yMid = y0 + 3.0;
+                    double y1 = y0 + 6.0;
+                    drawLine(ps, lines, xStart, y0, zEdge, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.98f);
+                    drawLine(ps, lines, xStart, yMid, zEdge, xEdge, yMid, zEdge, 0.22f, 0.90f, 1.0f, 0.72f);
+                    drawLine(ps, lines, xStart, y1, zEdge, xEdge, y1, zEdge, 0.20f, 0.80f, 1.0f, 0.55f);
                     drawLine(ps, lines, xStart, y0, zEdge, xStart, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
                     drawLine(ps, lines, xEdge, y0, zEdge, xEdge, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
+                    overlayBoxes.add(new OverlayBox(xStart, (float) y0, zEdge - 0.02f, xEdge, (float) y1, zEdge + 0.02f,
+                            0.20f, 0.95f, 0.82f, 0.14f));
                 }
             }
         }
@@ -856,18 +902,38 @@ public final class WorldPreviewRenderer {
                     fp.getX() + 1, fp.getY() + 1, fp.getZ() + 1, 0.15f, 0.65f, 1.0f, 0.18f));
         }
 
+        BlockHitResult solidHit = state.caps.fullHitbox
+                ? ClientState.raytraceBlockFullHitbox(reach)
+                : ClientState.raytraceBlock(reach);
+        boolean aimedFullHitboxDecor = state.caps.fullHitbox && solidHit != null && !aimedFluid
+                && ClientState.isFullHitboxDecorativeBlock(mc.level.getBlockState(solidHit.getBlockPos()), mc.level, solidHit.getBlockPos());
+        if (aimedFullHitboxDecor) {
+            BlockPos hp = solidHit.getBlockPos();
+            drawWireBox(ps, lines, hp.getX() - 0.004, hp.getY() - 0.004, hp.getZ() - 0.004,
+                    hp.getX() + 1.004, hp.getY() + 1.004, hp.getZ() + 1.004,
+                    0.35f, 0.96f, 1.0f, 0.92f);
+        }
+
         if (!state.caps.symmetryEnabled && !state.placePreviewEnabled) return;
 
         ItemStack held = mc.player.getMainHandItem();
         boolean holdingBlock = !held.isEmpty() && held.getItem() instanceof BlockItem;
-        BlockHitResult solidHit = ClientState.raytraceBlock(reach);
 
         BlockPos basePos = null;
         BlockHitResult placeHit = null;
         if (solidHit != null && !aimedFluid) {
-            basePos = (holdingBlock && !state.caps.replaceMode)
-                    ? solidHit.getBlockPos().relative(solidHit.getDirection())
-                    : solidHit.getBlockPos();
+            if (holdingBlock && !state.caps.replaceMode) {
+                if (aimedFullHitboxDecor) {
+                    basePos = solidHit.getBlockPos().relative(solidHit.getDirection());
+                } else {
+                    // Use vanilla BlockPlaceContext so 1-layer snow, tall grass, vines, double-slabs, candles preview at exact real pos!
+                    net.minecraft.world.item.context.BlockPlaceContext ctx = new net.minecraft.world.item.context.BlockPlaceContext(
+                            mc.player, net.minecraft.world.InteractionHand.MAIN_HAND, held, solidHit);
+                    basePos = ctx.getClickedPos();
+                }
+            } else {
+                basePos = solidHit.getBlockPos();
+            }
             placeHit = solidHit;
         } else if (aimedFluid) {
             basePos = fluidHit.getBlockPos();

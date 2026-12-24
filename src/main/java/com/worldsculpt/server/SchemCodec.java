@@ -9,14 +9,19 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.nbt.Tag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraftforge.fml.loading.FMLPaths;
 
 import javax.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.util.Optional;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -258,9 +263,17 @@ public final class SchemCodec {
             if (paletteList.isEmpty()) continue;
 
             BlockState[] palette = new BlockState[paletteList.size()];
+            String[] missingIds = new String[paletteList.size()];
             for (int i = 0; i < paletteList.size(); i++) {
                 CompoundTag entry = paletteList.getCompound(i);
-                palette[i] = parseLitematicPaletteEntry(entry);
+                BlockState parsed = parseLitematicPaletteEntry(entry);
+                if (parsed != null) {
+                    palette[i] = parsed;
+                } else {
+                    palette[i] = Blocks.AIR.defaultBlockState();
+                    String rawName = entry.getString("Name");
+                    if (!rawName.isEmpty()) missingIds[i] = rawName;
+                }
             }
 
             long[] blockStates = r.getLongArray("BlockStates");
@@ -297,9 +310,13 @@ public final class SchemCodec {
                         }
 
                         if (palIdx >= 0 && palIdx < palette.length) {
-                            BlockState st = palette[palIdx];
-                            if (!st.isAir()) {
-                                cb.setBlock(offX + lx, offY + ly, offZ + lz, st);
+                            if (missingIds[palIdx] != null) {
+                                cb.recordMissingBlock(missingIds[palIdx], offX + lx, offY + ly, offZ + lz);
+                            } else {
+                                BlockState st = palette[palIdx];
+                                if (!st.isAir()) {
+                                    cb.setBlock(offX + lx, offY + ly, offZ + lz, st);
+                                }
                             }
                         }
                     }
@@ -338,16 +355,94 @@ public final class SchemCodec {
         return cb;
     }
 
-    private static BlockState parseLitematicPaletteEntry(CompoundTag entry) {
+    private static final Map<String, String> CROSS_VERSION_RENAMES = Map.of(
+            "minecraft:short_grass", "minecraft:grass",
+            "minecraft:potted_short_grass", "minecraft:potted_fern",
+            "minecraft:short_dry_grass", "minecraft:dead_bush",
+            "minecraft:tall_dry_grass", "minecraft:dead_bush"
+    );
+
+    private static String extractBaseBlockId(String rawSpec) {
+        if (rawSpec == null) return "";
+        int bracket = rawSpec.indexOf('[');
+        String base = (bracket >= 0 ? rawSpec.substring(0, bracket) : rawSpec).trim();
+        if (!base.isEmpty() && !base.contains(":")) base = "minecraft:" + base;
+        return base;
+    }
+
+    /**
+     * Lenient cross-version block parser:
+     * 1. Maps common 1.20.3+/1.21 renamed vanilla block IDs (e.g. short_grass -> grass).
+     * 2. If the base block exists in 1.20.1, applies every valid property and silently drops unknown future properties.
+     * 3. Returns {@code null} ONLY if the base block ID truly does not exist in 1.20.1 (so caller can record it as missing).
+     */
+    @Nullable
+    public static BlockState parseBlockSpecLenient(String rawSpec) {
+        if (rawSpec == null || rawSpec.isEmpty()) return Blocks.AIR.defaultBlockState();
+        String trimmed = rawSpec.trim();
+        int bracket = trimmed.indexOf('[');
+        String baseId = (bracket >= 0 ? trimmed.substring(0, bracket) : trimmed).trim();
+        if (baseId.isEmpty()) return Blocks.AIR.defaultBlockState();
+        if (!baseId.contains(":")) baseId = "minecraft:" + baseId;
+        baseId = CROSS_VERSION_RENAMES.getOrDefault(baseId, baseId);
+
+        ResourceLocation rl = ResourceLocation.tryParse(baseId);
+        if (rl == null || !BuiltInRegistries.BLOCK.containsKey(rl)) {
+            return null; // Missing/unsupported block!
+        }
+
+        String propsPart = (bracket >= 0 && trimmed.endsWith("]"))
+                ? trimmed.substring(bracket + 1, trimmed.length() - 1) : "";
+        String normalizedSpec = propsPart.isEmpty() ? baseId : (baseId + "[" + propsPart + "]");
         try {
-            BlockState st = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), entry);
+            return SculptPattern.parseSingleBlockState(normalizedSpec);
+        } catch (Throwable ignored) {}
+
+        // Lenient fallback: start from defaultBlockState() and apply each valid 1.20.1 property, ignoring future props
+        Block block = BuiltInRegistries.BLOCK.get(rl);
+        BlockState state = block.defaultBlockState();
+        if (!propsPart.isEmpty()) {
+            StateDefinition<Block, BlockState> def = block.getStateDefinition();
+            for (String pair : propsPart.split(",")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0 || eq >= pair.length() - 1) continue;
+                String key = pair.substring(0, eq).trim();
+                String val = pair.substring(eq + 1).trim();
+                Property<?> prop = def.getProperty(key);
+                if (prop != null) {
+                    state = applyPropertyValue(state, prop, val);
+                }
+            }
+        }
+        return state;
+    }
+
+    private static <T extends Comparable<T>> BlockState applyPropertyValue(BlockState state, Property<T> prop, String val) {
+        Optional<T> parsed = prop.getValue(val);
+        return parsed.map(t -> state.setValue(prop, t)).orElse(state);
+    }
+
+    @Nullable
+    private static BlockState parseLitematicPaletteEntry(CompoundTag entry) {
+        String name = entry.getString("Name");
+        if (name.isEmpty()) return Blocks.AIR.defaultBlockState();
+        String mappedName = CROSS_VERSION_RENAMES.getOrDefault(name, name);
+        ResourceLocation rl = ResourceLocation.tryParse(mappedName);
+        if (rl == null || !BuiltInRegistries.BLOCK.containsKey(rl)) {
+            return null; // Missing/unsupported block!
+        }
+
+        CompoundTag workingEntry = entry;
+        if (!mappedName.equals(name)) {
+            workingEntry = entry.copy();
+            workingEntry.putString("Name", mappedName);
+        }
+        try {
+            BlockState st = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), workingEntry);
             if (st != null) return st;
         } catch (Throwable ignored) {}
 
-        // Fallback string parser if NbtUtils lookup fails
-        String name = entry.getString("Name");
-        if (name.isEmpty()) return Blocks.AIR.defaultBlockState();
-        StringBuilder sb = new StringBuilder(name);
+        StringBuilder sb = new StringBuilder(mappedName);
         if (entry.contains("Properties", Tag.TAG_COMPOUND)) {
             CompoundTag props = entry.getCompound("Properties");
             if (!props.isEmpty()) {
@@ -361,11 +456,7 @@ public final class SchemCodec {
                 sb.append(']');
             }
         }
-        try {
-            return SculptPattern.parseSingleBlockState(sb.toString());
-        } catch (Throwable ignored) {
-            return Blocks.AIR.defaultBlockState();
-        }
+        return parseBlockSpecLenient(sb.toString());
     }
 
     private static SculptClipboard readSponge(CompoundTag root) throws IOException {
@@ -408,13 +499,17 @@ public final class SchemCodec {
             if (id > maxIdx) maxIdx = id;
         }
         BlockState[] paletteArr = new BlockState[maxIdx + 1];
+        String[] missingIds = new String[maxIdx + 1];
         for (String key : paletteTag.getAllKeys()) {
             int id = paletteTag.getInt(key);
             if (id >= 0 && id < paletteArr.length) {
-                try {
-                    paletteArr[id] = SculptPattern.parseSingleBlockState(key);
-                } catch (Exception ignored) {
+                BlockState parsed = parseBlockSpecLenient(key);
+                if (parsed != null) {
+                    paletteArr[id] = parsed;
+                } else {
                     paletteArr[id] = Blocks.AIR.defaultBlockState();
+                    String baseId = extractBaseBlockId(key);
+                    if (!baseId.isEmpty()) missingIds[id] = baseId;
                 }
             }
         }
@@ -439,7 +534,11 @@ public final class SchemCodec {
                 int rem = cell % (width * length);
                 int z = rem / width;
                 int x = rem % width;
-                cb.setBlock(x, y, z, paletteArr[value]);
+                if (missingIds[value] != null) {
+                    cb.recordMissingBlock(missingIds[value], x, y, z);
+                } else {
+                    cb.setBlock(x, y, z, paletteArr[value]);
+                }
             }
             cell++;
         }

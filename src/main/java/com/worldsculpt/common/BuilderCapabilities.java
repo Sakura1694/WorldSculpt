@@ -24,6 +24,7 @@ public final class BuilderCapabilities {
     public boolean bulldozer = false;        // 9. 推土机
     public boolean bulldozerSameBlockOnly = false; // 推土机仅拆同材质
     public boolean fluidInteract = false;    // 10. 流体交互（单格破坏/放置水与岩浆）
+    public boolean fullHitbox = false;       // 11. 满盒（临时将玻璃板/栅栏/火把等非完整装饰方块视为完整1x1x1碰撞选框）
     public float flightSpeedMult = 1.0f;     // 0.5 .. 4.0
 
     // Symmetry & Array manual building
@@ -60,6 +61,7 @@ public final class BuilderCapabilities {
         t.putBoolean("bulldozer", bulldozer);
         t.putBoolean("bdSameOnly", bulldozerSameBlockOnly);
         t.putBoolean("fluidInt", fluidInteract);
+        t.putBoolean("fullHitbox", fullHitbox);
         t.putFloat("flySpd", flightSpeedMult);
 
         t.putBoolean("symOn", symmetryEnabled);
@@ -91,6 +93,7 @@ public final class BuilderCapabilities {
         bulldozer = t.getBoolean("bulldozer");
         bulldozerSameBlockOnly = t.getBoolean("bdSameOnly");
         fluidInteract = t.getBoolean("fluidInt");
+        fullHitbox = t.getBoolean("fullHitbox");
         flightSpeedMult = Math.max(0.5f, Math.min(4.0f, t.contains("flySpd") ? t.getFloat("flySpd") : 1.0f));
 
         symmetryEnabled = t.getBoolean("symOn");
