@@ -61,5 +61,18 @@ public final class DisplayStepTest {
             System.out.println(java.util.Arrays.toString(test)+" -> "+v);
             if (Math.abs(v.x-test[4])>1e-5 || Math.abs(v.y-test[5])>1e-5) throw new AssertionError(v);
         }
+        // Probe outside the old half-block cube. One sweep crosses the blade and one crosses empty space.
+        var sword = WorldSculptV3Test.sword();
+        idx.replace(3,sword);
+        var tip = sword.stream().max(java.util.Comparator.comparingDouble(b->b.maxY)).orElseThrow().getCenter();
+        player.grounded = false;
+        for (int side : new int[]{1,-1}) {
+            double x = tip.x*side;
+            player.setBoundingBox(new AABB(x-.01,tip.y-.01,-.42,x+.01,tip.y+.01,-.40));
+            var movement = (Vec3)collide.invoke(player,new Vec3(0,0,.8));
+            double expected = side>0 ? .4-1.0/32 : .8;
+            if (Math.abs(movement.z-expected)>1e-5) throw new AssertionError("sword sweep: "+movement);
+            System.out.println((side>0 ? "Sword blade" : "Sword gap")+" sweep: "+movement.z);
+        }
     }
 }

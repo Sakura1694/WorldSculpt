@@ -5,7 +5,6 @@ import com.worldsculpt.common.BuilderCapabilities;
 import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.S2CDisplayStatePacket;
 import com.worldsculpt.network.SculptNetwork;
-import net.minecraft.ChatFormatting;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -15,9 +14,7 @@ import net.minecraft.nbt.FloatTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
-import net.minecraft.network.chat.TextColor;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -372,7 +369,15 @@ public final class ServerStandaloneHandler {
                 }
                 case "spawn_item" -> {
                     ItemStack held = player.getMainHandItem();
-                    ItemStack toShow = held.isEmpty() ? new ItemStack(Blocks.DIAMOND_BLOCK) : held.copyWithCount(1);
+                    if (tag.contains("itemId")) {
+                        var key = net.minecraft.resources.ResourceLocation.tryParse(tag.getString("itemId"));
+                        held = key == null ? ItemStack.EMPTY : net.minecraft.core.registries.BuiltInRegistries.ITEM.get(key).getDefaultInstance();
+                    }
+                    if (held.isEmpty() || !held.isItemEnabled(level.enabledFeatures())) {
+                        ServerEvents.syncPlayerState(player,"请先手持物品，或从物品列表选择",true);
+                        return;
+                    }
+                    ItemStack toShow = held.copyWithCount(1);
                     Display.ItemDisplay entity = new Display.ItemDisplay(EntityType.ITEM_DISPLAY, level);
                     Vec3 pos = computeSpawnPos(player, tag);
                     entity.setPos(pos.x, pos.y, pos.z);
@@ -383,13 +388,18 @@ public final class ServerStandaloneHandler {
                     nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
                     nbt.putInt("interpolation_duration", 2);
                     entity.load(nbt);
+                    DisplayStudio.sampleItem(entity.getPersistentData(),toShow,tag);
                     level.addFreshEntity(entity);
 
                     List<SculptHistory.EntityChange> ec = List.of(
                             new SculptHistory.EntityChange(entity.getUUID(), null, DisplayCollisionUtil.captureFullNbt(entity)));
                     SculptHistory.pushEntityChanges(player, level, "创建物品展示实体", List.of(), ec);
                     SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[]{entity.getId()}));
-                    ServerEvents.syncPlayerState(player, "已创建并自动选中物品展示实体", false);
+                    int n = entity.getPersistentData().getList("ws_item_boxes",9).size();
+                    String shape = n>1 ? "轮廓 "+n+" 段" : n==1 ? "模型包围盒" :
+                            toShow.getItem() instanceof net.minecraft.world.item.SwordItem ? "近似剑形" :
+                            toShow.getItem() instanceof net.minecraft.world.item.BlockItem ? "方块形状" : "通用碰撞框";
+                    ServerEvents.syncPlayerState(player, "已选中 "+toShow.getHoverName().getString()+" · "+shape+" · 点开碰撞启用", false);
                 }
                 case "spawn_text" -> {
                     String text = tag.getString("text");
@@ -477,6 +487,8 @@ public final class ServerStandaloneHandler {
                     double ty = tag.getDouble("y");
                     double tz = tag.getDouble("z");
                     float rotYDeg = tag.getFloat("rotYDeg");
+                    float factor = tag.contains("pasteScale") ? tag.getFloat("pasteScale") : 1;
+                    if (!Float.isFinite(factor) || factor < .1f || factor > 16) return;
                     boolean flipX = tag.getBoolean("flipX");
                     boolean flipZ = tag.getBoolean("flipZ");
                     boolean doCut = tag.getBoolean("isCut") && cb.isCut;
@@ -490,14 +502,14 @@ public final class ServerStandaloneHandler {
 
                     Map<UUID,UUID> copiedGroups=new java.util.HashMap<>();
                     for (CopiedDisplay cd : cb.entries) {
-                        double rx = cd.relX();
-                        double rz = cd.relZ();
+                        double rx = cd.relX()*factor;
+                        double rz = cd.relZ()*factor;
                         if (flipX) rx = -rx;
                         if (flipZ) rz = -rz;
                         double nx = rx * cos - rz * sin;
                         double nz = rx * sin + rz * cos;
                         double wx = tx + nx;
-                        double wy = ty + cd.relY();
+                        double wy = ty + cd.relY()*factor;
                         double wz = tz + nz;
 
                         if (doCut) {
@@ -506,8 +518,9 @@ public final class ServerStandaloneHandler {
                                 CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
                                 DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
                                 disp.teleportTo(wx, wy, wz);
-                                if (Math.abs(rotYDeg) > 0.01f) {
-                                    modifyDisplayTransform(disp, 0, 0, 0, 0, -rotYDeg, 0);
+                                if (Math.abs(rotYDeg) > 0.01f || factor != 1) {
+                                    float[] size = readScale(disp);
+                                    modifyDisplayTransform(disp, size[0]*(factor-1), size[1]*(factor-1), size[2]*(factor-1), 0, -rotYDeg, 0);
                                 }
                                 DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
                                 entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
@@ -529,8 +542,9 @@ public final class ServerStandaloneHandler {
                             Entity created = EntityType.loadEntityRecursive(cloneNbt, level, e -> e);
                             if (created instanceof Display disp) {
                                 disp.setPos(wx, wy, wz);
-                                if (Math.abs(rotYDeg) > 0.01f) {
-                                    modifyDisplayTransform(disp, 0, 0, 0, 0, -rotYDeg, 0);
+                                if (Math.abs(rotYDeg) > 0.01f || factor != 1) {
+                                    float[] size = readScale(disp);
+                                    modifyDisplayTransform(disp, size[0]*(factor-1), size[1]*(factor-1), size[2]*(factor-1), 0, -rotYDeg, 0);
                                 }
                                 level.addFreshEntity(disp);
                                 DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
@@ -802,7 +816,9 @@ public final class ServerStandaloneHandler {
                         CompoundTag nbt = new CompoundTag();
                         disp.saveWithoutId(nbt);
                         nbt.put("item", toShow.save(new CompoundTag()));
+                        nbt.putString("item_display","fixed");
                         disp.load(nbt);
+                        DisplayStudio.sampleItem(disp.getPersistentData(),toShow,tag);
                         disp.getPersistentData().remove("ws_boxes");
                         DisplayCollisionUtil.refresh(disp);
                         entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
@@ -819,6 +835,7 @@ public final class ServerStandaloneHandler {
                         newNbt.put("item", toShow.save(new CompoundTag()));
                         newNbt.putString("item_display", "fixed");
                         replacement.load(newNbt);
+                        DisplayStudio.sampleItem(replacement.getPersistentData(),toShow,tag);
                         if (DisplayCollisionUtil.hasCollision(disp)) {
                             DisplayCollisionUtil.setCollisionEnabled(replacement, true);
                         }
@@ -840,9 +857,8 @@ public final class ServerStandaloneHandler {
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
                     if (enable && disp instanceof Display.ItemDisplay && tag.contains("contours")) {
-                        var boxes=DisplayStudio.validate(tag.getCompound("contours").getList(String.valueOf(disp.getId()),9));
-                        if (!boxes.isEmpty() && !disp.getPersistentData().contains("ws_boxes"))
-                            disp.getPersistentData().put("ws_boxes",boxes);
+                        var boxes=DisplayStudio.validateItem(tag.getCompound("contours").getList(String.valueOf(disp.getId()),9));
+                        if (!boxes.isEmpty()) disp.getPersistentData().put("ws_item_boxes",boxes);
                     }
                     if (enable && disp instanceof Display.BlockDisplay && !disp.getPersistentData().contains("ws_use")) {
                         var block=DisplayStudio.read(disp).getBlock();
@@ -1126,7 +1142,8 @@ public final class ServerStandaloneHandler {
             }
         }
         if (comp == null) {
-            comp = parseFormattedText(rawText, defaultColor, bold, italic);
+            comp = com.worldsculpt.common.DisplayFormatting.parse(rawText,
+                    Style.EMPTY.withColor(defaultColor).withBold(bold).withItalic(italic));
         }
         nbt.putString("text", Component.Serializer.toJson(comp));
         nbt.putBoolean("shadow", shadow);
@@ -1151,86 +1168,5 @@ public final class ServerStandaloneHandler {
             };
             nbt.putInt("background", bgArgb);
         }
-    }
-
-    private static Component parseFormattedText(String raw, int defaultRgb, boolean defaultBold, boolean defaultItalic) {
-        Style baseStyle = Style.EMPTY
-                .withColor(TextColor.fromRgb(defaultRgb & 0xFFFFFF))
-                .withBold(defaultBold)
-                .withItalic(defaultItalic);
-        if (raw == null || raw.isEmpty()) {
-            return Component.literal("").withStyle(baseStyle);
-        }
-        raw = raw.replace("\\n", "\n");
-        MutableComponent root = Component.empty();
-        Style cur = baseStyle;
-        StringBuilder buf = new StringBuilder();
-        int len = raw.length();
-        for (int i = 0; i < len; i++) {
-            char c = raw.charAt(i);
-            if ((c == '&' || c == '§') && i + 1 < len) {
-                char next = raw.charAt(i + 1);
-                // Font tag: &{uniform} / &{alt} / &{illageralt} / &{default}
-                if (next == '{') {
-                    int endBrace = raw.indexOf('}', i + 2);
-                    if (endBrace > i + 2) {
-                        String fontId = raw.substring(i + 2, endBrace).trim();
-                        if (!fontId.contains(":")) fontId = "minecraft:" + fontId;
-                        ResourceLocation rl = ResourceLocation.tryParse(fontId);
-                        if (rl != null) {
-                            if (!buf.isEmpty()) {
-                                root.append(Component.literal(buf.toString()).withStyle(cur));
-                                buf.setLength(0);
-                            }
-                            cur = cur.withFont(rl);
-                            i = endBrace;
-                            continue;
-                        }
-                    }
-                }
-                if (next == '#' && i + 7 < len) {
-                    String hex = raw.substring(i + 2, i + 8);
-                    try {
-                        int rgb = Integer.parseInt(hex, 16);
-                        if (!buf.isEmpty()) {
-                            root.append(Component.literal(buf.toString()).withStyle(cur));
-                            buf.setLength(0);
-                        }
-                        cur = cur.withColor(TextColor.fromRgb(rgb & 0xFFFFFF));
-                        i += 7;
-                        continue;
-                    } catch (NumberFormatException ignored) {}
-                }
-                ChatFormatting cf = ChatFormatting.getByCode(Character.toLowerCase(next));
-                if (cf != null) {
-                    if (!buf.isEmpty()) {
-                        root.append(Component.literal(buf.toString()).withStyle(cur));
-                        buf.setLength(0);
-                    }
-                    if (cf == ChatFormatting.RESET) {
-                        cur = baseStyle;
-                    } else if (cf == ChatFormatting.BOLD) {
-                        cur = cur.withBold(true);
-                    } else if (cf == ChatFormatting.ITALIC) {
-                        cur = cur.withItalic(true);
-                    } else if (cf == ChatFormatting.UNDERLINE) {
-                        cur = cur.withUnderlined(true);
-                    } else if (cf == ChatFormatting.STRIKETHROUGH) {
-                        cur = cur.withStrikethrough(true);
-                    } else if (cf == ChatFormatting.OBFUSCATED) {
-                        cur = cur.withObfuscated(true);
-                    } else if (cf.isColor()) {
-                        cur = cur.withColor(cf);
-                    }
-                    i++;
-                    continue;
-                }
-            }
-            buf.append(c);
-        }
-        if (!buf.isEmpty()) {
-            root.append(Component.literal(buf.toString()).withStyle(cur));
-        }
-        return root;
     }
 }

@@ -90,7 +90,7 @@ public final class WorldPreviewRenderer {
                 || state.lightOverlayEnabled
                 || state.biomeOverlayEnabled
                 || state.nearestProjectionTarget != null
-                || (displayActive && (!state.collisionDisplayIds.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
+                || (displayActive && (!state.collisionBoxes.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
 
@@ -1020,8 +1020,8 @@ public final class WorldPreviewRenderer {
         // A. Live Crosshair Hover Highlight (bright pulsing lime-white box so player NEVER clicks air by mistake!)
         if (state.hoveredDisplayEntityId >= 0) {
             Entity he = mc.level.getEntity(state.hoveredDisplayEntityId);
-            if (he instanceof Display disp && !disp.isRemoved()) {
-                AABB box = ClientState.getDisplayVisualAABB(disp).inflate(0.03);
+            if (he instanceof Display disp && !disp.isRemoved() && !state.selectedDisplayIds.contains(disp.getId()))
+            for (AABB box : state.selectionBoxes(disp,0.03)) {
                 float pulse = 0.72f + 0.28f * (float) Math.sin(System.currentTimeMillis() * 0.008);
                 boolean alreadySelected = state.selectedDisplayIds.contains(disp.getId());
                 float r = alreadySelected ? 1.0f : 0.45f;
@@ -1039,20 +1039,21 @@ public final class WorldPreviewRenderer {
             for (Integer id : state.selectedDisplayIds) {
                 Entity e = mc.level.getEntity(id);
                 if (!(e instanceof Display disp) || disp.isRemoved()) continue;
-                AABB box = ClientState.getDisplayVisualAABB(disp);
+                boolean solid = state.collisionBoxes.containsKey(id);
+                float r = solid ? .35f : first ? 1f : .32f;
+                float g = solid ? .96f : first ? .90f : .95f;
+                float b = solid || !first ? 1f : .22f;
+                for (AABB box : state.selectionBoxes(disp,0)) {
+                    drawWireBox(ps,lines,box.minX,box.minY,box.minZ,box.maxX,box.maxY,box.maxZ,r,g,b,.98f);
+                    overlayBoxes.add(new OverlayBox((float)box.minX,(float)box.minY,(float)box.minZ,
+                            (float)box.maxX,(float)box.maxY,(float)box.maxZ,r,g,b,.08f));
+                }
                 if (first) {
-                    drawWireBox(ps, lines, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, 1.0f, 0.90f, 0.22f, 0.98f);
-                    overlayBoxes.add(new OverlayBox((float) box.minX, (float) box.minY, (float) box.minZ,
-                            (float) box.maxX, (float) box.maxY, (float) box.maxZ, 1.0f, 0.88f, 0.20f, 0.09f));
                     double x = disp.getX(), y = disp.getY(), z = disp.getZ();
                     drawLine(ps, lines, x, y, z, x + 1.6, y, z, 1.0f, 0.25f, 0.25f, 1.0f);
                     drawLine(ps, lines, x, y, z, x, y + 1.6, z, 0.25f, 1.0f, 0.35f, 1.0f);
                     drawLine(ps, lines, x, y, z, x, y, z + 1.6, 0.30f, 0.60f, 1.0f, 1.0f);
                     first = false;
-                } else {
-                    drawWireBox(ps, lines, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, 0.32f, 0.95f, 1.0f, 0.95f);
-                    overlayBoxes.add(new OverlayBox((float) box.minX, (float) box.minY, (float) box.minZ,
-                            (float) box.maxX, (float) box.maxY, (float) box.maxZ, 0.30f, 0.92f, 1.0f, 0.08f));
                 }
             }
         }
@@ -1074,23 +1075,24 @@ public final class WorldPreviewRenderer {
                     target.x + (-sin) * 2.2, target.y + 0.1, target.z + (-cos) * 2.2, 1.0f, 0.95f, 0.30f, 0.95f);
 
             for (S2CDisplayStatePacket.PreviewBox pb : state.displayPreviewBoxes) {
-                double rx = pb.relX(), rz = pb.relZ();
+                float factor = state.displayPreviewScale;
+                double rx = pb.relX()*factor, rz = pb.relZ()*factor;
                 if (state.displayPreviewFlipX) rx = -rx;
                 if (state.displayPreviewFlipZ) rz = -rz;
                 double nx = rx * cos - rz * sin;
                 double nz = rx * sin + rz * cos;
                 double wx = target.x + nx;
-                double wy = target.y + pb.relY();
+                double wy = target.y + pb.relY()*factor;
                 double wz = target.z + nz;
 
                 double x0, y0, z0, x1, y1, z1;
                 if (pb.entityKind() == 0) {
                     x0 = wx; y0 = wy; z0 = wz;
-                    x1 = wx + pb.sizeX(); y1 = wy + pb.sizeY(); z1 = wz + pb.sizeZ();
+                    x1 = wx + Math.max(.1,Math.min(16,pb.sizeX()*factor)); y1 = wy + Math.max(.1,Math.min(16,pb.sizeY()*factor)); z1 = wz + Math.max(.1,Math.min(16,pb.sizeZ()*factor));
                 } else {
-                    double hx = Math.max(0.35, pb.sizeX() * 0.5);
-                    double hy = Math.max(0.35, pb.sizeY() * 0.5);
-                    double hz = Math.max(0.35, pb.sizeZ() * 0.5);
+                    double hx = Math.max(0.35, Math.max(.1,Math.min(16,pb.sizeX()*factor)) * 0.5);
+                    double hy = Math.max(0.35, Math.max(.1,Math.min(16,pb.sizeY()*factor)) * 0.5);
+                    double hz = Math.max(0.35, Math.max(.1,Math.min(16,pb.sizeZ()*factor)) * 0.5);
                     x0 = wx - hx; y0 = wy - hy; z0 = wz - hz;
                     x1 = wx + hx; y1 = wy + hy; z1 = wz + hz;
                 }

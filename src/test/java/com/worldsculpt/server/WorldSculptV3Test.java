@@ -6,6 +6,7 @@ import net.minecraft.nbt.NbtUtils;
 import net.minecraft.world.phys.Vec3;
 import com.worldsculpt.common.DisplayIndex;
 import com.worldsculpt.network.S2CDisplayStatePacket;
+import com.worldsculpt.network.C2SActionPacket;
 import io.netty.buffer.Unpooled;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -23,10 +24,90 @@ public final class WorldSculptV3Test {
         if (!ok) throw new AssertionError(label);
     }
 
+    static List<AABB> sword() throws Exception {
+        var stack = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND_SWORD);
+        var nbt = new CompoundTag();
+        nbt.put("item",stack.save(new CompoundTag()));
+        nbt.putString("item_display","fixed");
+        var data = new CompoundTag();
+        var legacy = DisplayCollisionPhysics.build(nbt,data,Vec3.ZERO,0,0);
+        check(legacy.size()>8 && legacy.stream().allMatch(b->b.getZsize()<.1),"legacy sword fallback");
+        try (var stream = WorldSculptV3Test.class.getResourceAsStream("/assets/minecraft/textures/item/diamond_sword.png")) {
+            check(stream!=null,"missing Minecraft diamond sword texture");
+            var image = com.mojang.blaze3d.platform.NativeImage.read(stream);
+            var frames = new net.minecraft.client.resources.metadata.animation.FrameSize(image.getWidth(),image.getHeight());
+            try (var sprite = new net.minecraft.client.renderer.texture.SpriteContents(
+                    new net.minecraft.resources.ResourceLocation("minecraft","item/diamond_sword"),frames,image,
+                    net.minecraft.client.resources.metadata.animation.AnimationMetadataSection.EMPTY)) {
+                var fixed = new org.joml.Matrix4f().rotateY((float)Math.PI).rotateY((float)Math.PI);
+                var sampled = com.worldsculpt.client.ItemContours.flat(sprite,fixed);
+                var request = new CompoundTag();
+                request.putString("op","spawn_item");
+                request.putString("sampledItem","minecraft:diamond_sword");
+                request.put("itemBoxes",sampled);
+                var buf = new FriendlyByteBuf(Unpooled.buffer());
+                C2SActionPacket.encode(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,request),buf);
+                DisplayStudio.sampleItem(data,stack,C2SActionPacket.decode(buf).data);
+                check(data.contains("ws_item_boxes"),"matched item stores automatic outline");
+                var boxes = DisplayCollisionPhysics.build(nbt,data,Vec3.ZERO,0,0);
+                check(boxes.size()==sampled.size() && boxes.size()>8 && boxes.stream().allMatch(b->b.getZsize()<.07),"thin sword");
+                S2CDisplayStatePacket.encode(S2CDisplayStatePacket.snapshot(3,boxes,null,false),buf);
+                var received = S2CDisplayStatePacket.decode(buf).collision;
+                buf.release();
+                check(boxes.equals(received),"sword snapshot");
+                var idx = new DisplayIndex();
+                idx.replace(3,received);
+                int solid=0, clear=0, extra=0;
+                for (int y=0;y<16;y++) for (int x=0;x<16;x++) {
+                    var p = new Vec3((x+.5)/16-.5,.5-(y+.5)/16,0);
+                    boolean hit = !idx.append(List.of(),new AABB(p,p).inflate(.001)).isEmpty();
+                    if (!sprite.isTransparent(0,x,y)) {
+                        solid++;
+                        check(hit,"blade missed at "+x+","+y);
+                    } else if (!hit) clear++;
+                    else extra++;
+                }
+                check(clear>150 && solid>20 && extra==0,"empty space around blade");
+                System.out.println("Diamond sword: "+boxes.size()+" spans, "+solid+" opaque pixels hit, "+clear+" clear, "+extra+" extra");
+                data.put("ws_boxes",new ListTag());
+                data.getList("ws_boxes",9).add(com.worldsculpt.common.ItemOutline.box(0,0,0,1,1,1));
+                check(DisplayCollisionPhysics.build(nbt,data,Vec3.ZERO,0,0).size()==1,"manual overrides sampling");
+                DisplayStudio.sampleItem(data,new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.APPLE),request);
+                check(!data.contains("ws_item_boxes"),"stale item discarded");
+                return received;
+            }
+        }
+    }
+
+    static void draft() {
+        var draft = new com.worldsculpt.client.RichTextDraft();
+        draft.edit("青山绿水");
+        draft.apply(2,1,s->s.withColor(0xff0000));
+        draft.toggle(1,2,0);
+        draft.edit("看青山绿水");
+        var result = draft.preview();
+        var styles = new ArrayList<net.minecraft.network.chat.Style>();
+        result.visit((style,str)->{
+            for (int i=0;i<str.length();i++) styles.add(style);
+            return Optional.empty();
+        },net.minecraft.network.chat.Style.EMPTY);
+        check(styles.get(2).isBold() && styles.get(2).getColor().getValue()==0xff0000 && !styles.get(1).isBold(),"single character");
+        draft.load(result);
+        draft.gradient(0,0,true,0);
+        check(draft.preview().getString().equals("看青山绿水"),"rich text roundtrip");
+        draft.edit("&a石\\n&l木");
+        check(draft.preview().getString().equals("石\n木"),"legacy formatting codes");
+    }
+
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
 
+        check(com.worldsculpt.client.ItemContours.fixed("fixed")
+                && com.worldsculpt.client.ItemContours.fixed("minecraft:fixed")
+                && !com.worldsculpt.client.ItemContours.fixed("gui"),"fixed display names");
+        sword();
+        draft();
         var index=new DisplayIndex();
         var wide=new AABB(-32,0,-4,40,2,5);
         var edge=new AABB(38,1,0,42,4,2);

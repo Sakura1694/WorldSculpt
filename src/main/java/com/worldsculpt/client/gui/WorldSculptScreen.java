@@ -72,7 +72,7 @@ public class WorldSculptScreen extends Screen {
     private int activeTab; // 0=选区, 1=替换, 2=蓝图, 3=几何, 4=阵列, 5=笔刷, 6=建造
     private boolean showHistoryPopup = false;
     private boolean peekHidden = false;
-    private int displaySubMode = 0; // 0=基础编辑, 1=等距排列与模板库
+    private int headerHeight;
     private int dispArrCopies = 5;
     private double dispArrDx = 1.0, dispArrDy = 0.0, dispArrDz = 0.0;
     private String entTemplateNameInput = "";
@@ -103,24 +103,29 @@ public class WorldSculptScreen extends Screen {
         subMenuBars.add(new SubMenuBar(level, stripY, stripH, activeX, activeW));
     }
 
-    private static String wrapTip(String s) {
-        StringBuilder out=new StringBuilder();
-        int n=0;
-        for (int i=0;i<s.length();) {
-            int c=s.codePointAt(i);
-            i+=Character.charCount(c);
-            if (c=='§' && i<s.length()) { out.append('§').append(s.charAt(i++)); continue; }
-            if (c=='\n') n=0;
-            else { if (n==22) { out.append('\n'); n=0; } n++; }
-            out.appendCodePoint(c);
+    // Allocate spare width proportionally, without leaving a void when either rail folds.
+    private static final class ToolRow {
+        private final int x, available, total;
+        private int used, count, width;
+
+        ToolRow(int x, int available, int... minimum) {
+            this.x = x;
+            this.available = available - (minimum.length - 1) * 2;
+            this.total = java.util.Arrays.stream(minimum).sum();
         }
-        return out.toString();
+
+        int next(int weight) {
+            int start = used * available / total;
+            used += weight;
+            width = used * available / total - start;
+            return x + start + 2 * count++;
+        }
     }
 
     private Button addTipBtn(int x, int y, int w, int h, String label, String tip, Button.OnPress onPress) {
         Button.Builder b = Button.builder(Component.literal(label), onPress).bounds(x, y, w, h);
         if (tip != null && !tip.isEmpty()) {
-            b.tooltip(Tooltip.create(Component.literal(wrapTip(tip))));
+            b.tooltip(Tooltip.create(Component.literal(tip)));
         }
         return addRenderableWidget(b.build());
     }
@@ -135,8 +140,8 @@ public class WorldSculptScreen extends Screen {
         UiAlphaSlider(int x, int y, int w, int h, float initialAlpha) {
             super(x, y, w, h, Component.empty(), Math.max(0.0, Math.min(1.0, initialAlpha)));
             updateMessage();
-            setTooltip(Tooltip.create(Component.literal(wrapTip(
-                    "拖动调节整个界面（面板 + 所有按钮 + 右侧物品底色）的透明度 (0% ~ 100%)\n拉到 0% 时底色与按钮全透明，仅保留文字与细框，彻底不挡视野"))));
+            setTooltip(Tooltip.create(Component.literal(
+                    "拖动调节整个界面（面板 + 所有按钮 + 右侧物品底色）的透明度 (0% ~ 100%)\n拉到 0% 时底色与按钮全透明，仅保留文字与细框，彻底不挡视野")));
         }
 
         @Override
@@ -326,32 +331,35 @@ public class WorldSculptScreen extends Screen {
         RAIL_W = cfg.leftRailCollapsed ? 0 : 66;
         hidePicker = cfg.rightCollapsed;
         PANEL_W = RAIL_W + CENTER_W + (hidePicker ? 12 : RIGHT_W+18);
-        scaleUI = Math.min(1f,Math.min(width/(PANEL_W+8f),height/(PANEL_H+44f)));
+        headerHeight = hidePicker ? 37 : 18;
+        scaleUI = Math.min(1f,Math.min(width/(PANEL_W+8f),height/(PANEL_H+headerHeight+8f)));
         left = ((int)(width/scaleUI)-PANEL_W)/2;
-        top = ((int)(height/scaleUI)-PANEL_H+36)/2;
+        top = ((int)(height/scaleUI)-PANEL_H+headerHeight)/2;
         centerX=left+RAIL_W+6;
         rightX=centerX+CENTER_W+8;
-        int hdrY=top-15;
-        int hx=left+4;
-        int second=top+4;
-        int right=left+PANEL_W;
-        if (cfg.leftRailCollapsed) addTipBtn(hx+193,hdrY,38,16,"能力","展开快捷能力栏",b->{
-            cfg.leftRailCollapsed=false; PaletteStorage.save(); rebuildWidgetsForTab();
+        int hx=left+4, right=left+PANEL_W, title=top-headerHeight+3;
+        int hdrY=hidePicker ? top-14 : top+5, second=top+5;
+        addTipBtn(hx,title,60,16,cfg.leftRailCollapsed?"操作优化":"◀ 收起","展开或收起左侧操作优化",b->{
+            cfg.leftRailCollapsed=!cfg.leftRailCollapsed; PaletteStorage.save(); rebuildWidgetsForTab();
         });
-        addTipBtn(right-67,second,63,16,hidePicker?"展开选块器":"收起选块器","显示或隐藏右侧画材",b->{
+        addTipBtn(right-79,title,57,16,hidePicker?"展开选块器":"收起选块器","显示或隐藏右侧画材",b->{
             cfg.rightCollapsed=!cfg.rightCollapsed; PaletteStorage.save(); rebuildWidgetsForTab();
         });
+        int available = PANEL_W - 8;
+        ToolRow view = new ToolRow(hx,hidePicker ? available : available/2-3,26,26,26,53,53);
+        ToolRow actions = new ToolRow(hidePicker ? hx : hx+available/2+3,
+                hidePicker ? available : available-available/2-3,19,19,28,27,27,44,27);
         GameType curGm = Minecraft.getInstance().gameMode != null ? Minecraft.getInstance().gameMode.getPlayerMode() : null;
-        addTipBtn(hx, hdrY, 24, 16, curGm == GameType.SURVIVAL ? "§a生存" : "生存",
+        addTipBtn(view.next(26), hdrY, view.width, 16, curGm == GameType.SURVIVAL ? "§a生存" : "生存",
                 "切换为生存模式（需 OP 权限）\n适合实测生存投影建造与贷款功能", b -> sendGamemode(0));
-        addTipBtn(hx+29, hdrY, 24, 16, curGm == GameType.CREATIVE ? "§a创造" : "创造",
+        addTipBtn(view.next(26), hdrY, view.width, 16, curGm == GameType.CREATIVE ? "§a创造" : "创造",
                 "切换为创造模式（需 OP 权限）\n适合大面积雕刻、蓝图粘贴与几何建模", b -> sendGamemode(1));
-        addTipBtn(hx+58, hdrY, 24, 16, curGm == GameType.SPECTATOR ? "§a旁观" : "旁观",
+        addTipBtn(view.next(26), hdrY, view.width, 16, curGm == GameType.SPECTATOR ? "§a旁观" : "旁观",
                 "切换为旁观模式（需 OP 权限）\n适合穿墙检查建筑内部结构与隐蔽空间", b -> sendGamemode(3));
 
         String[] prevLabels = {"预:纹+框", "预:真纹", "预:仅框", "预:关"};
         int pq = Math.floorMod(cfg.previewQuality, 4);
-        addTipBtn(hx+87, hdrY, 48, 16, "§b" + prevLabels[pq],
+        addTipBtn(view.next(53), hdrY, view.width, 16, "§b" + prevLabels[pq],
                 "切换 3D 预览渲染模式：\n• 纹+框：GPU 真实纹理 + 线框外框\n• 真纹：仅真实纹理\n• 仅框：最轻量的线框模式\n• 关：临时隐藏所有 3D 预览", b -> {
             cfg.previewQuality = (cfg.previewQuality + 1) % 4;
             PaletteStorage.save();
@@ -361,41 +369,41 @@ public class WorldSculptScreen extends Screen {
             rebuildWidgetsForTab();
         });
 
-        addRenderableWidget(new UiAlphaSlider(hx+136, hdrY, 48, 16, cfg.uiAlpha));
+        addRenderableWidget(new UiAlphaSlider(view.next(53), hdrY, view.width, 16, cfg.uiAlpha));
 
-        addTipBtn(hx, second, 17, 16, "昼", "一键设为白天（需 OP 权限）", b -> sendWorldCtrl("day"));
-        addTipBtn(hx+18, second, 17, 16, "晴", "一键设为晴朗天气（需 OP 权限）", b -> sendWorldCtrl("clear"));
+        addTipBtn(actions.next(19), second, actions.width, 16, "昼", "一键设为白天（需 OP 权限）", b -> sendWorldCtrl("day"));
+        addTipBtn(actions.next(19), second, actions.width, 16, "晴", "一键设为晴朗天气（需 OP 权限）", b -> sendWorldCtrl("clear"));
 
-        addTipBtn(hx+36, second, 28, 16, "§eHUD",
+        addTipBtn(actions.next(28), second, actions.width, 16, "§eHUD",
                 "自定义左上角 HUD 浮窗的位置、缩放比例与透明度", b ->
                 Minecraft.getInstance().setScreen(new HudEditorScreen(this)));
 
-        addTipBtn(hx+66, second, 26, 16, "撤销",
-                "撤销上一步建筑操作（最高支持 200 万格完整回退）\n快捷键: " + SculptKeybinds.shortNameOr(SculptKeybinds.UNDO, "Ctrl+Z"), b ->
+        addTipBtn(actions.next(27), second, actions.width, 16, "撤销",
+                "撤销上一步建筑操作，最多 200 万格\n快捷键: " + SculptKeybinds.shortNameOr(SculptKeybinds.UNDO, "Ctrl+Z"), b ->
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.UNDO)));
-        addTipBtn(hx+94, second, 26, 16, "重做",
+        addTipBtn(actions.next(27), second, actions.width, 16, "重做",
                 "重做刚才撤销的建筑操作\n快捷键: " + SculptKeybinds.shortNameOr(SculptKeybinds.REDO, "Ctrl+Y"), b ->
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REDO)));
-        addTipBtn(hx+122, second, 31, 16, "清选区",
+        addTipBtn(actions.next(44), second, actions.width, 16, "清空选区",
                 "清空当前选区 / 退出实体选中或粘贴框\n快捷键: Ctrl+D", b -> {
             state.clearSelectedDisplays();
             state.dismissDisplayPreview(false);
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.DESELECT));
         });
-        addTipBtn(hx+155, second, 32, 16, "退模式",
-                "退出选区/笔刷/几何/蓝图预览模式，回到常规建造手感", b -> {
+        addTipBtn(actions.next(27), second, actions.width, 16, "退出",
+                "退出当前工具，恢复常规建造", b -> {
             state.toolMode = ClientState.ToolMode.NORMAL;
             state.dismissDisplayPreview(false);
             state.showToast("已回到常规建造模式", false);
             onClose();
         });
-        addTipBtn(PANEL_W<310?right-58:right-72, PANEL_W<310?top-33:hdrY, 50, 16, cfg.peekToggleMode ? "§b隐:切换" : "§b隐:按住",
-                "切换「临时隐藏界面」快捷键的触发方式：\n• 按住：按住快捷键隐藏，松开自动恢复\n• 切换：按一次隐藏，再按一次恢复\n当前快捷键可在控制设置修改（默认 Left Alt）", b -> {
+        addTipBtn(right-159, title, 78, 16, cfg.peekToggleMode ? "§b隐藏界面：切换" : "§b隐藏界面：按住",
+                "切换「临时隐藏界面」快捷键的触发方式：\n• 按住：按住快捷键隐藏，松开自动恢复\n• 切换：按一次隐藏，再按一次恢复\n当前快捷键 " + SculptKeybinds.shortNameOr(SculptKeybinds.PEEK_HIDE_UI, "未绑定"), b -> {
             cfg.peekToggleMode = !cfg.peekToggleMode;
             PaletteStorage.save();
             rebuildWidgetsForTab();
         });
-        addTipBtn(right-18, hdrY, 14, 16, "×", "关闭塑界工坊面板", b -> onClose());
+        addTipBtn(right-20, title, 16, 16, "×", "关闭塑界工坊面板", b -> onClose());
 
         // === FAR-LEFT AXIOM-STYLE 9 CAPABILITY RAIL ===
         if (RAIL_W>0) buildLeftCapabilityRail(state);
@@ -409,7 +417,7 @@ public class WorldSculptScreen extends Screen {
                 "【几何】参数化3D立体几何、圆环、面推拉，以及新增的「多点样条/截面放样」与「自然生态树石」",
                 "【阵列】Axiom 同款环形螺旋阵列（支持自旋与上下翻转）以及 3D 扭转/锥化/弯曲/错切/任意角旋转变形器",
                 "【笔刷】12 种地形笔刷 + 破碎裂纹工具，以及新增的「智能遮罩 / 高度渐变 / 一键注水抽水 / 刷怪光照检测」",
-                "【建造】3D 对称建造与飞行速度、展示实体工坊（碰撞箱/等距排列/.wsent 模板库）以及混色色板库"
+                "【建造】3D 对称建造与飞行速度、实体工坊（碰撞箱/等距排列/.wsent 模板库）以及混色色板库"
         };
         int tabW = 33;
         for (int i = 0; i < tabNames.length; i++) {
@@ -440,18 +448,8 @@ public class WorldSculptScreen extends Screen {
     private void buildLeftCapabilityRail(ClientState s) {
         int rx = left + 4;
         int ry = top + 27;
-        boolean collapsed = PaletteStorage.get().leftRailCollapsed;
-
-        // Top fold/expand toggle button
-        addRailToggle(rx, ry, "◀ 收起", !collapsed,
-                collapsed ? "展开左侧快捷能力栏（13 项建造辅助开关）" : "收起左侧快捷能力栏，让界面更清爽", () -> {
-            PaletteStorage.get().leftRailCollapsed = !PaletteStorage.get().leftRailCollapsed;
-            PaletteStorage.save();
-        });
-        if (collapsed) return;
-
-        int listTop = ry + 19;
-        int step = 18;
+        int listTop = ry;
+        int step = 19;
         String noclipK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_NOCLIP);
         String repK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_REPLACE);
         String attrK = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
@@ -2111,7 +2109,7 @@ public class WorldSculptScreen extends Screen {
     // ==================== TAB 6: 3D SYMMETRY, DISPLAY ENTITIES & PALETTES ====================
 
     private void buildBuilderStudioTab(int lx, int ly, ClientState state) {
-        String[] subTabs = {"对称与速度", "展示实体工坊", "色板库"};
+        String[] subTabs = {"对称与速度", "实体工坊", "色板库"};
         int activeSub = Math.floorMod(state.lastBuildSubTab, 3);
         addSubMenuBar(2, ly, 17, lx + activeSub * 81, 78);
         for (int i = 0; i < 3; i++) {
@@ -2246,25 +2244,22 @@ public class WorldSculptScreen extends Screen {
         } else if (state.lastBuildSubTab == 1) {
             // Display Entity Studio v2.0.1: Basic Edit + Array/Templates + Rich Text + Explicit Edit Mode Toggle
             int l3y = ly + 21;
-            addSubMenuBar(3, l3y, 15, displaySubMode==0?lx:displaySubMode==2?lx+57:lx+112, 53);
-            addTipBtn(lx, l3y, 55, 15, displaySubMode == 0 ? "§e创建与文字" : "创建与文字",
+            addSubMenuBar(3, l3y, 15, state.displaySubMode==0?lx:state.displaySubMode==2?lx+57:lx+112, state.displaySubMode==1?37:53);
+            addTipBtn(lx, l3y, 55, 15, state.displaySubMode == 0 ? "§e创建与文字" : "创建与文字",
                     "生成方块/物品/悬浮文字实体，批量替换、碰撞箱、缩放旋转、复制移动与删除", b -> {
-                displaySubMode = 0; rebuildWidgetsForTab();
+                state.displaySubMode = 0; rebuildWidgetsForTab();
             });
-            addTipBtn(lx+57,l3y,53,15,displaySubMode==2?"§e变换与碰撞":"变换与碰撞","编组、缩放、移动和自定义碰撞",b->{
-                displaySubMode=2; rebuildWidgetsForTab();
+            addTipBtn(lx+57,l3y,53,15,state.displaySubMode==2?"§e变换与碰撞":"变换与碰撞","编组、缩放、移动和自定义碰撞",b->{
+                state.displaySubMode=2; rebuildWidgetsForTab();
             });
-            addTipBtn(lx+112, l3y, 37, 15, displaySubMode == 1 ? "§e模板库" : "模板库",
+            addTipBtn(lx+112, l3y, 37, 15, state.displaySubMode == 1 ? "§e模板库" : "模板库",
                     "将选中实体沿视角等距排列，以及保存/一键复用 .wsent 复合装饰实体模板（吊灯/雕像/门匾等）！", b -> {
-                displaySubMode = 1;
+                state.displaySubMode = 1;
                 CompoundTag lt = new CompoundTag(); lt.putString("op", "list");
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.ENTITY_TEMPLATE_OP, lt));
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 151, l3y, 36, 15, "§d★逐字",
-                    "打开「逐字富文本编辑器」：\n可单独编辑每个字的 RGB 颜色、彩虹渐变、粗斜体/下划线/删除线，以及不同 Minecraft 字体！", b ->
-                    Minecraft.getInstance().setScreen(new RichTextEditorScreen(this)));
-            addTipBtn(lx + 189, l3y, 51, 15, state.displayEditMode ? "§a●编辑:开" : "§7○编辑:关",
+            addTipBtn(lx + 152, l3y, 88, 15, state.displayEditMode ? "§a实体编辑：开" : "§7实体编辑：关",
                     "显式控制「实体编辑模式」：\n开启后游戏内准星瞄准展示实体才显示绿框与快捷提示；关闭后自动清除选中与预览，恢复日常纯净视野！", b -> {
                 state.displayEditMode = !state.displayEditMode;
                 if (!state.displayEditMode) {
@@ -2277,7 +2272,7 @@ public class WorldSculptScreen extends Screen {
                 rebuildWidgetsForTab();
             });
 
-            if (displaySubMode == 1) {
+            if (state.displaySubMode == 1) {
                 int ay = ly + 42;
                 // Section A: Linear Array along look direction
                 addNumericStepper(lx, ay, "等距排列份数", dispArrCopies, 1, 32, v -> dispArrCopies = v, 1);
@@ -2392,91 +2387,9 @@ public class WorldSculptScreen extends Screen {
 
             // Creation and text controls
             int dy = ly + 40;
-            if (displaySubMode==0) {
-            // Row 1: Spawn new Display entities
-            addTipBtn(lx, dy, 78, 15, "§a+方块展示", "在前方生成右侧选中方块的展示实体（可任意缩放旋转）", b -> {
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "spawn_block");
-                t.putString("block", state.activePattern.isEmpty() ? "minecraft:stone_bricks" : state.activePattern.get(0).blockId);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
-            addTipBtn(lx + 81, dy, 78, 15, "§a+手持物品", "在前方生成主手当前物品的展示实体（武器架/桌上摆件）", b -> {
-                CompoundTag t = new CompoundTag(); t.putString("op", "spawn_item");
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
-            addTipBtn(lx + 162, dy, 78, 15, "§a+悬浮文字",
-                    "按下方文字/色板快速生成悬浮文字；需要每个字单独配色/改字体请点上方「★逐字编辑」！", b -> {
-                CompoundTag t = buildTextStyleTag(state);
-                t.putString("op", "spawn_text");
-                t.putBoolean("billboard", state.displayBillboard);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
-
-            // Row 2: Floating Text input + Select all in region + Clear selection
-            EditBox textBox = new EditBox(font, lx, dy + 17, 126, 15, Component.literal("展示文字"));
-            textBox.setValue(state.displayTextInput);
-            setClippedHint(textBox, "文字(&色码/或点逐字编辑)");
-            textBox.setResponder(s -> state.displayTextInput = s);
-            registerEditBox(textBox);
-            addTipBtn(lx + 129, dy + 17, 56, 15, "§e选区全选", "一键选中 Pos1~Pos2 选区内的全部展示实体", b -> {
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "select_in_region");
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
-            addTipBtn(lx + 188, dy + 17, 52, 15, "取消选", "取消全部实体选中并关闭粘贴预览框", b -> {
-                state.clearSelectedDisplays();
-                state.clearDisplayPreview();
-                state.showToast("已取消选中展示实体", false);
-                rebuildWidgetsForTab();
-            });
-
-            // Row 3: 10 Color Swatches (rendered in render())
-            swatchRowX = lx;
-            swatchRowY = dy + 35;
-
-            // Row 4: Text Style + Batch Recolor + Self-Lit FullBright + Billboard
-            int styleY = dy + 50;
-            addRenderableWidget(Button.builder(Component.literal(state.displayTextBold ? "§e§l粗" : "粗"), b -> {
-                state.displayTextBold = !state.displayTextBold; rebuildWidgetsForTab();
-            }).bounds(lx, styleY, 24, 15).build());
-            addRenderableWidget(Button.builder(Component.literal(state.displayTextItalic ? "§e§o斜" : "斜"), b -> {
-                state.displayTextItalic = !state.displayTextItalic; rebuildWidgetsForTab();
-            }).bounds(lx + 26, styleY, 24, 15).build());
-            String[] bgNames = {"底:默认", "底:透明", "底:灰蓝", "底:纯黑"};
-            addRenderableWidget(Button.builder(Component.literal(bgNames[Math.floorMod(state.displayTextBgMode, 4)]), b -> {
-                state.displayTextBgMode = (state.displayTextBgMode + 1) % 4; rebuildWidgetsForTab();
-            }).bounds(lx + 52, styleY, 44, 15).build());
-            addTipBtn(lx + 98, styleY, 50, 15, "§b改字色", "将整行文字与色板样式应用到已选悬浮文字（单字配色请点上方「★逐字编辑」）", b -> {
-                if (!state.hasSelectedDisplays()) {
-                    state.showToast("请先选中展示实体", true);
-                    return;
-                }
-                CompoundTag t = buildTextStyleTag(state);
-                t.putString("op", "modify");
-                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
-                t.putString("sub", "update_text");
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
-            addTipBtn(lx + 150, styleY, 46, 15, "§e自发光",
-                    "一键切换选中实体的满亮度自发光 (brightness: 15/15)：\n让悬浮文字/方块/物品实体在夜晚、山洞或光影下依然清晰明亮！（新建悬浮文字默认已开启）", b ->
-                    sendDispSimple("toggle_bright"));
-            addTipBtn(lx + 198, styleY, 42, 15, "朝向", "切换文字朝向模式（固定角度 / 始终朝向玩家）", b -> sendDispSimple("billboard"));
-
-            addTipBtn(lx,dy+75,118,18,"吸取世界方块","复制准星方块完整属性，在点击面旁创建展示实体",b->{
-                var tag=new CompoundTag();
-                tag.putString("op","absorb");
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,tag));
-            });
-            addTipBtn(lx+122,dy+75,118,18,"编辑方块属性","编辑选中组里的主方块展示实体",b->{
-                var mc=Minecraft.getInstance();
-                for (int id:state.selectedDisplayIds)
-                    if (mc.level.getEntity(id) instanceof net.minecraft.world.entity.Display.BlockDisplay d) {
-                        mc.setScreen(new BlockAttributeScreen(d)); return;
-                    }
-                state.showToast("请先选中一个方块展示实体",true);
-            });
-            addTipBtn(lx,dy+101,240,18,"变换、编组与碰撞 →","进入变换子页",b->{displaySubMode=2;rebuildWidgetsForTab();});
-            return;
+            if (state.displaySubMode==0) {
+                buildCreation(lx,dy,state);
+                return;
             }
             int repY = dy;
             addTipBtn(lx, repY, 46, 15, "§b换方块", "原位把选中实体换成右侧方块（位置/缩放/旋转完全不变）", b -> {
@@ -2494,18 +2407,10 @@ public class WorldSculptScreen extends Screen {
                 t.putString("op", "modify");
                 t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
                 t.putString("sub", "set_item");
+                com.worldsculpt.client.ItemContours.attach(t,Minecraft.getInstance().player.getMainHandItem());
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
             });
-            addTipBtn(lx + 96, repY, 46, 15, "§a开碰撞", "启用原版移动与踏步碰撞，淡青线框显示实际范围", b -> {
-                if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "modify");
-                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
-                t.putString("sub", "set_collision");
-                t.put("contours",com.worldsculpt.client.ItemContours.selected(state));
-                t.putBoolean("enable", true);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            });
+            addTipBtn(lx + 96, repY, 46, 15, "§a开碰撞", "启用移动与踏步碰撞，淡青线框显示实际范围", b -> enableCollision(state));
             addTipBtn(lx + 144, repY, 46, 15, "清碰撞", "关闭选中实体的碰撞并同步所有玩家", b -> {
                 if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
                 CompoundTag t = new CompoundTag();
@@ -2627,16 +2532,163 @@ public class WorldSculptScreen extends Screen {
         }
     }
 
-    private static CompoundTag buildTextStyleTag(ClientState state) {
-        CompoundTag t = new CompoundTag();
-        t.putString("text", state.displayTextInput);
-        int idx = Math.floorMod(state.displayTextColorIndex, TEXT_SWATCH_RGB.length);
-        t.putInt("textColor", TEXT_SWATCH_RGB[idx]);
-        t.putBoolean("bold", state.displayTextBold);
-        t.putBoolean("italic", state.displayTextItalic);
-        t.putInt("bgMode", state.displayTextBgMode);
-        t.putBoolean("shadow", true);
-        return t;
+    private DraftInput draftInput;
+
+    private final class DraftInput extends EditBox {
+        int anchor;
+        DraftInput(int x, int y, com.worldsculpt.client.RichTextDraft draft) {
+            super(WorldSculptScreen.this.font,x,y,182,15,Component.literal("展示文字"));
+            setMaxLength(160);
+            setValue(draft.text());
+            setResponder(draft::edit);
+        }
+        @Override public void setHighlightPos(int pos) {
+            super.setHighlightPos(pos);
+            anchor = Math.max(0,Math.min(getValue().length(),pos));
+        }
+        @Override protected void onDrag(double x,double y,double dx,double dy) {
+            int fixed = anchor;
+            onClick(x,y);
+            setHighlightPos(fixed);
+        }
+    }
+
+    private void buildCreation(int x,int y,ClientState state) {
+        var draft = state.textDraft;
+        var mc = Minecraft.getInstance();
+        addTipBtn(x,y,58,15,"§a+方块展示","使用选块器中的方块创建展示实体",b->{
+            var t = new CompoundTag();
+            t.putString("op","spawn_block");
+            t.putString("block",state.activePattern.isEmpty() ? "minecraft:stone_bricks" : state.activePattern.get(0).blockId);
+            displayAction(t);
+        });
+        addTipBtn(x+60,y,58,15,"§a+手持物品","使用主手物品创建展示实体，保留物品数据",b->
+                DisplayItemPicker.spawn(mc.player.getMainHandItem(),false));
+        addTipBtn(x+120,y,58,15,"§a+选择物品","查找钻石剑等物品，点击图标直接创建",b->mc.setScreen(new DisplayItemPicker(this)));
+        addTipBtn(x+180,y,60,15,"§b开碰撞","为选中的实体启用碰撞，淡青线框显示实际范围",b->enableCollision(state));
+        addTipBtn(x,y+17,58,15,"吸取方块","复制准星方块的完整属性，在相邻位置创建展示",b->{
+            var t = new CompoundTag();
+            t.putString("op","absorb");
+            displayAction(t);
+        });
+        addTipBtn(x+60,y+17,58,15,"编辑属性","编辑所选方块展示的属性",b->{
+            for (int id:state.selectedDisplayIds)
+                if (mc.level.getEntity(id) instanceof net.minecraft.world.entity.Display.BlockDisplay d) {
+                    mc.setScreen(new BlockAttributeScreen(d)); return;
+                }
+            state.showToast("请先选中方块展示",true);
+        });
+        addTipBtn(x+120,y+17,58,15,"选区全选","选中选区内的全部展示实体",b->{
+            var t = new CompoundTag();
+            t.putString("op","select_in_region");
+            displayAction(t);
+        });
+        addTipBtn(x+180,y+17,60,15,"取消选择","取消实体选择并关闭粘贴预览",b->{
+            state.clearSelectedDisplays();
+            state.clearDisplayPreview();
+        });
+        draftInput = new DraftInput(x,y+38,draft);
+        setClippedHint(draftInput,"输入文字，拖选后逐字设置样式");
+        draftInput.setTooltip(Tooltip.create(Component.literal("拖选或 Shift+方向键选择文字，未选时编辑整句。支持 & 色码和 \\n 换行。")));
+        registerEditBox(draftInput);
+        addTipBtn(x+184,y+38,56,15,"读取文字","用选中的悬浮文字和样式替换当前草稿",b->{
+            for (int id:state.selectedDisplayIds) {
+                if (!(mc.level.getEntity(id) instanceof net.minecraft.world.entity.Display.TextDisplay d)) continue;
+                var nbt = d.saveWithoutId(new CompoundTag());
+                Component text = Component.Serializer.fromJson(nbt.getString("text"));
+                if (text==null) continue;
+                if (text.getString().replace("\n","\\n").length()>160) {
+                    state.showToast("文字超出 160 字符，未覆盖草稿",true); return;
+                }
+                draft.load(text);
+                draft.shadow = nbt.getBoolean("shadow");
+                draft.fullBright = nbt.contains("brightness");
+                state.displayTextBgMode = nbt.getBoolean("default_background") ? 0 :
+                        switch (nbt.getInt("background")) { case 0 -> 1; case 0xCC141923 -> 2; default -> 3; };
+                rebuildWidgetsForTab();
+                return;
+            }
+            state.showToast("请先选中悬浮文字",true);
+        });
+        swatchRowX = x;
+        swatchRowY = y+56;
+        String[] names = {"粗体","斜体","下划线","删除线","乱码","字体","重置"};
+        for (int i=0;i<names.length;i++) {
+            int action = i;
+            addTipBtn(x+i*34,y+71,32,15,names[i],i==5 ? "依次切换默认、统一、附魔和灾厄字体" :
+                    "拖选文字后修改选中部分，未选时修改整句",b->
+                    draft.toggle(draftInput.getCursorPosition(),draftInput.anchor,action));
+        }
+        var hex = new EditBox(font,x,y+88,56,15,Component.literal("RGB"));
+        hex.setMaxLength(7);
+        hex.setValue(draft.hex);
+        hex.setResponder(v->draft.hex=v);
+        registerEditBox(hex);
+        String[] colors = {"应用 RGB","彩虹","双色渐变"};
+        for (int i=0;i<3;i++) {
+            int mode = i;
+            addTipBtn(x+58+i*61,y+88,59,15,colors[i],i==2 ? "从首字颜色渐变到输入的 RGB 颜色" :
+                    "作用于所选文字，没有选区时作用于整句",b->{
+                int a = draftInput.getCursorPosition(), z = draftInput.anchor;
+                if (mode==1) { draft.gradient(a,z,true,0); return; }
+                if (!draft.hex.matches("#?[0-9a-fA-F]{6}")) {
+                    state.showToast("请输入六位十六进制颜色，如 5AE2FF",true); return;
+                }
+                int color = Integer.parseInt(draft.hex.replace("#",""),16);
+                if (mode==0) draft.apply(a,z,s->s.withColor(color));
+                else draft.gradient(a,z,false,color);
+            });
+        }
+        String[] bg = {"底：默认","底：透明","底：灰蓝","底：纯黑"};
+        addTipBtn(x,y+120,58,15,bg[state.displayTextBgMode],"切换文字背景",b->{
+            state.displayTextBgMode = (state.displayTextBgMode+1)%4;
+            b.setMessage(Component.literal(bg[state.displayTextBgMode]));
+        });
+        addTipBtn(x+60,y+120,58,15,draft.shadow?"阴影：开":"阴影：关","切换草稿文字阴影",b->{
+            draft.shadow = !draft.shadow;
+            b.setMessage(Component.literal(draft.shadow?"阴影：开":"阴影：关"));
+        });
+        addTipBtn(x+120,y+120,58,15,draft.fullBright?"满亮：开":"满亮：关","切换草稿文字的满亮度",b->{
+            draft.fullBright = !draft.fullBright;
+            b.setMessage(Component.literal(draft.fullBright?"满亮：开":"满亮：关"));
+        });
+        addTipBtn(x+180,y+120,60,15,"切换朝向","切换已选文字的固定或朝向玩家模式",b->sendDispSimple("billboard"));
+        addTipBtn(x,y+138,79,16,"§a+悬浮文字","按草稿创建文字",b->sendDraft(state,false));
+        addTipBtn(x+81,y+138,79,16,"§b应用到已选","将草稿应用到已选文字展示",b->sendDraft(state,true));
+        addTipBtn(x+162,y+138,78,16,"实体自发光","直接切换已选实体亮度",b->sendDispSimple("toggle_bright"));
+    }
+
+    private void displayAction(CompoundTag tag) {
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,tag));
+    }
+
+    private void enableCollision(ClientState state) {
+        if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体",true); return; }
+        var t = new CompoundTag();
+        t.putString("op","modify");
+        t.putIntArray("entityIds",state.getSelectedDisplayIdArray());
+        t.putString("sub","set_collision");
+        t.put("contours",com.worldsculpt.client.ItemContours.selected(state));
+        t.putBoolean("enable",true);
+        displayAction(t);
+    }
+
+    private void sendDraft(ClientState state, boolean update) {
+        var draft = state.textDraft;
+        if (draft.text().isEmpty()) { state.showToast("请先输入文字",true); return; }
+        if (update && !state.hasSelectedDisplays()) { state.showToast("请先选中悬浮文字",true); return; }
+        var t = new CompoundTag();
+        t.putString("text",draft.text());
+        t.putString("richJson",Component.Serializer.toJson(draft.preview()));
+        t.putInt("bgMode",state.displayTextBgMode);
+        t.putBoolean("shadow",draft.shadow);
+        t.putBoolean("fullBright",draft.fullBright);
+        t.putString("op",update?"modify":"spawn_text");
+        if (update) {
+            t.putString("sub","update_text");
+            t.putIntArray("entityIds",state.getSelectedDisplayIdArray());
+        } else t.putBoolean("billboard",state.displayBillboard);
+        displayAction(t);
     }
 
     // ==================== RIGHT PANE: PERSISTENT FULL-PINYIN BLOCK PICKER ====================
@@ -2809,7 +2861,7 @@ public class WorldSculptScreen extends Screen {
                         values[j]=boxValues[j]/16f;
                         if(j>=3 && values[j]<=values[j-3]) { state.showToast("最大坐标必须大于最小坐标",true); return; }
                     }
-                    list.add(com.worldsculpt.client.ItemContours.box(values));
+                    list.add(com.worldsculpt.common.ItemOutline.box(values));
                 }
                 tag.put("boxes",list);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,tag));
@@ -2900,21 +2952,18 @@ public class WorldSculptScreen extends Screen {
         int dimAlpha = Math.round(cfg.uiAlpha * 0x4C) & 0xFF;
         gg.fill(0, 0, (int)(width/scaleUI), (int)(height/scaleUI), dimAlpha << 24);
 
-        // Top reminder pill above the panel
-        String remind = cfg.peekToggleMode
-                ? ("§7单击 §e[" + peekKeyName + "] §7隐藏界面透视场景 §8| §7右上「透:" + Math.round(cfg.uiAlpha * 100) + "%」调透明度 §8| §7悬停按钮查看功能介绍")
-                : ("§7按住 §e[" + peekKeyName + "] §7临时隐藏界面透视场景 §8| §7右上「透:" + Math.round(cfg.uiAlpha * 100) + "%」调透明度 §8| §7悬停按钮看介绍");
-        int rw = Math.min(PANEL_W<310?PANEL_W-63:PANEL_W, font.width(remind) + 14);
-        int rxPill = PANEL_W<310?left:left+(PANEL_W-rw)/2;
-        gg.fill(rxPill, bannerY, rxPill + rw, bannerY + 13, applyUiAlpha(0x101722, 0.85f));
-        gg.renderOutline(rxPill, bannerY, rw, 13, 0x883A5D80);
-        gg.drawCenteredString(font, font.plainSubstrByWidth(remind, rw - 8), rxPill + rw / 2, bannerY + 3, 0xFFD0E4F8);
-
-        // Main glass panel & top header (alpha modulated by user's GUI opacity setting!)
-        gg.fill(left, top-18, left + PANEL_W, top + PANEL_H, applyUiAlpha(0x141923, 0.96f));
-        gg.fill(left, top-18, left + PANEL_W, top + 24, applyUiAlpha(0x1B2333, 1.0f));
-        gg.fill(left, top + 24, left + RAIL_W + 2, top + PANEL_H, applyUiAlpha(0x10151F, 0.98f));
-        gg.renderOutline(left, top-18, PANEL_W, PANEL_H+18, 0xFF5AE2FF);
+        int y0 = top-headerHeight;
+        gg.fill(left, y0, left + PANEL_W, top + PANEL_H, applyUiAlpha(0x141923, .96f));
+        gg.fill(left, y0, left + PANEL_W, y0+21, applyUiAlpha(0x101B29, 1));
+        gg.fill(left, y0+21, left + PANEL_W, top+24, applyUiAlpha(0x1B2839, 1));
+        gg.fill(left, top + 24, left + RAIL_W + 2, top + PANEL_H, applyUiAlpha(0x10151F, .98f));
+        gg.renderOutline(left, y0, PANEL_W, PANEL_H+headerHeight, 0xFF50809C);
+        String key = "[" + peekKeyName + "]";
+        int room = PANEL_W-231;
+        String headerLabel = "塑界工坊    ·    " + key + (cfg.peekToggleMode ? " 切换界面" : " 临时隐藏");
+        if (font.width(headerLabel) > room) headerLabel = key;
+        if (font.width(headerLabel) <= room)
+            gg.drawCenteredString(font,headerLabel,left+68+room/2,y0+7,0xFFB6D5E8);
 
         // Vertical column dividers
         gg.fill(left + RAIL_W + 2, top + 24, left + RAIL_W + 3, top + PANEL_H - 4, 0x555AE2FF);
@@ -3014,7 +3063,12 @@ public class WorldSculptScreen extends Screen {
         } else if (activeTab == 3 && state.lastGeometrySubTab == 2) {
             gg.drawString(font, "§a生态树石: 右侧选块器为树干/岩石材质，树叶永不凋落", centerX + 4, top + 206, 0xFF7BE8A4, false);
             gg.drawString(font, "§7预览中左键随机换造型 | Shift+滚轮调尺寸 | 右键生成", centerX + 4, top + 220, 0xFF90A6BE, false);
-        } else if (activeTab == 6 && state.lastBuildSubTab == 1 && displaySubMode == 0) {
+        } else if (activeTab == 6 && state.lastBuildSubTab == 1 && state.displaySubMode == 0) {
+            int start = draftInput.getCursorPosition(), end = draftInput.anchor;
+            String scope = start==end ? "整句" : "选中 " + draftInput.getValue().codePointCount(Math.min(start,end),Math.max(start,end)) + " 字";
+            gg.drawString(font,scope,swatchRowX,swatchRowY+54,0xFF83DDF4,false);
+            var lines = font.split(state.textDraft.preview(),182);
+            if (!lines.isEmpty()) gg.drawString(font,lines.get(0),swatchRowX+54,swatchRowY+54,0xFFFFFFFF,state.textDraft.shadow);
             // Render clickable 10-color swatches for TextDisplay!
             if (swatchRowX >= 0 && swatchRowY >= 0) {
                 gg.drawString(font, "§7字色:", swatchRowX, swatchRowY + 2, 0xFF9FB4CC, false);
@@ -3032,10 +3086,10 @@ public class WorldSculptScreen extends Screen {
             String line1 = selCnt > 0
                     ? "§a已选 " + selCnt + " 个实体 §7| Ctrl+C/X/V复移 | Alt+方向微移"
                     : "§7对准实体按 [" + pickK + "] 选中 (仅在实体工坊显示绿框提示)";
-            String line2 = "§7右键落位自动关闭粘贴框 | Shift+右键连贴 | Shift+左键关框";
+            String line2 = "§7Shift+滚轮沿视角移动一格   ·   Alt+滚轮缩放";
             gg.drawString(font, font.plainSubstrByWidth(line1, CENTER_W - 6), centerX + 3, top + PANEL_H - 27, 0xFF9FB4CC, false);
             gg.drawString(font, font.plainSubstrByWidth(line2, CENTER_W - 6), centerX + 3, top + PANEL_H - 16, 0xFF7D93AC, false);
-        } else if (activeTab == 6 && state.lastBuildSubTab == 1 && displaySubMode == 1) {
+        } else if (activeTab == 6 && state.lastBuildSubTab == 1 && state.displaySubMode == 1) {
             if (state.entityTemplates.isEmpty()) {
                 gg.drawString(font, "§7暂无 .wsent 模板（选中实体后输入名称点「保存选中」）", centerX + 4, top + 168, 0xFF8899AA, false);
             }
@@ -3068,7 +3122,9 @@ public class WorldSculptScreen extends Screen {
                 int bgRgb = hov ? 0x293D57 : (btn.active ? 0x192334 : 0x111722);
                 gg.fill(bx, by, bx + bw, by + bh, applyUiAlpha(bgRgb, bgWeight));
                 int borderCol = hov ? 0xF05AE2FF : applyUiAlpha(btn.active ? 0x4A6888 : 0x28384A, Math.max(0.24f, uiA * 0.88f));
-                gg.renderOutline(bx, by, bw, bh, borderCol);
+                if (by < top+24 && !hov) {
+                    gg.fill(bx, by+bh-1, bx+bw, by+bh, applyUiAlpha(0x405972,uiA));
+                } else gg.renderOutline(bx, by, bw, bh, borderCol);
                 int textCol = btn.active ? 0xFFFFFFFF : 0xFFA0B0C4;
                 var label = btn.getMessage().getVisualOrderText();
                 float fit = Math.min(1f,(bw-3f)/Math.max(1,font.width(label)));
@@ -3102,22 +3158,24 @@ public class WorldSculptScreen extends Screen {
                     Component.literal("§b当前权重值: " + wb.weight),
                     Component.literal("§a悬停滚轮直接调权重 §7| §e点选后用下方权-/权+")
             ), java.util.Optional.empty(), tipX, tipY);
-        } else if (swatchRowX >= 0 && mouseY >= swatchRowY && mouseY <= swatchRowY + 12) {
+        } else if (swatchRowX >= 0 && mouseX>=swatchRowX && mouseX<swatchRowX+240 && mouseY >= swatchRowY && mouseY <= swatchRowY + 12) {
             for (int i = 0; i < TEXT_SWATCH_RGB.length; i++) {
                 int sx = swatchRowX + 32 + i * 21;
                 if (mouseX >= sx && mouseX < sx + 18) {
-                    gg.renderTooltip(font, Component.literal(wrapTip("整句文字颜色: " + TEXT_SWATCH_NAMES[i]
-                            + String.format(" (#%06X)", TEXT_SWATCH_RGB[i])
-                            + "（单字配色请点上方「★逐字编辑」）")), tipX, tipY);
+                    gg.renderTooltip(font, Component.literal("选区或整句 · " + TEXT_SWATCH_NAMES[i]
+                            + String.format(" (#%06X)", TEXT_SWATCH_RGB[i])), tipX, tipY);
                     break;
                 }
             }
+        } else if (swatchRowX>=0 && mouseX>=swatchRowX && mouseX<swatchRowX+240
+                && mouseY>=swatchRowY+52 && mouseY<swatchRowY+63 && !state.textDraft.text().isEmpty()) {
+            gg.renderTooltip(font,font.split(state.textDraft.preview(),Math.min(240,width-24)),tipX,tipY);
         } else if (hoveredWidgetTooltip != null) {
             gg.renderTooltip(font, hoveredWidgetTooltip.toCharSequence(Minecraft.getInstance()), tipX, tipY);
         } else {
             for (RailButtonInfo rb : railButtons) {
                 if (mouseX >= rb.x && mouseX < rb.x + rb.w && mouseY >= rb.y && mouseY < rb.y + rb.h) {
-                    gg.renderTooltip(font, Component.literal(wrapTip(rb.tooltip)), tipX, tipY);
+                    gg.renderTooltip(font, font.split(Component.literal(rb.tooltip), Math.min(190,width-24)), tipX, tipY);
                     break;
                 }
             }
@@ -3231,6 +3289,8 @@ public class WorldSculptScreen extends Screen {
                 int sx = swatchRowX + 32 + i * 21;
                 if (mx >= sx && mx < sx + 18) {
                     state.displayTextColorIndex = i;
+                    int rgb = TEXT_SWATCH_RGB[i];
+                    state.textDraft.apply(draftInput.getCursorPosition(),draftInput.anchor,s->s.withColor(rgb));
                     state.showToast("文字颜色已选: " + TEXT_SWATCH_NAMES[i], false);
                     return true;
                 }
@@ -3306,7 +3366,7 @@ public class WorldSculptScreen extends Screen {
             return true;
         }
         ClientState st = ClientState.get();
-        if (activeTab == 1 || activeTab == 2 || (activeTab == 6 && (st.lastBuildSubTab == 2 || (st.lastBuildSubTab == 1 && displaySubMode == 1)))) {
+        if (activeTab == 1 || activeTab == 2 || (activeTab == 6 && (st.lastBuildSubTab == 2 || (st.lastBuildSubTab == 1 && st.displaySubMode == 1)))) {
             listScrollRow = Math.max(0, listScrollRow + dir);
             rebuildWidgetsForTab();
             return true;

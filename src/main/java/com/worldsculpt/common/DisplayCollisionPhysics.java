@@ -77,7 +77,12 @@ public final class DisplayCollisionPhysics {
         // Build exact local AABBs from the real BlockState collision shape (ignoring dynamic Billboard!)
         List<AABB> localBoxes = new ArrayList<>();
         ListTag custom = data.getList("ws_boxes", 9);
-        for (int i=0; i<Math.min(16, custom.size()); i++) {
+        if (custom.isEmpty() && nbt.contains("item",10)) {
+            custom = data.getList("ws_item_boxes",9);
+            if (custom.isEmpty() && net.minecraft.world.item.ItemStack.of(nbt.getCompound("item")).getItem()
+                    instanceof net.minecraft.world.item.SwordItem) custom = ItemOutline.swordFallback();
+        }
+        for (int i=0; i<Math.min(ItemOutline.LIMIT, custom.size()); i++) {
             var b = custom.getList(i);
             if (b.size()==6) localBoxes.add(new AABB(b.getFloat(0), b.getFloat(1), b.getFloat(2),
                     b.getFloat(3), b.getFloat(4), b.getFloat(5)));

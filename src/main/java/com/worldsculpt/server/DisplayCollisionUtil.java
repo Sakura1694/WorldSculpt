@@ -81,7 +81,8 @@ public final class DisplayCollisionUtil {
 
     public static com.worldsculpt.network.S2CDisplayStatePacket snapshot(Display d) {
         var pd = d.getPersistentData();
-        var boxes = hasCollision(d) || pd.getBoolean("ws_use") ? com.worldsculpt.common.DisplayCollisionPhysics.getWorldCollisionBoxes(d)
+        // Non-solid outlines let builders inspect the shape before enabling collisions.
+        var boxes = hasCollision(d) || pd.getBoolean("ws_use") || pd.contains("ws_item_boxes") ? com.worldsculpt.common.DisplayCollisionPhysics.getWorldCollisionBoxes(d)
                 : List.<net.minecraft.world.phys.AABB>of();
         var packet=com.worldsculpt.network.S2CDisplayStatePacket.snapshot(d.getId(), boxes,
                 pd.hasUUID("ws_group") ? pd.getUUID("ws_group") : null, pd.getBoolean("ws_use"));

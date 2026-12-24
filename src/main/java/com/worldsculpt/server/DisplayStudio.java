@@ -116,9 +116,22 @@ final class DisplayStudio {
         p.level().playSound(null,d.blockPosition(),sound,SoundSource.BLOCKS,.8f,on?1f:.85f);
     }
 
+    static void sampleItem(CompoundTag data, net.minecraft.world.item.ItemStack item, CompoundTag request) {
+        data.remove("ws_item_boxes");
+        String key = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item.getItem()).toString();
+        if (!key.equals(request.getString("sampledItem"))) return;
+        var boxes = validateItem(request.getList("itemBoxes",9));
+        if (!boxes.isEmpty() || item.getItem() instanceof net.minecraft.world.item.SwordItem)
+            data.put("ws_item_boxes",boxes);
+    }
+
     static ListTag validate(ListTag boxes) {
+        return boxes.size()>16 ? new ListTag() : validateItem(boxes);
+    }
+
+    static ListTag validateItem(ListTag boxes) {
         ListTag result=new ListTag();
-        if (boxes.size()>16) return result;
+        if (boxes.size()>com.worldsculpt.common.ItemOutline.LIMIT) return result;
         for(int i=0;i<boxes.size();i++) {
             var coords=boxes.getList(i);
             if (coords.size()!=6 || coords.getElementType()!=Tag.TAG_FLOAT) return new ListTag();

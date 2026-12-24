@@ -205,6 +205,7 @@ public final class ClientInit {
             t.putDouble("y", target.y);
             t.putDouble("z", target.z);
             t.putFloat("rotYDeg", state.displayPreviewRotYDeg);
+            t.putFloat("pasteScale", state.displayPreviewScale);
             t.putBoolean("flipX", state.displayPreviewFlipX);
             t.putBoolean("flipZ", state.displayPreviewFlipZ);
             t.putBoolean("isCut", state.displayPreviewIsCut);
@@ -228,7 +229,7 @@ public final class ClientInit {
             t.putDouble("dy", dy);
             t.putDouble("dz", dz);
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-            state.showToast("微移实体 (" + state.selectedDisplayIds.size() + "个) " + dirLabel + " " + state.displayMoveStep + "格", false);
+            state.showToast("微移实体 (" + state.selectedDisplayIds.size() + "个) " + dirLabel + " " + Math.round(Math.sqrt(dx*dx+dy*dy+dz*dz)*100)/100.0 + "格", false);
         }
 
         private void triggerSmartUndo(ClientState state) {
@@ -641,11 +642,6 @@ public final class ClientInit {
             proj.onBlockChanged(proj.hoveredBlock.worldPos());
         }
 
-        private static Vec3 getHorizontalForward(float yRotDeg) {
-            double rad = Math.toRadians(yRotDeg);
-            return new Vec3(-Math.sin(rad), 0, Math.cos(rad)).normalize();
-        }
-
         private static Vec3 getHorizontalRight(float yRotDeg) {
             double rad = Math.toRadians(yRotDeg);
             return new Vec3(-Math.cos(rad), 0, -Math.sin(rad)).normalize();
@@ -724,7 +720,7 @@ public final class ClientInit {
                     state.displayPreviewLocked = false;
                     state.showToast("已解锁实体落位预览", false);
                 } else {
-                    state.lockedDisplayPreviewTarget = state.getCurrentDisplayPreviewTarget().subtract(0, state.displayPreviewOffsetY, 0);
+                    state.lockedDisplayPreviewTarget = state.getCurrentDisplayPreviewTarget().subtract(state.displayPreviewOffset);
                     state.displayPreviewLocked = true;
                     state.showToast("已锁定实体落位位置，可走近检查再右键确认", false);
                 }
@@ -781,12 +777,36 @@ public final class ClientInit {
             ClientState state = ClientState.get();
             int dir = event.getScrollDelta() > 0 ? 1 : -1;
 
-            // Alt + Scroll: forward / backward micro-nudge of selected Display Entities!
-            if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+            if (Screen.hasAltDown() && state.displayPreviewActive) {
                 event.setCanceled(true);
-                Vec3 fwd = getHorizontalForward(mc.player.getYRot());
-                nudgeSelectedDisplays(state, fwd.x * dir * state.displayMoveStep, 0, fwd.z * dir * state.displayMoveStep,
-                        dir > 0 ? "推远" : "拉近");
+                state.displayPreviewScale = Math.max(1, Math.min(160, Math.round(state.displayPreviewScale * 10) + dir)) / 10f;
+                state.showToast("预览缩放 ×" + state.displayPreviewScale,false);
+                return;
+            }
+            if (Screen.hasAltDown() && state.hasSelectedDisplays()) {
+                event.setCanceled(true);
+                float d = dir * 0.1f;
+                CompoundTag t = new CompoundTag();
+                t.putString("op", "modify");
+                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+                t.putString("sub", "scale");
+                state.putPivot(t);
+                t.putFloat("dsx", d); t.putFloat("dsy", d); t.putFloat("dsz", d);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+                state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+0.1" : "-0.1"), false);
+                return;
+            }
+
+            if (Screen.hasShiftDown() && (state.displayPreviewActive || state.hasSelectedDisplays())) {
+                event.setCanceled(true);
+                Direction axis = Direction.orderedByNearest(mc.player)[0];
+                Vec3 step = Vec3.atLowerCornerOf(axis.getNormal()).scale(dir);
+                if (state.displayPreviewActive) {
+                    state.displayPreviewOffset = state.displayPreviewOffset.add(step);
+                    state.showToast("预览偏移 " + state.displayPreviewOffset,false);
+                } else {
+                    nudgeSelectedDisplays(state,step.x,step.y,step.z,(dir>0 ? axis : axis.getOpposite()).getName());
+                }
                 return;
             }
 
@@ -817,13 +837,6 @@ public final class ClientInit {
                         : (dy != 0 ? (dy > 0 ? "+Y" : "-Y") : (dz > 0 ? "+Z" : "-Z"));
                 state.showToast("投影沿 " + axisStr + " 移动 1 格 → (" + projScroll.originX + ","
                         + projScroll.originY + "," + projScroll.originZ + ")", false);
-                return;
-            }
-
-            if (state.displayPreviewActive) {
-                event.setCanceled(true);
-                state.displayPreviewOffsetY = Math.round((state.displayPreviewOffsetY + dir * state.displayMoveStep) * 100.0) / 100.0;
-                state.showToast("实体预览高度微调 Y: " + (state.displayPreviewOffsetY >= 0 ? "+" : "") + state.displayPreviewOffsetY, false);
                 return;
             }
 
@@ -932,20 +945,6 @@ public final class ClientInit {
                         state.showToast("自然树石尺寸: " + state.natureSize + " 格", false);
                     }
                 }
-                return;
-            }
-
-            if (state.hasSelectedDisplays()) {
-                event.setCanceled(true);
-                float d = dir * 0.1f;
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "modify");
-                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
-                t.putString("sub", "scale");
-                state.putPivot(t);
-                t.putFloat("dsx", d); t.putFloat("dsy", d); t.putFloat("dsz", d);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-                state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+0.1" : "-0.1"), false);
                 return;
             }
 
@@ -1434,7 +1433,7 @@ public final class ClientInit {
                 var s = ClientState.get();
                 s.groups.remove(d.getId());
                 s.interactive.remove(d.getId());
-                s.collisionDisplayIds.remove(d.getId());
+                s.removeOutline(d.getId());
             }
         }
 
@@ -1815,13 +1814,13 @@ public final class ClientInit {
 
         private String buildHudInfoLine(ClientState s) {
             ClientProjection proj = ClientProjection.get();
-            if (proj.active && proj.positioningMode) {
+            if (!s.displayPreviewActive && !s.hasSelectedDisplays() && proj.active && proj.positioningMode) {
                 return "投影定位: " + proj.name + " | 转" + (proj.rotY * 90) + "°"
                         + (proj.flipX ? " X镜" : "") + (proj.flipZ ? " Z镜" : "");
             }
             if (s.displayPreviewActive) {
                 return (s.displayPreviewIsCut ? "剪切移动 " : "复制粘贴 ") + s.displayPreviewBoxes.size()
-                        + " 个实体 | 转" + (int) s.displayPreviewRotYDeg + "°"
+                        + " 个实体 | 转" + (int) s.displayPreviewRotYDeg + "° ×" + s.displayPreviewScale
                         + (s.displayPreviewFlipX ? " X镜" : "") + (s.displayPreviewFlipZ ? " Z镜" : "")
                         + (s.displayPreviewLocked ? " [锁]" : "");
             }
@@ -1937,14 +1936,14 @@ public final class ClientInit {
                     ? (flipX + "/" + flipZ + "镜像")
                     : (!rotK.isEmpty() ? "Shift+" + rotK + "镜" : "");
 
-            if (proj.active && proj.positioningMode) {
-                return "右键锚定到世界 | " + (rotK.isEmpty() ? "" : rotK + "转 | ") + "Shift+滚轮调高";
+            if (!s.displayPreviewActive && !s.hasSelectedDisplays() && proj.active && proj.positioningMode) {
+                return "右键锚定到世界 | " + (rotK.isEmpty() ? "" : rotK + "转 | ") + "Shift+滚轮移动";
             }
             if (s.displayPreviewActive) {
-                return "右键落位(自动关) | Shift+右连贴 | Shift+左关闭";
+                return "右键落位 | Shift+右连贴 | Shift+左关闭 | Shift+轮移 | Alt+轮缩放";
             }
             if (s.hasSelectedDisplays()) {
-                return "Ctrl+C/X 复移 | Alt+方向微移 | Shift+轮缩放 | Ctrl+D取消";
+                return "Ctrl+C/X 复移 | Alt+方向微移 | Shift+轮移动 | Alt+轮缩放 | Ctrl+D取消";
             }
 
             return switch (s.toolMode) {
@@ -1958,7 +1957,7 @@ public final class ClientInit {
                     yield "左/右框选 | Ctrl+C/X/V" + fc + " | " + undoK + "撤";
                 }
                 case BLUEPRINT -> "右确认/左锁" + (rotK.isEmpty() ? "" : " | " + rotK + "转")
-                        + (mirrorStr.isEmpty() ? "" : " | " + mirrorStr) + " | Shift+轮Y";
+                        + (mirrorStr.isEmpty() ? "" : " | " + mirrorStr) + " | Shift+轮移动";
                 case BRUSH -> "左键涂刷(可长按) | 右键撤销 | Shift+滚轮调半径";
                 case LIVE_PREVIEW -> {
                     if (s.liveSubMode == ClientState.LiveSubMode.GEOMETRY

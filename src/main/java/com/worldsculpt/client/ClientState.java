@@ -253,12 +253,10 @@ public final class ClientState {
     public boolean displayOrbitRotate = true; // true = orbit around group center; false = spin in-place
     public double displayMoveStep = 0.25;
     public float displayRotStep = 15.0f;
-    public String displayTextInput = "塑界工坊";
+    public final RichTextDraft textDraft = new RichTextDraft();
     public boolean displayBillboard = false;
     public int displayTextColorIndex = 0; // Index into TEXT_COLORS
-    public boolean displayTextBold = false;
-    public boolean displayTextItalic = false;
-    public int displayTextBgMode = 0;     // 0=默认半透明黑, 1=无背景, 2=深灰蓝, 3=高对比黑
+    public int displayTextBgMode = 0;
 
     // Live 3D Display Copy / Cut-Move preview
     public boolean displayPreviewActive = false;
@@ -267,7 +265,8 @@ public final class ClientState {
     public float displayPreviewRotYDeg = 0f;
     public boolean displayPreviewFlipX = false;
     public boolean displayPreviewFlipZ = false;
-    public double displayPreviewOffsetY = 0.0;
+    public Vec3 displayPreviewOffset = Vec3.ZERO;
+    public float displayPreviewScale = 1;
     public boolean displayPreviewLocked = false;
     public Vec3 lockedDisplayPreviewTarget = Vec3.ZERO;
 
@@ -278,6 +277,7 @@ public final class ClientState {
     public int lastTab = 0;
     public int lastBlueprintSubTab = 0;
     public int lastBuildSubTab = 0;
+    public int displaySubMode = 0;
     public int lastArraySubTab = 0;
     public int lastGeometrySubTab = 0; // 0=参数几何, 1=样条/放样, 2=生态树石
     public int lastBrushSubTab = 0;    // 0=地形笔刷, 1=遮罩/注水/渐变
@@ -353,7 +353,8 @@ public final class ClientState {
         displayPreviewRotYDeg = 0f;
         displayPreviewFlipX = false;
         displayPreviewFlipZ = false;
-        displayPreviewOffsetY = 0.0;
+        displayPreviewOffset = Vec3.ZERO;
+        displayPreviewScale = 1;
         displayPreviewLocked = false;
     }
 
@@ -364,7 +365,8 @@ public final class ClientState {
         } else {
             displayPreviewActive = false;
             displayPreviewLocked = false;
-            displayPreviewOffsetY = 0.0;
+            displayPreviewOffset = Vec3.ZERO;
+            displayPreviewScale = 1;
         }
     }
 
@@ -380,9 +382,22 @@ public final class ClientState {
         pivot=0;
         materials=List.of();
         interactive.clear();
-        collisionDisplayIds.clear();
+        collisionBoxes.clear();
+        pendingOutlines.clear();
     }
-    public final Set<Integer> collisionDisplayIds = new java.util.HashSet<>();
+    public final java.util.Map<Integer,List<AABB>> collisionBoxes = new java.util.HashMap<>();
+
+    private final java.util.Map<Integer,List<AABB>> pendingOutlines = new java.util.HashMap<>();
+
+    public void removeOutline(int id) {
+        collisionBoxes.remove(id);
+        pendingOutlines.remove(id);
+    }
+
+    public List<AABB> selectionBoxes(Display d, double margin) {
+        var solid = collisionBoxes.getOrDefault(d.getId(), pendingOutlines.get(d.getId()));
+        return solid == null || solid.isEmpty() ? List.of(getDisplayVisualAABB(d).inflate(margin)) : solid;
+    }
     public final List<MissingBlockEntry> missingBlocks = new ArrayList<>();
     @Nullable public BlockPos nearestProjectionTarget = null;
     public long nearestProjectionTargetUntilMs = 0L;
@@ -398,17 +413,16 @@ public final class ClientState {
             displayPreviewRotYDeg = 0f;
             displayPreviewFlipX = false;
             displayPreviewFlipZ = false;
-            displayPreviewOffsetY = 0.0;
+            displayPreviewOffset = Vec3.ZERO;
+            displayPreviewScale = 1;
             displayPreviewLocked = false;
         } else if (pkt.kind == S2CDisplayStatePacket.KIND_TEMPLATE_LIST) {
             entityTemplates = new ArrayList<>(pkt.templateNames);
         } else if (pkt.kind == S2CDisplayStatePacket.KIND_COLLISION_STATE) {
             for (int id : pkt.entityIds) {
-                if (pkt.solid) {
-                    collisionDisplayIds.add(id);
-                } else {
-                    collisionDisplayIds.remove(id);
-                }
+                removeOutline(id);
+                if (pkt.solid) collisionBoxes.put(id,pkt.collision);
+                else if (!pkt.interactive && !pkt.collision.isEmpty()) pendingOutlines.put(id,pkt.collision);
                 if (pkt.group != null) groups.put(id,pkt.group); else groups.remove(id);
                 if (pkt.interactive) interactive.put(id,pkt.collision); else interactive.remove(id);
                 var level = Minecraft.getInstance().level;
@@ -419,17 +433,17 @@ public final class ClientState {
 
     public Vec3 getCurrentDisplayPreviewTarget() {
         if (displayPreviewLocked) {
-            return lockedDisplayPreviewTarget.add(0, displayPreviewOffsetY, 0);
+            return lockedDisplayPreviewTarget.add(displayPreviewOffset);
         }
         Minecraft mc = Minecraft.getInstance();
         BlockHitResult hit = raytraceBlock(48.0);
         if (hit != null) {
             BlockPos bp = hit.getBlockPos().relative(hit.getDirection());
-            return new Vec3(bp.getX(), bp.getY() + displayPreviewOffsetY, bp.getZ());
+            return new Vec3(bp.getX(), bp.getY(), bp.getZ()).add(displayPreviewOffset);
         }
         if (mc.player != null) {
             Vec3 p = mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(6.0));
-            return new Vec3(Math.round(p.x * 4.0) / 4.0, Math.round(p.y * 4.0) / 4.0 + displayPreviewOffsetY, Math.round(p.z * 4.0) / 4.0);
+            return new Vec3(Math.round(p.x * 4.0) / 4.0, Math.round(p.y * 4.0) / 4.0, Math.round(p.z * 4.0) / 4.0).add(displayPreviewOffset);
         }
         return Vec3.ZERO;
     }
@@ -865,9 +879,9 @@ public final class ClientState {
         double bestDistSq = maxDist * maxDist;
         for (Entity e : mc.level.getEntities(mc.player, searchBox, ent -> ent instanceof Display && !ent.isRemoved())) {
             Display disp = (Display) e;
-            AABB box = getDisplayVisualAABB(disp).inflate(0.08);
-            var hit = box.clip(eye, end);
-            if (hit.isPresent()) {
+            for (AABB box : ClientState.get().selectionBoxes(disp,0.08)) {
+                var hit = box.clip(eye, end);
+                if (hit.isEmpty()) continue;
                 double d2 = eye.distanceToSqr(hit.get());
                 if (d2 < bestDistSq) {
                     bestDistSq = d2;
