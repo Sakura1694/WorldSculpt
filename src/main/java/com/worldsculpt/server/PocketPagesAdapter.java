@@ -375,11 +375,42 @@ public final class PocketPagesAdapter {
         return total;
     }
 
-    private static String describeThrowable(Throwable t) {
+    static String describeThrowable(Throwable t) {
         Throwable cause = (t instanceof InvocationTargetException ite && ite.getTargetException() != null)
                 ? ite.getTargetException()
                 : t;
         String msg = cause.getMessage();
+        if (msg != null) {
+            // Translate PocketPagesAPI "Unreadable saved stack <page>/<slot>" into plain 1-based Chinese coordinates!
+            if (msg.startsWith("Unreadable saved stack ")) {
+                String coords = msg.substring("Unreadable saved stack ".length()).trim();
+                String[] parts = coords.split("/");
+                if (parts.length == 2) {
+                    try {
+                        int page0 = Integer.parseInt(parts[0].trim());
+                        int slotId = Integer.parseInt(parts[1].trim());
+                        int pageNum = page0 + 1;
+                        if (slotId >= 9) {
+                            int rowNum = ((slotId - 9) / 9) + 1;
+                            int colNum = ((slotId - 9) % 9) + 1;
+                            return "PocketPages 第 " + pageNum + " 页第 " + rowNum + " 行第 " + colNum
+                                    + " 格存在无效旧物品（多为已卸载模组残留），请打开背包切到第 " + pageNum + " 页再切回即可清理";
+                        }
+                        return "PocketPages 第 " + pageNum + " 页存在无法读取的旧物品残留，请打开背包切到该页再切回即可清理";
+                    } catch (NumberFormatException ignored) {}
+                }
+                return "PocketPages 某隐藏页存在无法读取的旧物品残留（可能是已卸载模组物品），请切页检查清理";
+            }
+            if (msg.contains("live online player on the server thread")) {
+                return "玩家当前不在线、已死亡或处于旁观模式，已暂停结算";
+            }
+            if (msg.contains("Invalid page data") || msg.contains("Invalid active page")) {
+                return "PocketPages 分页存档数据异常，请先打开背包切换一次页面刷新";
+            }
+            if (msg.contains("Page changed") || msg.contains("Slot protected") || msg.contains("Stack changed")) {
+                return "扣款瞬间背包页面或物品发生变化，请稍后重试";
+            }
+        }
         return cause.getClass().getSimpleName() + (msg != null && !msg.isEmpty() ? (": " + msg) : "");
     }
 }

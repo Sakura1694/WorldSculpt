@@ -4,7 +4,9 @@ import com.worldsculpt.common.BuilderCapabilities;
 import com.worldsculpt.common.DeformUtil;
 import com.worldsculpt.common.ExtrudeUtil;
 import com.worldsculpt.common.GeometryParams;
+import com.worldsculpt.common.NatureGenUtil;
 import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.common.SplineUtil;
 import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.C2SActionPacket;
 import com.worldsculpt.network.S2CDisplayStatePacket;
@@ -70,15 +72,17 @@ public final class ClientState {
         STACK("堆叠预览"),
         ROTATE_COPIES("环形阵列"),
         DEFORM("3D变形"),
-        EXTRUDE("面推拉");
+        EXTRUDE("面推拉"),
+        SPLINE("样条/截面放样"),
+        NATURE("生态树/巨石");
 
         public final String label;
         LiveSubMode(String label) { this.label = label; }
     }
 
     public record PreviewVoxel(int dx, int dy, int dz, int argbColor) {}
-    public record TintedQuad(BakedQuad quad, float r, float g, float b) {}
-    public record CachedGhostBlock(int dx, int dy, int dz, List<TintedQuad> quads) {}
+    public record TintedQuad(BakedQuad quad, @Nullable Direction cullFace, float r, float g, float b) {}
+    public record CachedGhostBlock(int dx, int dy, int dz, boolean opaqueCube, List<TintedQuad> quads) {}
 
     public static final class GhostMesh {
         public int detailLevel = S2CPreviewDataPacket.DETAIL_FULL_BLOCKS;
@@ -176,7 +180,39 @@ public final class ClientState {
     public int brushRadius = 6;
     public int brushStrength = 2;
     public int brushMaskMode = 0;
+    public boolean brushMaskSteep = false;      // Only slope > 45 deg
+    public boolean brushMaskSurface = false;    // Only exposed surface adjacent to air
+    public boolean brushMaskTargetOnly = false; // Only replace target block (first scanned/selected block)
+    public boolean brushGradientMode = false;   // Y-height smooth noisy gradient from bottom -> top
+    public String brushTopBlockId = "minecraft:snow_block";
     public final ShatterUtil.Params shatterParams = new ShatterUtil.Params();
+
+    // v2.0 Multi-point Spline / Sweep state
+    public final List<BlockPos> splinePoints = new ArrayList<>();
+    public int splineMode = SplineUtil.MODE_ROAD; // 0=贴地道路, 1=3D桥墙, 2=截面放样
+    public int splineWidth = 5;
+    public int splineHeight = 3;
+    public boolean splineHollow = false;
+    public boolean splineScatter = true;
+
+    // v2.0 Flood Fill Water / Drain state
+    public int floodMode = 0;   // 0=注水成湖, 1=一键抽水
+    public int floodRadius = 24; // 4..64
+
+    // v2.0 Procedural Nature Tree / Boulder generator state
+    public int natureType = NatureGenUtil.TYPE_PINE; // 0=雪松, 1=阔叶/樱花, 2=古榕/枯木, 3=自然巨石
+    public int natureSize = 11;                      // 4..28
+    public long natureSeed = 2026L;
+    public String natureLeafBlock = "minecraft:spruce_leaves";
+
+    // v2.0 Light Level (Mob-Spawn) Overlay toggle
+    public boolean lightOverlayEnabled = false;
+
+    // v2.0 Display Entity templates & linear array
+    public List<String> entityTemplates = new ArrayList<>();
+    public int entityArrayCount = 4;
+    public float entityArrayStep = 2.0f;
+    public String entityTemplateNameInput = "模板1";
 
     // Display Entity multi-selection, hover highlight, 3D Copy/Cut-Move preview & Text styling
     public final Set<Integer> selectedDisplayIds = new LinkedHashSet<>();
@@ -210,6 +246,8 @@ public final class ClientState {
     public int lastBlueprintSubTab = 0;
     public int lastBuildSubTab = 0;
     public int lastArraySubTab = 0;
+    public int lastGeometrySubTab = 0; // 0=参数几何, 1=样条/放样, 2=生态树石
+    public int lastBrushSubTab = 0;    // 0=地形笔刷, 1=遮罩/注水/渐变
     public int lastAdjustMode = 0;
     public boolean lastShowRelatedStrip = false;
     public int adjustAmount = 1;
@@ -235,6 +273,14 @@ public final class ClientState {
 
     public static ClientState get() {
         return INSTANCE;
+    }
+
+    /**
+     * Display Entity hover highlight & crosshair pill ONLY appear when user is actively in the
+     * Display Workshop (tab 6 -> sub-tab 1) or has selected / copying display entities — NEVER during normal play!
+     */
+    public boolean isDisplayWorkshopActive() {
+        return (lastTab == 6 && lastBuildSubTab == 1) || hasSelectedDisplays() || displayPreviewActive;
     }
 
     public boolean hasSelectedDisplays() {
@@ -263,6 +309,17 @@ public final class ClientState {
         displayPreviewLocked = false;
     }
 
+    /** Closes the active display paste preview; if keepClipboard=true (copy mode), Ctrl+V can re-summon it anytime. */
+    public void dismissDisplayPreview(boolean clearCache) {
+        if (clearCache || displayPreviewIsCut) {
+            clearDisplayPreview();
+        } else {
+            displayPreviewActive = false;
+            displayPreviewLocked = false;
+            displayPreviewOffsetY = 0.0;
+        }
+    }
+
     public void applyDisplayState(S2CDisplayStatePacket pkt) {
         if (pkt.kind == S2CDisplayStatePacket.KIND_SELECT_IDS) {
             selectedDisplayIds.clear();
@@ -276,6 +333,8 @@ public final class ClientState {
             displayPreviewFlipZ = false;
             displayPreviewOffsetY = 0.0;
             displayPreviewLocked = false;
+        } else if (pkt.kind == S2CDisplayStatePacket.KIND_TEMPLATE_LIST) {
+            entityTemplates = new ArrayList<>(pkt.templateNames);
         }
     }
 
@@ -332,7 +391,11 @@ public final class ClientState {
         selectedDisplayIds.clear();
         hoveredDisplayEntityId = -1;
         clearDisplayPreview();
+        splinePoints.clear();
+        entityTemplates.clear();
+        lightOverlayEnabled = false;
         ClientProjection.get().resetAll();
+        GhostMeshVbo.clearAll();
         blueprintMesh = new GhostMesh();
         liveMesh = new GhostMesh();
         blueprintMeshDirty = true;
@@ -802,12 +865,68 @@ public final class ClientState {
                     }
                 }
             }
+            case SPLINE -> {
+                List<BlockPos> pts = new ArrayList<>(splinePoints);
+                BlockPos aim = getCurrentGeoOrigin();
+                if (pts.isEmpty() || !pts.get(pts.size() - 1).equals(aim)) {
+                    pts.add(aim);
+                }
+                if (pts.size() >= 2) {
+                    Minecraft mc = Minecraft.getInstance();
+                    if (splineMode == SplineUtil.MODE_SWEEP && clipboardPreview != null && clipboardPreview.hasData
+                            && clipboardPreview.blockData.length > 0) {
+                        Map<BlockPos, BlockState> src = unpackSnapshotToLocal(clipboardPreview);
+                        List<SplineUtil.SweepVoxel> swept = SplineUtil.generateSweep(
+                                pts, clipboardPreview.sizeX, clipboardPreview.sizeY, clipboardPreview.sizeZ,
+                                (sx, sy, sz) -> src.containsKey(new BlockPos(sx, sy, sz)),
+                                16_000);
+                        for (SplineUtil.SweepVoxel sv : swept) {
+                            BlockState st = src.get(new BlockPos(sv.srcX(), sv.srcY(), sv.srcZ()));
+                            if (st != null && !st.isAir()) {
+                                worldVoxels.put(sv.worldPos(), TransformUtil.transformBlockState(st, sv.rotStepsY(), false, false));
+                            }
+                        }
+                    } else {
+                        List<BlockPos> path = SplineUtil.generatePathBlocks(
+                                pts, splineMode == SplineUtil.MODE_SWEEP ? SplineUtil.MODE_BRIDGE_WALL : splineMode,
+                                splineWidth, splineHeight, splineHollow, splineScatter,
+                                (wx, wz) -> {
+                                    if (mc.level == null) return aim.getY();
+                                    int base = aim.getY();
+                                    BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+                                    for (int dy = 12; dy >= -12; dy--) {
+                                        mp.set(wx, base + dy, wz);
+                                        BlockState st = mc.level.getBlockState(mp);
+                                        if (!st.isAir() && st.canOcclude()) return base + dy;
+                                    }
+                                    return base;
+                                },
+                                16_000);
+                        for (BlockPos p : path) {
+                            worldVoxels.put(p, sampleActivePatternState(p));
+                        }
+                    }
+                }
+            }
+            case NATURE -> {
+                BlockPos origin = getCurrentGeoOrigin();
+                List<NatureGenUtil.GenVoxel> vox = NatureGenUtil.generate(natureType, natureSize, natureSeed);
+                BlockState leafState = parseBlockState(natureLeafBlock);
+                if (leafState.isAir() && natureType != NatureGenUtil.TYPE_BANYAN) {
+                    leafState = Blocks.SPRUCE_LEAVES.defaultBlockState();
+                }
+                for (NatureGenUtil.GenVoxel v : vox) {
+                    BlockPos wp = origin.offset(v.dx(), v.dy(), v.dz());
+                    BlockState st = v.isTrunk() ? sampleActivePatternState(wp) : leafState;
+                    if (!st.isAir()) worldVoxels.put(wp, st);
+                }
+            }
         }
 
         int autoTier = (q == 2) ? S2CPreviewDataPacket.DETAIL_BOX_ONLY
                 : (liveSubMode == LiveSubMode.EXTRUDE && extrudeDepth < 0 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES
-                : (worldVoxels.size() <= 6_000 ? S2CPreviewDataPacket.DETAIL_FULL_BLOCKS
-                : (worldVoxels.size() <= 20_000 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES : S2CPreviewDataPacket.DETAIL_BOX_ONLY)));
+                : (worldVoxels.size() <= 8_000 ? S2CPreviewDataPacket.DETAIL_FULL_BLOCKS
+                : (worldVoxels.size() <= 24_000 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES : S2CPreviewDataPacket.DETAIL_BOX_ONLY)));
         liveMesh = buildGhostMeshFromMap(worldVoxels, autoTier);
         if (liveSubMode == LiveSubMode.EXTRUDE && extrudeDepth < 0 && !liveMesh.colorVoxels.isEmpty()) {
             List<PreviewVoxel> redVoxels = new ArrayList<>(liveMesh.colorVoxels.size());
@@ -861,6 +980,16 @@ public final class ClientState {
                 BlockHitResult hit = raytraceBlock(48.0);
                 h = h * 31 + (hit != null ? hit.getBlockPos().asLong() * 7 + hit.getDirection().ordinal() : 0L) + extrudeDepth;
             }
+            case SPLINE -> {
+                h = h * 31 + getCurrentGeoOrigin().asLong() + splinePoints.size() * 97L
+                        + splineMode * 19L + splineWidth * 37L + splineHeight * 53L
+                        + (splineHollow ? 7L : 0L) + (splineScatter ? 11L : 0L);
+                for (BlockPos p : splinePoints) h = h * 31 + p.asLong();
+            }
+            case NATURE -> {
+                h = h * 31 + getCurrentGeoOrigin().asLong() + natureType * 41L + natureSize * 73L
+                        + natureSeed * 13L + natureLeafBlock.hashCode();
+            }
         }
         return h;
     }
@@ -898,7 +1027,7 @@ public final class ClientState {
 
         if (requestedDetail == S2CPreviewDataPacket.DETAIL_BOX_ONLY) return mesh;
 
-        if (requestedDetail == S2CPreviewDataPacket.DETAIL_COLOR_BOXES || posToState.size() > 6_000) {
+        if (requestedDetail == S2CPreviewDataPacket.DETAIL_COLOR_BOXES || posToState.size() > 8_000) {
             mesh.detailLevel = S2CPreviewDataPacket.DETAIL_COLOR_BOXES;
             List<PreviewVoxel> voxels = new ArrayList<>(posToState.size());
             for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
@@ -926,11 +1055,12 @@ public final class ClientState {
         for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
             BlockPos pos = e.getKey();
             BlockState st = e.getValue();
+            boolean selfOpaque = opaqueSet.contains(pos);
             BakedModel model = dispatcher.getBlockModel(st);
             List<TintedQuad> quadList = new ArrayList<>();
 
             for (Direction dir : Direction.values()) {
-                if (opaqueSet.contains(pos.relative(dir))) continue;
+                if (selfOpaque && opaqueSet.contains(pos.relative(dir))) continue;
                 rand.setSeed(42L);
                 appendTintedQuads(mc, st, model.getQuads(st, dir, rand, ModelData.EMPTY, null), dir, quadList);
             }
@@ -938,7 +1068,7 @@ public final class ClientState {
             appendTintedQuads(mc, st, model.getQuads(st, null, rand, ModelData.EMPTY, null), null, quadList);
 
             if (!quadList.isEmpty()) {
-                full.add(new CachedGhostBlock(pos.getX(), pos.getY(), pos.getZ(), quadList));
+                full.add(new CachedGhostBlock(pos.getX(), pos.getY(), pos.getZ(), selfOpaque, quadList));
             }
         }
         mesh.fullBlocks = full;
@@ -966,7 +1096,7 @@ public final class ClientState {
                 case NORTH, SOUTH -> 0.86f;
                 case EAST, WEST -> 0.76f;
             };
-            out.add(new TintedQuad(q, r * shade, g * shade, b * shade));
+            out.add(new TintedQuad(q, cullDir, r * shade, g * shade, b * shade));
         }
     }
 }

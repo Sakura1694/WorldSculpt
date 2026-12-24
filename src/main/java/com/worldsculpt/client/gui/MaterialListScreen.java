@@ -3,11 +3,16 @@ package com.worldsculpt.client.gui;
 import com.worldsculpt.client.ClientProjection;
 import com.worldsculpt.client.ClientState;
 import com.worldsculpt.client.PinyinHelper;
+import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.SculptNetwork;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 
@@ -16,8 +21,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Searchable Material List & Missing-Block Progress Screen for Blueprint Projections.
- * Matches WorldSculpt's dark-slate glass (#141923 + #5AE2FF) aesthetic.
+ * Searchable Material List & Missing-Block Progress Screen for Blueprint Projections (v2.0).
+ * Integrates live PocketPages 3.1.0+ server-side inventory stock count & one-click Single-Material Focus.
  */
 public class MaterialListScreen extends Screen {
     private final Screen parent;
@@ -32,6 +37,7 @@ public class MaterialListScreen extends Screen {
     private int px, py, pw, ph;
     private int listX, listY, listW, listH;
     private static final int ROW_H = 20;
+    private static final int FOCUS_BTN_W = 46;
 
     public MaterialListScreen(Screen parent) {
         super(Component.literal("蓝图投影 — 材料清单"));
@@ -42,9 +48,21 @@ public class MaterialListScreen extends Screen {
     }
 
     private void recomputeReport() {
-        Minecraft mc = Minecraft.getInstance();
-        this.report = ClientProjection.get().computeMaterialList(mc.level, currentLayerOnly);
+        this.report = ClientProjection.get().computeMaterialList(currentLayerOnly);
         applyFilter();
+        requestServerStockCount();
+    }
+
+    private void requestServerStockCount() {
+        if (report.rows().isEmpty()) return;
+        CompoundTag t = new CompoundTag();
+        ListTag list = new ListTag();
+        int cap = Math.min(256, report.rows().size());
+        for (int i = 0; i < cap; i++) {
+            list.add(StringTag.valueOf(report.rows().get(i).blockId()));
+        }
+        t.put("ids", list);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_COUNT_STOCK, t));
     }
 
     private void applyFilter() {
@@ -70,8 +88,8 @@ public class MaterialListScreen extends Screen {
     @Override
     protected void init() {
         clearWidgets();
-        pw = Math.min(400, width - 28);
-        ph = Math.min(316, height - 28);
+        pw = Math.min(440, width - 24);
+        ph = Math.min(324, height - 24);
         px = (width - pw) / 2;
         py = (height - ph) / 2;
 
@@ -90,15 +108,24 @@ public class MaterialListScreen extends Screen {
             scrollOffset = 0;
             applyFilter();
             init();
-        }).bounds(px + 110, topBarY, 62, 17).build());
+        }).bounds(px + 110, topBarY, 60, 17).build());
 
-        addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
+        addRenderableWidget(Button.builder(Component.literal("刷新库存"), b -> {
             recomputeReport();
-            ClientState.get().showToast("已重新扫描当前已加载区块的材料进度", false);
-        }).bounds(px + 176, topBarY, 42, 17).build());
+            ClientState.get().showToast("已重新扫描建筑进度与全部背包/PocketPages库存", false);
+        }).bounds(px + 174, topBarY, 54, 17).build());
 
-        int boxW = Math.max(80, pw - 232);
-        EditBox searchBox = new EditBox(font, px + 222, topBarY, boxW, 17, Component.literal("搜索材料"));
+        if (!proj.focusBlockId.isEmpty()) {
+            addRenderableWidget(Button.builder(Component.literal("§e取消聚焦"), b -> {
+                proj.focusBlockId = "";
+                proj.markDirty();
+                init();
+            }).bounds(px + 232, topBarY, 54, 17).build());
+        }
+
+        int searchX = proj.focusBlockId.isEmpty() ? (px + 232) : (px + 290);
+        int boxW = Math.max(70, (px + pw - 10) - searchX);
+        EditBox searchBox = new EditBox(font, searchX, topBarY, boxW, 17, Component.literal("搜索材料"));
         searchBox.setValue(searchQuery);
         searchBox.setHint(Component.literal(font.plainSubstrByWidth("搜材料(中文/拼音)", Math.max(30, boxW - 10))));
         searchBox.setResponder(s -> {
@@ -109,9 +136,9 @@ public class MaterialListScreen extends Screen {
         addRenderableWidget(searchBox);
 
         listX = px + 10;
-        listY = py + 62;
+        listY = py + (proj.materialStockIncomplete ? 76 : 62);
         listW = pw - 20;
-        listH = ph - 92;
+        listH = ph - (proj.materialStockIncomplete ? 106 : 92);
 
         addRenderableWidget(Button.builder(Component.literal("返回面板"), b -> onClose())
                 .bounds(px + pw - 74, py + ph - 24, 64, 18).build());
@@ -143,18 +170,29 @@ public class MaterialListScreen extends Screen {
         int barW = (int) ((pw - 2) * (pct / 100.0));
         if (barW > 0) gg.fill(px + 1, py + 33, px + 1 + barW, py + 35, 0xFF55FF88);
 
+        if (proj.materialStockIncomplete && !proj.materialStockWarning.isEmpty()) {
+            gg.fill(px + 10, py + 58, px + pw - 10, py + 73, 0xCC442B0B);
+            gg.renderOutline(px + 10, py + 58, pw - 20, 15, 0xFFFFB84D);
+            gg.drawString(font, "§e⚠ " + font.plainSubstrByWidth(proj.materialStockWarning, pw - 36),
+                    px + 14, py + 62, 0xFFFFE5B8, false);
+        }
+
         // List container
         gg.fill(listX, listY, listX + listW, listY + listH, 0xCC0A0E16);
         gg.renderOutline(listX, listY, listW, listH, 0xFF23344A);
 
         int vis = visibleRows();
+        int focusBtnX = listX + listW - FOCUS_BTN_W - 4;
         for (int i = 0; i < vis; i++) {
             int idx = scrollOffset + i;
             if (idx >= filteredRows.size()) break;
             ClientProjection.MaterialRow row = filteredRows.get(idx);
             int ry = listY + i * ROW_H;
+            boolean focused = row.blockId().equals(proj.focusBlockId);
             boolean hov = mouseX >= listX && mouseX < listX + listW && mouseY >= ry && mouseY < ry + ROW_H;
-            if (hov) {
+            if (focused) {
+                gg.fill(listX + 1, ry + 1, listX + listW - 1, ry + ROW_H - 1, 0x4440E0A0);
+            } else if (hov) {
                 gg.fill(listX + 1, ry + 1, listX + listW - 1, ry + ROW_H - 1, 0x445AE2FF);
             } else if (i % 2 == 1) {
                 gg.fill(listX + 1, ry, listX + listW - 1, ry + ROW_H, 0x22FFFFFF);
@@ -165,18 +203,36 @@ public class MaterialListScreen extends Screen {
                 gg.renderFakeItem(icon, listX + 4, ry + 2);
             }
 
-            String nameStr = font.plainSubstrByWidth(row.displayName(), 135);
-            gg.drawString(font, nameStr, listX + 24, ry + 6, 0xFFFFFFFF, false);
+            String nameStr = font.plainSubstrByWidth(row.displayName(), 118);
+            gg.drawString(font, nameStr, listX + 24, ry + 6, focused ? 0xFF7BFFB0 : 0xFFFFFFFF, false);
 
+            // Stock & missing summary
+            Long stock = proj.syncedMaterialStock.get(row.blockId());
             String countText;
             if (row.missing() <= 0) {
                 countText = "§a✓ 已齐 (" + row.totalNeeded() + ")";
+            } else if (stock != null) {
+                long needBuy = Math.max(0L, row.missing() - stock);
+                String stockPart = needBuy == 0L
+                        ? ("§a包够(" + stock + ")")
+                        : ("§7包" + stock + " §c采" + needBuy);
+                countText = "§e缺" + row.missing() + " §8(" + ClientProjection.formatStackCount(row.missing()) + ") " + stockPart;
             } else {
-                countText = "§e缺 " + row.missing() + " §7(" + ClientProjection.formatStackCount(row.missing())
-                        + ") §8/ 共" + row.totalNeeded();
+                countText = "§e缺 " + row.missing() + " §7(" + ClientProjection.formatStackCount(row.missing()) + ")";
             }
-            int cw = font.width(countText);
-            gg.drawString(font, countText, listX + listW - cw - 8, ry + 6, 0xFFD0DCEB, false);
+            int maxCountW = focusBtnX - (listX + 144);
+            String clipped = font.plainSubstrByWidth(countText, Math.max(40, maxCountW));
+            int cw = font.width(clipped);
+            gg.drawString(font, clipped, focusBtnX - cw - 6, ry + 6, 0xFFD0DCEB, false);
+
+            // Per-row Single-Material Focus button
+            boolean btnHov = mouseX >= focusBtnX && mouseX < focusBtnX + FOCUS_BTN_W
+                    && mouseY >= ry + 2 && mouseY < ry + ROW_H - 2;
+            int btnBg = focused ? 0xCC1E5C3E : (btnHov ? 0xCC2C4968 : 0xCC1B2638);
+            int btnBorder = focused ? 0xFF55FF88 : 0xFF476A8F;
+            gg.fill(focusBtnX, ry + 2, focusBtnX + FOCUS_BTN_W, ry + ROW_H - 2, btnBg);
+            gg.renderOutline(focusBtnX, ry + 2, FOCUS_BTN_W, ROW_H - 4, btnBorder);
+            gg.drawCenteredString(font, focused ? "§a聚焦中" : "聚焦", focusBtnX + FOCUS_BTN_W / 2, ry + 6, 0xFFFFFFFF);
         }
 
         if (filteredRows.isEmpty()) {
@@ -184,7 +240,7 @@ public class MaterialListScreen extends Screen {
             gg.drawString(font, empty, listX + 12, listY + 12, 0xFF9FB4CC, false);
         }
 
-        String footer = "§7共 " + filteredRows.size() + " 种方块 | 点击任意行设为选块器当前材质 | 滚轮翻页";
+        String footer = "§7共 " + filteredRows.size() + " 种 | 点左侧选材 · 点[聚焦]在3D投影中只高亮此种方块";
         gg.drawString(font, font.plainSubstrByWidth(footer, pw - 96), px + 10, py + ph - 19, 0xFF8FA6C0, false);
 
         super.render(gg, mouseX, mouseY, partialTick);
@@ -196,6 +252,21 @@ public class MaterialListScreen extends Screen {
             int rowIdx = scrollOffset + (int) ((mouseY - listY) / ROW_H);
             if (rowIdx >= 0 && rowIdx < filteredRows.size()) {
                 ClientProjection.MaterialRow row = filteredRows.get(rowIdx);
+                int focusBtnX = listX + listW - FOCUS_BTN_W - 4;
+                if (mouseX >= focusBtnX && mouseX < focusBtnX + FOCUS_BTN_W) {
+                    ClientProjection proj = ClientProjection.get();
+                    if (row.blockId().equals(proj.focusBlockId)) {
+                        proj.focusBlockId = "";
+                        proj.markDirty();
+                        ClientState.get().showToast("已取消单一材质聚焦，恢复全部材料显示", false);
+                    } else {
+                        proj.focusBlockId = row.blockId();
+                        proj.markDirty();
+                        ClientState.get().showToast("已聚焦投影材质: " + row.displayName() + "（3D中仅高亮此方块）", false);
+                    }
+                    init();
+                    return true;
+                }
                 ClientState.get().setSingleBlock(row.blockId());
                 ClientState.get().showToast("已选中材料: " + row.displayName(), false);
                 return true;

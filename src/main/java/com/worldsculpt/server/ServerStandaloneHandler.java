@@ -786,7 +786,126 @@ public final class ServerStandaloneHandler {
                         ? ("已为 " + count + " 个实体生成隐形屏障碰撞箱（放置 " + totalBarriers + " 格，移动/删除时自动联动）")
                         : ("已清除 " + count + " 个实体的碰撞箱（恢复 " + totalBarriers + " 格空气）"), false);
             }
+            case "linear_array" -> {
+                int copies = Math.max(1, Math.min(32, tag.getInt("copies")));
+                double step = Math.max(0.25, Math.min(16.0, tag.getDouble("step")));
+                net.minecraft.world.phys.Vec3 look = player.getLookAngle();
+                double hLen = Math.hypot(look.x, look.z);
+                double dirX = hLen > 1e-4 ? (look.x / hLen) : 1.0;
+                double dirZ = hLen > 1e-4 ? (look.z / hLen) : 0.0;
+                List<Integer> createdIds = new ArrayList<>();
+                for (int c = 1; c <= copies; c++) {
+                    double ox = dirX * step * c;
+                    double oz = dirZ * step * c;
+                    for (Display disp : displays) {
+                        CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                        copyNbt.remove("UUID");
+                        if (copyNbt.contains("ForgeData", 10)) {
+                            copyNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
+                        }
+                        Entity clone = EntityType.loadEntityRecursive(copyNbt, level, e -> e);
+                        if (clone instanceof Display clonedDisp) {
+                            clonedDisp.setPos(disp.getX() + ox, disp.getY(), disp.getZ() + oz);
+                            level.addFreshEntity(clonedDisp);
+                            DisplayCollisionUtil.syncBarriers(level, clonedDisp, blockChanges);
+                            entityChanges.add(new SculptHistory.EntityChange(clonedDisp.getUUID(), null, DisplayCollisionUtil.captureFullNbt(clonedDisp)));
+                            createdIds.add(clonedDisp.getId());
+                        }
+                    }
+                }
+                SculptHistory.pushEntityChanges(player, level, "实体等距排列 (" + createdIds.size() + " 个)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已沿视角方向等距排列生成 " + createdIds.size() + " 个展示实体（间距 " + step + "m，支持撤销）", false);
+            }
+            case "toggle_bright" -> {
+                boolean anyLit = false;
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    boolean curBright = nbt.contains("brightness", 10);
+                    if (curBright) {
+                        nbt.remove("brightness");
+                    } else {
+                        CompoundTag br = new CompoundTag();
+                        br.putInt("block", 15);
+                        br.putInt("sky", 15);
+                        nbt.put("brightness", br);
+                        anyLit = true;
+                    }
+                    disp.load(nbt);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "切换实体自发光 (" + count + " 个)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, anyLit
+                        ? ("已开启 " + count + " 个展示实体的满亮度自发光（夜晚清晰可见！）")
+                        : ("已关闭 " + count + " 个展示实体的自发光（恢复随环境光暗变化）"), false);
+            }
             default -> {}
+        }
+    }
+
+    public static void handleEntityTemplateOp(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.hasBuilderPermission(player)) {
+            ServerEvents.syncPlayerState(player, "展示实体模板需要创造模式或 OP 权限", true);
+            return;
+        }
+        ServerLevel level = player.serverLevel();
+        String op = tag.getString("op");
+        try {
+            switch (op) {
+                case "list" -> {
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.templateList(EntityTemplateCodec.listTemplates()));
+                }
+                case "save" -> {
+                    int[] ids = tag.getIntArray("ids");
+                    List<Display> displays = new ArrayList<>();
+                    for (int id : ids) {
+                        Entity e = level.getEntity(id);
+                        if (e instanceof Display d && !d.isRemoved()) displays.add(d);
+                    }
+                    if (displays.isEmpty()) {
+                        ServerEvents.syncPlayerState(player, "请先选中至少 1 个展示实体再保存为模板", true);
+                        return;
+                    }
+                    String name = tag.getString("name");
+                    int saved = EntityTemplateCodec.saveGroup(name, displays);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.templateList(EntityTemplateCodec.listTemplates()));
+                    ServerEvents.syncPlayerState(player, "已保存展示实体模板「" + EntityTemplateCodec.sanitizeName(name) + "」（含 " + saved + " 个实体）", false);
+                }
+                case "spawn" -> {
+                    String name = tag.getString("name");
+                    float yaw = tag.getFloat("yaw");
+                    float scale = tag.contains("scale") ? tag.getFloat("scale") : 1.0f;
+                    net.minecraft.world.phys.Vec3 pos = new net.minecraft.world.phys.Vec3(
+                            tag.getDouble("x"), tag.getDouble("y"), tag.getDouble("z"));
+                    List<Display> spawned = EntityTemplateCodec.spawnGroup(level, name, pos, yaw, scale);
+                    if (spawned.isEmpty()) {
+                        ServerEvents.syncPlayerState(player, "模板「" + name + "」不存在或为空", true);
+                        return;
+                    }
+                    List<SculptHistory.BlockChange> blockChanges = new ArrayList<>();
+                    List<SculptHistory.EntityChange> entityChanges = new ArrayList<>();
+                    int[] newIds = new int[spawned.size()];
+                    for (int i = 0; i < spawned.size(); i++) {
+                        Display d = spawned.get(i);
+                        newIds[i] = d.getId();
+                        DisplayCollisionUtil.syncBarriers(level, d, blockChanges);
+                        entityChanges.add(new SculptHistory.EntityChange(d.getUUID(), null, DisplayCollisionUtil.captureFullNbt(d)));
+                    }
+                    SculptHistory.pushEntityChanges(player, level, "粘贴实体模板: " + name, blockChanges, entityChanges);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(newIds));
+                    ServerEvents.syncPlayerState(player, "已粘贴实体模板「" + name + "」（" + spawned.size() + " 个实体，已自动选中，支持撤销）", false);
+                }
+                case "delete" -> {
+                    String name = tag.getString("name");
+                    boolean ok = EntityTemplateCodec.deleteTemplate(name);
+                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.templateList(EntityTemplateCodec.listTemplates()));
+                    ServerEvents.syncPlayerState(player, ok ? ("已删除实体模板: " + name) : ("删除实体模板失败: " + name), !ok);
+                }
+                default -> {}
+            }
+        } catch (Exception e) {
+            ServerEvents.syncPlayerState(player, "实体模板操作失败: " + e.getMessage(), true);
         }
     }
 
@@ -914,11 +1033,31 @@ public final class ServerStandaloneHandler {
         boolean bold = tag.getBoolean("bold");
         boolean italic = tag.getBoolean("italic");
         boolean shadow = !tag.contains("shadow") || tag.getBoolean("shadow");
+        boolean fullBright = !tag.contains("fullBright") || tag.getBoolean("fullBright");
         int bgMode = tag.getInt("bgMode");
 
-        Component comp = parseFormattedText(rawText, defaultColor, bold, italic);
+        Component comp = null;
+        if (tag.contains("richJson", 8)) {
+            String richJson = tag.getString("richJson");
+            if (!richJson.isEmpty()) {
+                try {
+                    comp = Component.Serializer.fromJson(richJson);
+                } catch (Exception ignored) {}
+            }
+        }
+        if (comp == null) {
+            comp = parseFormattedText(rawText, defaultColor, bold, italic);
+        }
         nbt.putString("text", Component.Serializer.toJson(comp));
         nbt.putBoolean("shadow", shadow);
+        if (fullBright) {
+            CompoundTag br = new CompoundTag();
+            br.putInt("block", 15);
+            br.putInt("sky", 15);
+            nbt.put("brightness", br);
+        } else {
+            nbt.remove("brightness");
+        }
         if (bgMode == 0) {
             nbt.putBoolean("default_background", true);
             nbt.remove("background");
@@ -942,6 +1081,7 @@ public final class ServerStandaloneHandler {
         if (raw == null || raw.isEmpty()) {
             return Component.literal("").withStyle(baseStyle);
         }
+        raw = raw.replace("\\n", "\n");
         MutableComponent root = Component.empty();
         Style cur = baseStyle;
         StringBuilder buf = new StringBuilder();
@@ -950,6 +1090,24 @@ public final class ServerStandaloneHandler {
             char c = raw.charAt(i);
             if ((c == '&' || c == '§') && i + 1 < len) {
                 char next = raw.charAt(i + 1);
+                // Font tag: &{uniform} / &{alt} / &{illageralt} / &{default}
+                if (next == '{') {
+                    int endBrace = raw.indexOf('}', i + 2);
+                    if (endBrace > i + 2) {
+                        String fontId = raw.substring(i + 2, endBrace).trim();
+                        if (!fontId.contains(":")) fontId = "minecraft:" + fontId;
+                        ResourceLocation rl = ResourceLocation.tryParse(fontId);
+                        if (rl != null) {
+                            if (!buf.isEmpty()) {
+                                root.append(Component.literal(buf.toString()).withStyle(cur));
+                                buf.setLength(0);
+                            }
+                            cur = cur.withFont(rl);
+                            i = endBrace;
+                            continue;
+                        }
+                    }
+                }
                 if (next == '#' && i + 7 < len) {
                     String hex = raw.substring(i + 2, i + 8);
                     try {
@@ -979,6 +1137,8 @@ public final class ServerStandaloneHandler {
                         cur = cur.withUnderlined(true);
                     } else if (cf == ChatFormatting.STRIKETHROUGH) {
                         cur = cur.withStrikethrough(true);
+                    } else if (cf == ChatFormatting.OBFUSCATED) {
+                        cur = cur.withObfuscated(true);
                     } else if (cf.isColor()) {
                         cur = cur.withColor(cf);
                     }

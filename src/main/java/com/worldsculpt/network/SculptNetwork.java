@@ -56,6 +56,14 @@ public final class SculptNetwork {
         CHANNEL.registerMessage(packetId++, S2CLoanStatePacket.class,
                 S2CLoanStatePacket::encode, S2CLoanStatePacket::decode, S2CLoanStatePacket::handle,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+
+        CHANNEL.registerMessage(packetId++, S2CMaterialStockPacket.class,
+                S2CMaterialStockPacket::encode, S2CMaterialStockPacket::decode, S2CMaterialStockPacket::handle,
+                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+
+        CHANNEL.registerMessage(packetId++, S2CSharedProjectionPacket.class,
+                S2CSharedProjectionPacket::encode, S2CSharedProjectionPacket::decode, S2CSharedProjectionPacket::handle,
+                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
     }
 
     public static void sendToServer(Object msg) {

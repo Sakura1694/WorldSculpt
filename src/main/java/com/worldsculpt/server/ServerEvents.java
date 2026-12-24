@@ -68,6 +68,7 @@ public final class ServerEvents {
             case EDIT_BLOCK_STATE -> ServerStandaloneHandler.handleEditBlockState(player, pkt.data);
             case BUILDER_CLICK_OP -> ServerStandaloneHandler.handleBuilderClickOp(player, pkt.data);
             case DISPLAY_ENTITY_OP -> ServerStandaloneHandler.handleDisplayEntityOp(player, pkt.data);
+            case ENTITY_TEMPLATE_OP -> ServerStandaloneHandler.handleEntityTemplateOp(player, pkt.data);
             default -> ServerSculptEngine.handleAction(player, pkt);
         }
     }

@@ -11,11 +11,13 @@ import java.util.List;
 import java.util.function.Supplier;
 
 /**
- * Syncs Display Entity multi-selection IDs and live 3D Display Copy/Cut-Move preview boxes from server to client.
+ * Syncs Display Entity multi-selection IDs, live 3D Display Copy/Cut-Move preview boxes,
+ * and saved .wsent Display Entity group template names from server to client.
  */
 public final class S2CDisplayStatePacket {
     public static final int KIND_SELECT_IDS        = 0;
     public static final int KIND_CLIPBOARD_PREVIEW = 1;
+    public static final int KIND_TEMPLATE_LIST     = 2;
 
     public record PreviewBox(float relX, float relY, float relZ,
                              float sizeX, float sizeY, float sizeZ, int entityKind) {}
@@ -24,20 +26,27 @@ public final class S2CDisplayStatePacket {
     public final int[] entityIds;
     public final boolean isCut;
     public final List<PreviewBox> previewBoxes;
+    public final List<String> templateNames;
 
-    private S2CDisplayStatePacket(int kind, int[] entityIds, boolean isCut, List<PreviewBox> previewBoxes) {
+    private S2CDisplayStatePacket(int kind, int[] entityIds, boolean isCut,
+                                  List<PreviewBox> previewBoxes, List<String> templateNames) {
         this.kind = kind;
         this.entityIds = entityIds != null ? entityIds : new int[0];
         this.isCut = isCut;
         this.previewBoxes = previewBoxes != null ? previewBoxes : List.of();
+        this.templateNames = templateNames != null ? templateNames : List.of();
     }
 
     public static S2CDisplayStatePacket selectIds(int[] ids) {
-        return new S2CDisplayStatePacket(KIND_SELECT_IDS, ids, false, List.of());
+        return new S2CDisplayStatePacket(KIND_SELECT_IDS, ids, false, List.of(), List.of());
     }
 
     public static S2CDisplayStatePacket clipboardPreview(boolean isCut, List<PreviewBox> boxes) {
-        return new S2CDisplayStatePacket(KIND_CLIPBOARD_PREVIEW, new int[0], isCut, boxes);
+        return new S2CDisplayStatePacket(KIND_CLIPBOARD_PREVIEW, new int[0], isCut, boxes, List.of());
+    }
+
+    public static S2CDisplayStatePacket templateList(List<String> names) {
+        return new S2CDisplayStatePacket(KIND_TEMPLATE_LIST, new int[0], false, List.of(), names);
     }
 
     public static void encode(S2CDisplayStatePacket pkt, FriendlyByteBuf buf) {
@@ -54,6 +63,10 @@ public final class S2CDisplayStatePacket {
             buf.writeFloat(pb.sizeZ());
             buf.writeVarInt(pb.entityKind());
         }
+        buf.writeVarInt(pkt.templateNames.size());
+        for (String name : pkt.templateNames) {
+            buf.writeUtf(name, 128);
+        }
     }
 
     public static S2CDisplayStatePacket decode(FriendlyByteBuf buf) {
@@ -69,7 +82,12 @@ public final class S2CDisplayStatePacket {
                     buf.readVarInt()
             ));
         }
-        return new S2CDisplayStatePacket(kind, ids, isCut, boxes);
+        List<String> templates = new ArrayList<>();
+        if (buf.isReadable()) {
+            int tc = buf.readVarInt();
+            for (int i = 0; i < tc; i++) templates.add(buf.readUtf(128));
+        }
+        return new S2CDisplayStatePacket(kind, ids, isCut, boxes, templates);
     }
 
     public static void handle(S2CDisplayStatePacket pkt, Supplier<NetworkEvent.Context> ctxSupplier) {

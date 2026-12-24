@@ -54,20 +54,26 @@ public final class C2SActionPacket {
         PROJECTION_LOAN_REPAY, // Repay specific or all owed blocks from expanded/paged inventory + backpacks/shulkers
         PROJECTION_LOAN_SET_LIMIT, // OP-only: adjust server projection credit limit (0 = unlimited)
         PROJECTION_LOAN_RECONCILE, // OP-only: clear an UNCERTAIN/PENDING settlement after audit
+        PROJECTION_COUNT_STOCK,    // Request PocketPages/vanilla stock count for MaterialListScreen
+        PROJECTION_SHARE,          // Broadcast active projection placement to teammates in same dimension
 
-        // Geometry, Curves & Extrude
+        // Geometry, Curves, Spline/Sweep & Extrude
         GEOMETRY_APPLY,
+        SPLINE_APPLY,              // Multi-point Catmull-Rom road / curved bridge-wall / clipboard section sweep
         EXTRUDE_APPLY,
 
         // Radial Array & 3D Deform
         ROTATE_COPIES_APPLY,
         DEFORM_APPLY,
 
-        // Terrain Brushes (12 brushes) + Shatter tool
+        // Terrain Brushes (12 brushes + masks/gradient), Flood Fill/Drain, Nature Trees/Boulders + Shatter tool
         BRUSH_APPLY,
         SHATTER_APPLY,
+        FLOOD_FILL_APPLY,          // Horizontal flood-fill water or drain water/kelp
+        NATURE_GEN_APPLY,          // Procedural pine / broadleaf / banyan / boulder generator
+        GRADIENT_FILL_APPLY,       // Selection Y-height gradient fill (bottom pattern -> top pattern with noise)
 
-        // Builder Capabilities, Quick World Controls, Attributes & Display Entities
+        // Builder Capabilities, Quick World Controls, Attributes, Undo Jump & Display Entities
         SYNC_CAPABILITIES,
         SET_GAMEMODE,
         WORLD_CONTROL,         // time / weather quick buttons
@@ -75,7 +81,9 @@ public final class C2SActionPacket {
         SCAN_SELECTION_ATTRS,  // scan block types & properties in selection for batch attribute edit
         BATCH_EDIT_BLOCK_STATE,// batch set property on matching blocks in selection
         BUILDER_CLICK_OP,      // Tinker / ReplaceMode / ForcePlace / AngelPlace / Bulldozer break
-        DISPLAY_ENTITY_OP      // spawn / move / scale / rotate / duplicate / snap / delete / setText
+        DISPLAY_ENTITY_OP,     // spawn / move / scale / rotate / duplicate / snap / delete / setText / linearArray
+        ENTITY_TEMPLATE_OP,    // save / list / load / delete .wsent display-entity group templates
+        UNDO_TO_INDEX          // jump undo back N steps from visual history panel
     }
 
     public final ActionType action;

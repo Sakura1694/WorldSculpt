@@ -45,16 +45,36 @@ public final class PaletteStorage {
         }
     }
 
+    public static class SavedProjectionAnchor {
+        public String fileName = "";
+        public int originX, originY, originZ;
+        public int rotY;
+        public boolean flipX, flipZ;
+        public int layerMode;
+        public int layerY;
+        public int phaseMode;
+        public int renderRadius;
+    }
+
     public static class StorageData {
-        public int previewQuality = 0; // 0 = 纹理+外框(同时展示), 1 = 仅真纹理, 2 = 仅外框, 3 = 关闭
+        public int previewQuality = 0; // 0 = 纹理+外框(同时展示), 1 = 仅真纹理, 2 = 仅外框/彩块, 3 = 关闭
         public int hudPosition = 0;    // 0 = 地图右(默认 x=112,y=8), 1 = 右上, 2 = 右下, 3 = 左下, 4 = 隐藏
         public int hudConfigVersion = 2;
         public boolean hudVisible = true;
         public boolean hudUseCustomPos = false;
-        public float hudRelX = 0.22f;  // 0.0 .. 1.0 normalized screen X
-        public float hudRelY = 0.02f;  // 0.0 .. 1.0 normalized screen Y
-        public float hudScale = 1.0f;  // 0.6 .. 1.6
-        public float hudAlpha = 0.74f; // 0.0 .. 1.0
+        public float hudRelX = 0.22f;
+        public float hudRelY = 0.02f;
+        public float hudScale = 1.0f;
+        public float hudAlpha = 0.74f;
+
+        // v2.0.0 UI opacity, Peek-Hide mode, Projection alpha/LOD & saved anchor
+        public float uiAlpha = 0.92f;          // 0.25 .. 1.00 main GUI transparency
+        public boolean peekToggleMode = false; // false = hold key to peek-hide; true = tap to toggle
+        public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
+        public boolean projectionFarLod = true;
+        public int projectionNearTexRadius = 56;
+        public SavedProjectionAnchor lastProjection = null;
+
         public List<String> recentBlocks = new ArrayList<>();
         public List<SavedPalette> savedPalettes = new ArrayList<>();
     }
@@ -93,6 +113,9 @@ public final class PaletteStorage {
                     loaded.hudAlpha = Math.max(0.0f, Math.min(1.0f, loaded.hudAlpha));
                     loaded.hudRelX = Math.max(0.0f, Math.min(0.95f, loaded.hudRelX));
                     loaded.hudRelY = Math.max(0.0f, Math.min(0.95f, loaded.hudRelY));
+                    loaded.uiAlpha = loaded.uiAlpha <= 0.01f ? 0.92f : Math.max(0.25f, Math.min(1.0f, loaded.uiAlpha));
+                    loaded.projectionAlpha = loaded.projectionAlpha <= 0.01f ? 0.58f : Math.max(0.15f, Math.min(0.95f, loaded.projectionAlpha));
+                    loaded.projectionNearTexRadius = loaded.projectionNearTexRadius <= 0 ? 56 : Math.max(24, Math.min(128, loaded.projectionNearTexRadius));
                     data = loaded;
                     return;
                 }
@@ -171,6 +194,11 @@ public final class PaletteStorage {
         d.savedPalettes.add(new SavedPalette("中式黛瓦", List.of(
                 new WeightedBlock("minecraft:deepslate_tile_stairs", 60),
                 new WeightedBlock("minecraft:deepslate_tiles", 40)
+        )));
+        d.savedPalettes.add(new SavedPalette("雪山岩壁", List.of(
+                new WeightedBlock("minecraft:stone", 45),
+                new WeightedBlock("minecraft:andesite", 30),
+                new WeightedBlock("minecraft:snow_block", 25)
         )));
         return d;
     }

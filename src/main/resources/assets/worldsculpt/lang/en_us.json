@@ -26,5 +26,7 @@
   "key.worldsculpt.projection_layer_up": "Projection: Layer Up",
   "key.worldsculpt.projection_layer_down": "Projection: Layer Down",
   "key.worldsculpt.projection_toggle": "Projection: Toggle Visibility",
-  "key.worldsculpt.projection_loan_place": "Projection: Place / Loan Aimed Block"
+  "key.worldsculpt.projection_loan_place": "Projection: Place / Chain-Loan Aimed Block",
+  "key.worldsculpt.peek_hide_ui": "UI: Temporarily Peek-Hide Panel",
+  "key.worldsculpt.toggle_light_overlay": "Overlay: Toggle Mob-Spawn Light Level"
 }

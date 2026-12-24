@@ -12,6 +12,7 @@ import com.worldsculpt.common.ConvexHullUtil;
 import com.worldsculpt.common.DeformUtil;
 import com.worldsculpt.common.GeometryParams;
 import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.common.SplineUtil;
 import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.S2CDisplayStatePacket;
 import com.worldsculpt.network.S2CPreviewDataPacket;
@@ -25,6 +26,7 @@ import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.Sheets;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
@@ -34,6 +36,7 @@ import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -47,12 +50,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * High-FPS 3D world renderer for WorldSculpt v1.2.0:
- * - No-depth-write translucent overlay pass: world blocks occlude normally, while wireframes NEVER self-occlude!
- * - Accurate multi-shape selections (Cuboid, Poly2D, true 3D Convex Hull, Ellipsoid, Cylinder, Magic voxel surface)
- * - Full-featured Curve/Bridge preview (start/end anchors, guide curve polyline, ghost blocks)
- * - Axiom-style wireframes for Geometry (incl. Torus), 3D Deform, Rotate Copies, Stack, and Extrude
- * - Real-time 3D Symmetry guide (X/Z/XZ/Y mirrors, arbitrary-axis 3D rotation, linear array) + live placement ghost preview
+ * High-FPS 3D world renderer for WorldSculpt v2.0.0:
+ * - Static GPU VBO (GhostMeshVbo) with 6-way solid-neighbor face culling for ALL 3D previews
+ * - 16x16x16 Chunked GPU VBO (ChunkedProjectionVbo) with frustum culling & near-tex/far-shell LOD
+ * - No-depth-write translucent overlay pass: world blocks occlude normally, wireframes NEVER self-occlude
+ * - Display Entity hover highlight gated strictly to Display Workshop mode (clean immersion in normal play!)
+ * - Mob-spawn Light Level Overlay (red = always spawnable, yellow = night spawnable)
  */
 public final class WorldPreviewRenderer {
     private static final int[][] BOX_EDGES = {
@@ -77,18 +80,20 @@ public final class WorldPreviewRenderer {
 
         ClientState state = ClientState.get();
         ClientProjection proj = ClientProjection.get();
+        boolean displayActive = state.isDisplayWorkshopActive();
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
-                || state.hasSelectedDisplays()
-                || state.hoveredDisplayEntityId >= 0
-                || state.displayPreviewActive
+                || state.lightOverlayEnabled
+                || (displayActive && (state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
         PoseStack poseStack = event.getPoseStack();
+        Matrix4f projMat = event.getProjectionMatrix();
+        Frustum frustum = event.getFrustum();
         MultiBufferSource.BufferSource buffers = mc.renderBuffers().bufferSource();
 
         List<OverlayBox> overlayBoxes = new ArrayList<>();
@@ -102,18 +107,18 @@ public final class WorldPreviewRenderer {
             renderSelection(poseStack, buffers, state, overlayBoxes, overlayTris);
         }
 
-        // 2. Blueprint / Cut-Move preview
+        // 2. Blueprint / Cut-Move preview (GPU VBO!)
         if (state.toolMode == ClientState.ToolMode.BLUEPRINT) {
             if (state.randomStampActive) {
                 renderRandomStampTarget(poseStack, buffers);
             } else if (state.clipboardPreview != null && state.clipboardPreview.hasData) {
-                renderBlueprintPreview(poseStack, buffers, state, overlayBoxes);
+                renderBlueprintPreview(poseStack, projMat, buffers, state, overlayBoxes);
             }
         }
 
-        // 3. Live Preview (Geometry/Curve/Torus, Stack, Rotate Copies, 3D Deform, Extrude)
+        // 3. Live Preview (Geometry/Curve/Torus/Spline/Nature, Stack, Rotate Copies, 3D Deform, Extrude - GPU VBO!)
         if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
-            renderLivePreview(poseStack, buffers, state, overlayBoxes);
+            renderLivePreview(poseStack, projMat, buffers, state, overlayBoxes);
         }
 
         // 4. Terrain Brush & Shatter Tool 3D projection
@@ -126,12 +131,19 @@ public final class WorldPreviewRenderer {
             renderSymmetryGuide(poseStack, buffers, mc, state, overlayBoxes);
         }
 
-        // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview
-        renderDisplayEntityVisuals(poseStack, buffers, mc, state, overlayBoxes);
+        // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
+        if (displayActive) {
+            renderDisplayEntityVisuals(poseStack, buffers, mc, state, overlayBoxes);
+        }
 
-        // 7. Persistent Blueprint Projection (Hologram + Layer Frame + Red/Orange/Purple Validation)
+        // 7. Persistent Blueprint Projection 2.0 (16x16x16 Chunked GPU VBO + Zone/Phase/Validation!)
         if (proj.active && proj.visible) {
-            renderBlueprintProjection(poseStack, buffers, mc, proj, overlayBoxes);
+            renderBlueprintProjection(poseStack, projMat, frustum, camPos, buffers, mc, proj, overlayBoxes);
+        }
+
+        // 8. Mob-Spawn Light Level Overlay
+        if (state.lightOverlayEnabled) {
+            renderLightLevelOverlay(poseStack, buffers, mc);
         }
 
         // Flush translucent non-depth-writing overlays FIRST (so they respect world depth, NEVER self-occlude, and lines stay 100% crisp on top!)
@@ -346,7 +358,7 @@ public final class WorldPreviewRenderer {
         drawHorizontalEllipse(ps, lines, p.getX() + 0.5, p.getY() + 0.05, p.getZ() + 0.5, 2.5, 2.5, 24, 0.35f, 1.0f, 0.55f, 0.7f);
     }
 
-    private static void renderBlueprintPreview(PoseStack ps, MultiBufferSource.BufferSource buffers, ClientState state,
+    private static void renderBlueprintPreview(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers, ClientState state,
                                                List<OverlayBox> overlayBoxes) {
         int q = PaletteStorage.get().previewQuality; // 0=纹理+外框, 1=仅真纹理, 2=仅外框, 3=关闭
         if (q == 3) return;
@@ -394,14 +406,15 @@ public final class WorldPreviewRenderer {
         drawLine(ps, lines, cx, cy, cz, cx + fwd.getX() * arrowLen, cy, cz + fwd.getZ() * arrowLen, 1.0f, 0.95f, 0.3f, 0.9f);
 
         if (showTex && cp.detailLevel != S2CPreviewDataPacket.DETAIL_BOX_ONLY) {
-            renderGhostMesh(ps, buffers, state.getBlueprintGhostMesh(), target.getX(), target.getY(), target.getZ(),
-                    state.pasteLocked ? 0.64f : 0.55f, overlayBoxes);
+            GhostMeshVbo.renderBlueprintMesh(ps, projMat, state.getBlueprintGhostMesh(),
+                    target.getX(), target.getY(), target.getZ(),
+                    state.pasteLocked ? 0.64f : 0.55f);
         }
     }
 
-    // ==================== 3. UNIVERSAL LIVE PREVIEW (GEOMETRY, CURVE, DEFORM, ARRAY, STACK, EXTRUDE) ====================
+    // ==================== 3. UNIVERSAL LIVE PREVIEW (GEOMETRY, CURVE, SPLINE, NATURE, DEFORM, ARRAY, STACK, EXTRUDE) ====================
 
-    private static void renderLivePreview(PoseStack ps, MultiBufferSource.BufferSource buffers, ClientState state,
+    private static void renderLivePreview(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers, ClientState state,
                                           List<OverlayBox> overlayBoxes) {
         int q = PaletteStorage.get().previewQuality; // 0=纹理+外框, 1=仅真纹理, 2=仅外框, 3=关闭
         if (q == 3) return;
@@ -455,7 +468,6 @@ public final class WorldPreviewRenderer {
                 }
             }
         } else if (state.liveSubMode == ClientState.LiveSubMode.DEFORM && state.selMin != null && state.selMax != null) {
-            // Show original source selection box in warm coral/gold (Axiom style!)
             if (showWire) {
                 overlayBoxes.add(new OverlayBox(state.selMin.getX(), state.selMin.getY(), state.selMin.getZ(),
                         state.selMax.getX() + 1, state.selMax.getY() + 1, state.selMax.getZ() + 1,
@@ -467,7 +479,6 @@ public final class WorldPreviewRenderer {
         } else if (state.liveSubMode == ClientState.LiveSubMode.GEOMETRY) {
             BlockPos curPos = state.getCurrentGeoOrigin();
             if (state.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {
-                // Distinct green start marker + orange aim/end marker + crisp cyan spline guide!
                 drawWireBox(ps, lines, curPos.getX() - 0.01, curPos.getY() - 0.01, curPos.getZ() - 0.01,
                         curPos.getX() + 1.01, curPos.getY() + 1.01, curPos.getZ() + 1.01,
                         1.0f, 0.60f, 0.18f, 0.96f);
@@ -484,11 +495,35 @@ public final class WorldPreviewRenderer {
                     drawTorusGuideRings(ps, lines, curPos, state.geoParams);
                 }
             }
+        } else if (state.liveSubMode == ClientState.LiveSubMode.SPLINE) {
+            // Draw multi-point Catmull-Rom control anchors & live curve polyline
+            List<BlockPos> pts = new ArrayList<>(state.splinePoints);
+            BlockPos aim = state.getCurrentGeoOrigin();
+            drawWireBox(ps, lines, aim.getX() - 0.01, aim.getY() - 0.01, aim.getZ() - 0.01,
+                    aim.getX() + 1.01, aim.getY() + 1.01, aim.getZ() + 1.01, 1.0f, 0.62f, 0.18f, 0.96f);
+            for (int i = 0; i < pts.size(); i++) {
+                BlockPos cp = pts.get(i);
+                float r = (i == 0) ? 0.25f : 0.35f;
+                float g = (i == 0) ? 1.0f : 0.92f;
+                float b = (i == 0) ? 0.45f : 1.0f;
+                drawWireBox(ps, lines, cp.getX() - 0.01, cp.getY() - 0.01, cp.getZ() - 0.01,
+                        cp.getX() + 1.01, cp.getY() + 1.01, cp.getZ() + 1.01, r, g, b, 0.98f);
+            }
+            if (pts.isEmpty() || !pts.get(pts.size() - 1).equals(aim)) pts.add(aim);
+            if (pts.size() >= 2) {
+                List<SplineUtil.SamplePoint> samples = SplineUtil.sampleSpline(pts, 0.75);
+                for (int i = 1; i < samples.size(); i++) {
+                    SplineUtil.SamplePoint a = samples.get(i - 1);
+                    SplineUtil.SamplePoint b = samples.get(i);
+                    drawLine(ps, lines, a.x(), a.y() + 0.5, a.z(), b.x(), b.y() + 0.5, b.z(), 0.32f, 0.96f, 1.0f, 0.95f);
+                }
+            }
+        } else if (state.liveSubMode == ClientState.LiveSubMode.NATURE) {
+            drawAnchorCube(ps, lines, state.getCurrentGeoOrigin());
         }
 
         ClientState.GhostMesh mesh = state.getLiveGhostMesh();
 
-        // Axiom-style crisp cyan outer wireframe for Geometry, 3D Deform, and Extrude
         boolean hasCustomPerCopyWire = (state.liveSubMode == ClientState.LiveSubMode.ROTATE_COPIES
                 || state.liveSubMode == ClientState.LiveSubMode.STACK);
         if (showWire && !hasCustomPerCopyWire && mesh.minBound != null && mesh.maxBound != null) {
@@ -508,7 +543,7 @@ public final class WorldPreviewRenderer {
         }
 
         if (showTex) {
-            renderGhostMesh(ps, buffers, mesh, 0, 0, 0, 0.58f, overlayBoxes);
+            GhostMeshVbo.renderLiveMesh(ps, projMat, mesh, 0, 0, 0, 0.58f);
         }
     }
 
@@ -553,38 +588,6 @@ public final class WorldPreviewRenderer {
         } else {
             drawHorizontalEllipse(ps, lines, cx, cy, cz, rOuter, rOuter, 48, 0.40f, 0.95f, 1.0f, 0.85f);
             drawHorizontalEllipse(ps, lines, cx, cy, cz, rInner, rInner, 36, 0.40f, 0.95f, 1.0f, 0.60f);
-        }
-    }
-
-    private static void renderGhostMesh(PoseStack poseStack, MultiBufferSource.BufferSource buffers,
-                                        ClientState.GhostMesh mesh, int offsetX, int offsetY, int offsetZ,
-                                        float alpha, List<OverlayBox> overlayBoxes) {
-        if (mesh.detailLevel == S2CPreviewDataPacket.DETAIL_FULL_BLOCKS && !mesh.fullBlocks.isEmpty()) {
-            RenderSystem.enableBlend();
-            VertexConsumer vc = buffers.getBuffer(Sheets.translucentCullBlockSheet());
-            for (ClientState.CachedGhostBlock gb : mesh.fullBlocks) {
-                poseStack.pushPose();
-                poseStack.translate(offsetX + gb.dx(), offsetY + gb.dy(), offsetZ + gb.dz());
-                PoseStack.Pose pose = poseStack.last();
-                for (ClientState.TintedQuad tq : gb.quads()) {
-                    vc.putBulkData(pose, tq.quad(), tq.r(), tq.g(), tq.b(), alpha,
-                            LightTexture.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, true);
-                }
-                poseStack.popPose();
-            }
-            return;
-        }
-
-        if (!mesh.colorVoxels.isEmpty()) {
-            float cAlpha = Math.max(0.28f, alpha - 0.14f);
-            for (ClientState.PreviewVoxel v : mesh.colorVoxels) {
-                float x0 = offsetX + v.dx() + 0.02f, y0 = offsetY + v.dy() + 0.02f, z0 = offsetZ + v.dz() + 0.02f;
-                float x1 = offsetX + v.dx() + 0.98f, y1 = offsetY + v.dy() + 0.98f, z1 = offsetZ + v.dz() + 0.98f;
-                float r = (((v.argbColor() >> 16) & 0xFF) / 255.0f) * 0.78f + 0.18f;
-                float g = (((v.argbColor() >> 8) & 0xFF) / 255.0f) * 0.82f + 0.18f;
-                float b = Math.min(1.0f, ((v.argbColor() & 0xFF) / 255.0f) * 0.85f + 0.22f);
-                overlayBoxes.add(new OverlayBox(x0, y0, z0, x1, y1, z1, r, g, b, cAlpha));
-            }
         }
     }
 
@@ -871,13 +874,14 @@ public final class WorldPreviewRenderer {
         }
     }
 
-    // ==================== 7. PERSISTENT BLUEPRINT PROJECTION (HOLOGRAM + VALIDATION) ====================
+    // ==================== 7. PERSISTENT BLUEPRINT PROJECTION 2.0 (16x16x16 CHUNKED GPU VBO) ====================
 
-    private static void renderBlueprintProjection(PoseStack ps, MultiBufferSource.BufferSource buffers,
+    private static void renderBlueprintProjection(PoseStack ps, Matrix4f projMat, Frustum frustum, Vec3 camPos,
+                                                  MultiBufferSource.BufferSource buffers,
                                                   Minecraft mc, ClientProjection proj, List<OverlayBox> overlayBoxes) {
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
 
-        // A. Overall projection bounding box + active layer slice guide frame
+        // A. Overall projection bounding box + active layer slice frame + active zone box
         BlockPos wMin = proj.getWorldMinCorner();
         BlockPos wSize = proj.getWorldSize();
         double bx0 = wMin.getX() - 0.015, by0 = wMin.getY() - 0.015, bz0 = wMin.getZ() - 0.015;
@@ -889,90 +893,58 @@ public final class WorldPreviewRenderer {
             float pulse = 0.72f + 0.28f * (float) Math.sin(System.currentTimeMillis() * 0.008);
             drawWireBox(ps, lines, bx0, by0, bz0, bx1, by1, bz1, 1.0f, 0.88f, 0.25f, pulse);
         } else {
-            drawWireBox(ps, lines, bx0, by0, bz0, bx1, by1, bz1, 0.28f, 0.85f, 1.0f, 0.65f);
+            drawWireBox(ps, lines, bx0, by0, bz0, bx1, by1, bz1, 0.28f, 0.85f, 1.0f, 0.55f);
             if (proj.layerMode == ClientProjection.LAYER_SINGLE || proj.layerMode == ClientProjection.LAYER_BELOW) {
                 double ly0 = proj.originY + proj.layerY - 0.01;
                 double ly1 = proj.originY + proj.layerY + 1.01;
-                drawWireBox(ps, lines, bx0, ly0, bz0, bx1, ly1, bz1, 1.0f, 0.86f, 0.24f, 0.92f);
+                drawWireBox(ps, lines, bx0, ly0, bz0, bx1, ly1, bz1, 1.0f, 0.86f, 0.24f, 0.90f);
             }
-        }
-
-        // B. Missing blocks: real translucent block textures (up to MAX_RENDER_FULL_TEX) + colored boxes beyond
-        if (!proj.cachedMissing.isEmpty()) {
-            int quality = PaletteStorage.get().previewQuality;
-            boolean allowTex = (quality == 0 || quality == 1);
-            float alpha = proj.positioningMode ? 0.50f : 0.58f;
-
-            BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
-            RandomSource rand = RandomSource.create(42L);
-            java.util.Map<BlockState, List<BakedQuad>> quadCache = allowTex ? new java.util.HashMap<>() : null;
-            VertexConsumer texVc = allowTex ? buffers.getBuffer(Sheets.translucentCullBlockSheet()) : null;
-
-            int count = proj.cachedMissing.size();
-            for (int i = 0; i < count; i++) {
-                ClientProjection.RenderEntry entry = proj.cachedMissing.get(i);
-                BlockPos bp = entry.worldPos();
-                BlockState st = entry.expectedState();
-
-                if (allowTex && i < ClientProjection.MAX_RENDER_FULL_TEX) {
-                    List<BakedQuad> quads = quadCache.get(st);
-                    if (quads == null) {
-                        quads = new ArrayList<>();
-                        BakedModel model = dispatcher.getBlockModel(st);
-                        for (Direction dir : Direction.values()) {
-                            rand.setSeed(42L);
-                            quads.addAll(model.getQuads(st, dir, rand, ModelData.EMPTY, null));
-                        }
-                        rand.setSeed(42L);
-                        quads.addAll(model.getQuads(st, null, rand, ModelData.EMPTY, null));
-                        quadCache.put(st, quads);
-                    }
-                    if (!quads.isEmpty()) {
-                        ps.pushPose();
-                        ps.translate(bp.getX(), bp.getY(), bp.getZ());
-                        PoseStack.Pose pose = ps.last();
-                        for (BakedQuad q : quads) {
-                            float shade = switch (q.getDirection()) {
-                                case DOWN -> 0.62f;
-                                case NORTH, SOUTH -> 0.82f;
-                                case EAST, WEST -> 0.72f;
-                                default -> 1.0f;
-                            };
-                            texVc.putBulkData(pose, q, 0.86f * shade, 0.96f * shade, 1.0f * shade, alpha,
-                                    LightTexture.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, true);
-                        }
-                        ps.popPose();
-                    }
-                } else {
-                    int mapCol = st.getMapColor(mc.level, bp).col;
-                    float r = (((mapCol >> 16) & 0xFF) / 255.0f) * 0.75f + 0.18f;
-                    float g = (((mapCol >> 8) & 0xFF) / 255.0f) * 0.80f + 0.18f;
-                    float b = Math.min(1.0f, ((mapCol & 0xFF) / 255.0f) * 0.85f + 0.22f);
-                    overlayBoxes.add(new OverlayBox(bp.getX() + 0.02f, bp.getY() + 0.02f, bp.getZ() + 0.02f,
-                            bp.getX() + 0.98f, bp.getY() + 0.98f, bp.getZ() + 0.98f, r, g, b, 0.36f));
+            if (proj.isZoneClipped()) {
+                double zx0 = proj.getActiveZoneMinX() - 0.02, zy0 = proj.getActiveZoneMinY() - 0.02, zz0 = proj.getActiveZoneMinZ() - 0.02;
+                double zx1 = proj.getActiveZoneMaxX() + 1.02, zy1 = proj.getActiveZoneMaxY() + 1.02, zz1 = proj.getActiveZoneMaxZ() + 1.02;
+                if (zx0 < zx1 && zy0 < zy1 && zz0 < zz1) {
+                    drawWireBox(ps, lines, zx0, zy0, zz0, zx1, zy1, zz1, 0.35f, 1.0f, 0.55f, 0.96f);
                 }
             }
         }
 
-        // C. Real-time Validation Highlights (RED = wrong block, ORANGE = wrong state/facing, PURPLE = extra block)
+        // B. Render ALL frustum-visible 16x16x16 Chunked GPU VBOs (Near Real-Tex + Far Shell LOD!)
+        proj.chunkedVbo.render(ps, projMat, frustum, camPos, mc, proj);
+
+        // C. Frustum-culled Real-time Validation Highlights (RED = wrong block, ORANGE = wrong state, PURPLE = extra)
         if (proj.validationEnabled && !proj.positioningMode) {
-            for (BlockPos wp : proj.cachedWrongBlock) {
-                drawWireBox(ps, lines, wp.getX() - 0.006, wp.getY() - 0.006, wp.getZ() - 0.006,
-                        wp.getX() + 1.006, wp.getY() + 1.006, wp.getZ() + 1.006, 1.0f, 0.18f, 0.18f, 0.98f);
-                overlayBoxes.add(new OverlayBox(wp.getX() - 0.004f, wp.getY() - 0.004f, wp.getZ() - 0.004f,
-                        wp.getX() + 1.004f, wp.getY() + 1.004f, wp.getZ() + 1.004f, 1.0f, 0.15f, 0.15f, 0.34f));
-            }
-            for (BlockPos sp : proj.cachedWrongState) {
-                drawWireBox(ps, lines, sp.getX() - 0.006, sp.getY() - 0.006, sp.getZ() - 0.006,
-                        sp.getX() + 1.006, sp.getY() + 1.006, sp.getZ() + 1.006, 1.0f, 0.62f, 0.10f, 0.98f);
-                overlayBoxes.add(new OverlayBox(sp.getX() - 0.004f, sp.getY() - 0.004f, sp.getZ() - 0.004f,
-                        sp.getX() + 1.004f, sp.getY() + 1.004f, sp.getZ() + 1.004f, 1.0f, 0.58f, 0.08f, 0.30f));
-            }
-            for (BlockPos ep : proj.cachedExtra) {
-                drawWireBox(ps, lines, ep.getX() - 0.005, ep.getY() - 0.005, ep.getZ() - 0.005,
-                        ep.getX() + 1.005, ep.getY() + 1.005, ep.getZ() + 1.005, 0.80f, 0.28f, 1.0f, 0.92f);
-                overlayBoxes.add(new OverlayBox(ep.getX() - 0.003f, ep.getY() - 0.003f, ep.getZ() - 0.003f,
-                        ep.getX() + 1.003f, ep.getY() + 1.003f, ep.getZ() + 1.003f, 0.78f, 0.22f, 1.0f, 0.22f));
+            int maxErrDraw = 2000;
+            int drawn = 0;
+            for (ChunkedProjectionVbo.ChunkRenderData c : proj.chunkedVbo.getLoadedChunks()) {
+                if (drawn >= maxErrDraw) break;
+                if (c.wrongBlocks.isEmpty() && c.wrongStates.isEmpty() && c.extraBlocks.isEmpty()) continue;
+                if (frustum != null && !frustum.isVisible(c.bounds)) continue;
+                double dx = (c.cx * 16.0 + 8.0) - camPos.x;
+                double dy = (c.cy * 16.0 + 8.0) - camPos.y;
+                double dz = (c.cz * 16.0 + 8.0) - camPos.z;
+                if (dx * dx + dy * dy + dz * dz > 96.0 * 96.0) continue;
+
+                for (BlockPos wp : c.wrongBlocks) {
+                    if (++drawn > maxErrDraw) break;
+                    drawWireBox(ps, lines, wp.getX() - 0.006, wp.getY() - 0.006, wp.getZ() - 0.006,
+                            wp.getX() + 1.006, wp.getY() + 1.006, wp.getZ() + 1.006, 1.0f, 0.18f, 0.18f, 0.98f);
+                    overlayBoxes.add(new OverlayBox(wp.getX() - 0.004f, wp.getY() - 0.004f, wp.getZ() - 0.004f,
+                            wp.getX() + 1.004f, wp.getY() + 1.004f, wp.getZ() + 1.004f, 1.0f, 0.15f, 0.15f, 0.34f));
+                }
+                for (BlockPos sp : c.wrongStates) {
+                    if (++drawn > maxErrDraw) break;
+                    drawWireBox(ps, lines, sp.getX() - 0.006, sp.getY() - 0.006, sp.getZ() - 0.006,
+                            sp.getX() + 1.006, sp.getY() + 1.006, sp.getZ() + 1.006, 1.0f, 0.62f, 0.10f, 0.98f);
+                    overlayBoxes.add(new OverlayBox(sp.getX() - 0.004f, sp.getY() - 0.004f, sp.getZ() - 0.004f,
+                            sp.getX() + 1.004f, sp.getY() + 1.004f, sp.getZ() + 1.004f, 1.0f, 0.58f, 0.08f, 0.30f));
+                }
+                for (BlockPos ep : c.extraBlocks) {
+                    if (++drawn > maxErrDraw) break;
+                    drawWireBox(ps, lines, ep.getX() - 0.005, ep.getY() - 0.005, ep.getZ() - 0.005,
+                            ep.getX() + 1.005, ep.getY() + 1.005, ep.getZ() + 1.005, 0.80f, 0.28f, 1.0f, 0.92f);
+                    overlayBoxes.add(new OverlayBox(ep.getX() - 0.003f, ep.getY() - 0.003f, ep.getZ() - 0.003f,
+                            ep.getX() + 1.003f, ep.getY() + 1.003f, ep.getZ() + 1.003f, 0.78f, 0.22f, 1.0f, 0.22f));
+                }
             }
         }
 
@@ -982,6 +954,45 @@ public final class WorldPreviewRenderer {
             BlockPos hp = hov.worldPos();
             drawWireBox(ps, lines, hp.getX() - 0.012, hp.getY() - 0.012, hp.getZ() - 0.012,
                     hp.getX() + 1.012, hp.getY() + 1.012, hp.getZ() + 1.012, 1.0f, 1.0f, 1.0f, 0.98f);
+        }
+    }
+
+    // ==================== 8. MOB-SPAWN LIGHT LEVEL OVERLAY ====================
+
+    private static void renderLightLevelOverlay(PoseStack ps, MultiBufferSource.BufferSource buffers, Minecraft mc) {
+        if (mc.player == null || mc.level == null) return;
+        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
+        BlockPos center = mc.player.blockPosition();
+        int radXZ = 16;
+        int radY = 8;
+        BlockPos.MutableBlockPos floorPos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos airPos = new BlockPos.MutableBlockPos();
+
+        for (int dy = -radY; dy <= radY; dy++) {
+            int y = center.getY() + dy;
+            for (int dz = -radXZ; dz <= radXZ; dz++) {
+                int z = center.getZ() + dz;
+                for (int dx = -radXZ; dx <= radXZ; dx++) {
+                    if (dx * dx + dz * dz > radXZ * radXZ) continue;
+                    int x = center.getX() + dx;
+                    floorPos.set(x, y, z);
+                    BlockState floor = mc.level.getBlockState(floorPos);
+                    if (!floor.isFaceSturdy(mc.level, floorPos, Direction.UP)) continue;
+                    airPos.set(x, y + 1, z);
+                    BlockState above = mc.level.getBlockState(airPos);
+                    if (!above.isAir() && above.canOcclude()) continue;
+
+                    int blockLight = mc.level.getBrightness(LightLayer.BLOCK, airPos);
+                    if (blockLight > 0) continue; // Safe in 1.18+ (hostile mobs require blockLight == 0)
+                    int skyLight = mc.level.getBrightness(LightLayer.SKY, airPos);
+                    float r = 1.0f;
+                    float g = (skyLight > 0) ? 0.85f : 0.15f; // Yellow = night spawn, Red = always spawn!
+                    float b = 0.12f;
+                    double py = y + 1.02;
+                    drawLine(ps, lines, x + 0.15, py, z + 0.15, x + 0.85, py, z + 0.85, r, g, b, 0.92f);
+                    drawLine(ps, lines, x + 0.85, py, z + 0.15, x + 0.15, py, z + 0.85, r, g, b, 0.92f);
+                }
+            }
         }
     }
 

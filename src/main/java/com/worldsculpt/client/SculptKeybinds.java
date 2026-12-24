@@ -44,6 +44,8 @@ public final class SculptKeybinds {
     public static final KeyMapping PROJECTION_LAYER_DOWN = makeUnbound("projection_layer_down");
     public static final KeyMapping PROJECTION_TOGGLE     = makeUnbound("projection_toggle");
     public static final KeyMapping PROJECTION_LOAN_PLACE = makeUnbound("projection_loan_place");
+    public static final KeyMapping PEEK_HIDE_UI          = makeKey("peek_hide_ui", GLFW.GLFW_KEY_LEFT_ALT);
+    public static final KeyMapping TOGGLE_LIGHT_OVERLAY  = makeUnbound("toggle_light_overlay");
 
     private SculptKeybinds() {}
 
@@ -87,6 +89,8 @@ public final class SculptKeybinds {
         event.register(PROJECTION_LAYER_DOWN);
         event.register(PROJECTION_TOGGLE);
         event.register(PROJECTION_LOAN_PLACE);
+        event.register(PEEK_HIDE_UI);
+        event.register(TOGGLE_LIGHT_OVERLAY);
     }
 
     public static boolean isBoundToMiddleMouse(KeyMapping km) {
@@ -118,6 +122,15 @@ public final class SculptKeybinds {
             case GLFW.GLFW_KEY_DOWN -> "↓";
             case GLFW.GLFW_KEY_TAB -> "Tab";
             case GLFW.GLFW_KEY_CAPS_LOCK -> "Caps";
+            case GLFW.GLFW_KEY_LEFT_ALT -> "Left Alt";
+            case GLFW.GLFW_KEY_RIGHT_ALT -> "Right Alt";
+            case GLFW.GLFW_KEY_LEFT_CONTROL -> "Left Ctrl";
+            case GLFW.GLFW_KEY_RIGHT_CONTROL -> "Right Ctrl";
+            case GLFW.GLFW_KEY_LEFT_SHIFT -> "Left Shift";
+            case GLFW.GLFW_KEY_RIGHT_SHIFT -> "Right Shift";
+            case GLFW.GLFW_KEY_SPACE -> "Space";
+            case GLFW.GLFW_KEY_ENTER -> "Enter";
+            case GLFW.GLFW_KEY_KP_ENTER -> "小Enter";
             case GLFW.GLFW_KEY_KP_ADD -> "小+";
             case GLFW.GLFW_KEY_KP_SUBTRACT -> "小-";
             case GLFW.GLFW_KEY_KP_MULTIPLY -> "小*";
@@ -135,7 +148,7 @@ public final class SculptKeybinds {
             case GLFW.GLFW_KEY_KP_9 -> "小9";
             default -> {
                 String raw = km.getTranslatedKeyMessage().getString();
-                if (raw.length() > 8) yield raw.substring(0, 8);
+                if (raw.length() > 12) yield raw.substring(0, 12);
                 yield raw;
             }
         };

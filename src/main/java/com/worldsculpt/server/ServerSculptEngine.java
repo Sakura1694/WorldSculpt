@@ -5,14 +5,18 @@ import com.worldsculpt.common.BuilderCapabilities;
 import com.worldsculpt.common.DeformUtil;
 import com.worldsculpt.common.ExtrudeUtil;
 import com.worldsculpt.common.GeometryParams;
+import com.worldsculpt.common.NatureGenUtil;
 import com.worldsculpt.common.ShatterUtil;
+import com.worldsculpt.common.SplineUtil;
 import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.C2SActionPacket;
 import com.worldsculpt.network.S2CLoanStatePacket;
+import com.worldsculpt.network.S2CMaterialStockPacket;
 import com.worldsculpt.network.S2CPreviewDataPacket;
 import com.worldsculpt.network.S2CProjectionSyncPacket;
 import com.worldsculpt.network.S2CSelectionAttrsPacket;
 import com.worldsculpt.network.S2CSelectionScanPacket;
+import com.worldsculpt.network.S2CSharedProjectionPacket;
 import com.worldsculpt.network.S2CSyncStatePacket;
 import com.worldsculpt.network.SculptNetwork;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
@@ -147,7 +151,9 @@ public final class ServerSculptEngine {
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY
                 || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_SET_LIMIT
-                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_RECONCILE) {
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_LOAN_RECONCILE
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_COUNT_STOCK
+                || pkt.action == C2SActionPacket.ActionType.PROJECTION_SHARE) {
             try {
                 switch (pkt.action) {
                     case REQUEST_PROJECTION -> handleRequestProjection(player, getSession(player), pkt.data);
@@ -160,6 +166,8 @@ public final class ServerSculptEngine {
                     case PROJECTION_LOAN_REPAY -> handleProjectionLoanRepay(player, pkt.data);
                     case PROJECTION_LOAN_SET_LIMIT -> handleProjectionLoanSetLimit(player, pkt.data);
                     case PROJECTION_LOAN_RECONCILE -> handleProjectionLoanReconcile(player);
+                    case PROJECTION_COUNT_STOCK -> handleProjectionCountStock(player, pkt.data);
+                    case PROJECTION_SHARE -> handleProjectionShare(player, player.serverLevel(), pkt.data);
                     default -> {}
                 }
             } catch (Throwable t) {
@@ -247,6 +255,11 @@ public final class ServerSculptEngine {
                 case DEFORM_APPLY -> handleDeformApply(player, level, session, d);
                 case BRUSH_APPLY -> handleBrushApply(player, level, d);
                 case SHATTER_APPLY -> handleShatterApply(player, level, session, d);
+                case SPLINE_APPLY -> handleSplineApply(player, level, session, d);
+                case FLOOD_FILL_APPLY -> handleFloodFillApply(player, level, d);
+                case NATURE_GEN_APPLY -> handleNatureGenApply(player, level, d);
+                case GRADIENT_FILL_APPLY -> handleGradientFillApply(player, level, session, d);
+                case UNDO_TO_INDEX -> handleUndoToIndex(player, d.getInt("steps"));
                 default -> {}
             }
         } catch (IllegalStateException | IllegalArgumentException e) {
@@ -1150,6 +1163,12 @@ public final class ServerSculptEngine {
             return;
         }
 
+        // Branch 1: Same-Material Magic-Wand Chain Fill ("chain" list of up to 256 same-block targets)
+        if (d.contains("chain", 9)) {
+            handleProjectionLoanChainPlace(player, level, loans, d, reqId);
+            return;
+        }
+
         BlockPos pos = BlockPos.of(d.getLong("pos"));
         String stateStr = d.getString("state");
         if (!level.isInWorldBounds(pos)) {
@@ -1165,7 +1184,7 @@ public final class ServerSculptEngine {
 
         BlockState targetState;
         try {
-            targetState = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(
+            targetState = BlockStateParser.parseForBlock(
                     net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
         } catch (Exception e) {
             syncState(player, "无效的投影方块状态: " + stateStr, true);
@@ -1184,7 +1203,7 @@ public final class ServerSculptEngine {
 
         // Case A: Same block, only facing/state differs -> adjust orientation/state in-place for free!
         if (current.getBlock() == targetState.getBlock()) {
-            level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+            level.setBlock(pos, targetState, Block.UPDATE_ALL);
             syncState(player, "已自动修正朝向/状态: " + targetState.getBlock().getName().getString(), false);
             return;
         }
@@ -1205,7 +1224,6 @@ public final class ServerSculptEngine {
         }
 
         // Case D: Survival mode -> transactional debit from inventory/PocketPagesAPI v1 first;
-        // ONLY if authoritative status is OK and stock is 0, borrow 1 on credit!
         ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(targetState.getBlock());
         String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
 
@@ -1222,10 +1240,9 @@ public final class ServerSculptEngine {
                 : PlayerInventoryHelper.ConsumeResult.ok(0, 0L, 0L);
 
         if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
-            // NEVER treat INCOMPLETE as 0 stock or silently loan on credit!
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
-            syncState(player, "库存检测不完整，已暂停放置与记账: " + res.message(), true);
+            syncState(player, "库存检测未完成，已暂停放置与记账: " + res.message(), true);
             return;
         }
         if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN) {
@@ -1238,7 +1255,7 @@ public final class ServerSculptEngine {
         }
 
         if (res.consumed() == 1) {
-            level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+            level.setBlock(pos, targetState, Block.UPDATE_ALL);
             loans.completeTransaction(pid, tx.txId(), reqId);
             syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
             return;
@@ -1250,7 +1267,6 @@ public final class ServerSculptEngine {
             return;
         }
 
-        // Authoritative 0 unlocked stock -> borrow on credit if within limit
         if (!loans.canBorrow(pid, 1)) {
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
@@ -1261,7 +1277,7 @@ public final class ServerSculptEngine {
             return;
         }
 
-        level.setBlock(pos, targetState, net.minecraft.world.level.block.Block.UPDATE_ALL);
+        level.setBlock(pos, targetState, Block.UPDATE_ALL);
         loans.recordLoan(pid, level.dimension(), pos, blockId);
         loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
@@ -1269,6 +1285,386 @@ public final class ServerSculptEngine {
         String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
         syncState(player, "§e贷款放置 " + targetState.getBlock().getName().getString()
                 + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
+    }
+
+    private static void handleProjectionLoanChainPlace(ServerPlayer player, ServerLevel level,
+                                                       ProjectionLoanStorage loans, CompoundTag d, String reqId) {
+        UUID pid = player.getUUID();
+        ListTag chainTag = d.getList("chain", 10);
+        if (chainTag.isEmpty()) {
+            syncState(player, "连锁补齐目标列表为空", true);
+            return;
+        }
+
+        double maxReach = player.isCreative() ? 96.0 : 40.0;
+        double maxReachSq = maxReach * maxReach;
+        Block requiredBlock = null;
+        List<BlockPos> validPos = new ArrayList<>();
+        List<BlockState> validStates = new ArrayList<>();
+        Set<BlockPos> seen = new HashSet<>();
+
+        int limit = Math.min(256, chainTag.size());
+        for (int i = 0; i < limit; i++) {
+            CompoundTag item = chainTag.getCompound(i);
+            BlockPos bp = BlockPos.of(item.getLong("pos"));
+            if (!level.isInWorldBounds(bp) || !seen.add(bp)) continue;
+            if (player.getEyePosition().distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5) > maxReachSq) {
+                continue;
+            }
+            BlockState st;
+            try {
+                st = BlockStateParser.parseForBlock(
+                        net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(), item.getString("state"), false).blockState();
+            } catch (Exception e) {
+                continue;
+            }
+            if (st.isAir()) continue;
+            if (requiredBlock == null) requiredBlock = st.getBlock();
+            else if (st.getBlock() != requiredBlock) continue; // Strictly enforce same-material!
+
+            BlockState cur = level.getBlockState(bp);
+            if (!cur.isAir() && !cur.canBeReplaced()) continue;
+            validPos.add(bp);
+            validStates.add(st);
+        }
+
+        if (validPos.isEmpty() || requiredBlock == null) {
+            syncState(player, "没有可连锁补齐的缺失同材质方块", true);
+            return;
+        }
+
+        String dispName = requiredBlock.getName().getString();
+        if (player.isCreative()) {
+            SculptHistory.EditBatch batch = newBatch(player, level);
+            for (int i = 0; i < validPos.size(); i++) {
+                batch.setBlock(validPos.get(i), validStates.get(i));
+            }
+            int placed = batch.commit(player, "投影同材质连锁补齐: " + dispName + " x" + validPos.size());
+            syncState(player, "已连锁补齐 " + dispName + " × " + placed + " 格（创造模式，支持撤销）", false);
+            return;
+        }
+
+        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(requiredBlock);
+        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
+        int totalNeed = validPos.size();
+
+        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE_CHAIN", blockId, totalNeed);
+        if (tx == null) {
+            syncLoanState(player, loans);
+            syncState(player, "检测到重复或并发事务，已暂停连锁补齐", true);
+            return;
+        }
+
+        net.minecraft.world.item.Item blockItem = requiredBlock.asItem();
+        PlayerInventoryHelper.ConsumeResult res = (blockItem != net.minecraft.world.item.Items.AIR)
+                ? PlayerInventoryHelper.consumeForLoan(player, blockItem, totalNeed, true)
+                : PlayerInventoryHelper.ConsumeResult.ok(0, 0L, 0L);
+
+        if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            syncState(player, "库存检测未完成，已暂停连锁补齐: " + res.message(), true);
+            return;
+        }
+        if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN) {
+            loans.markTransactionUncertain(pid, tx.txId(), res.message());
+            WorldSculptMod.LOGGER.error("Projection chain place UNCERTAIN tx={} player={} block={} need={}: {}",
+                    tx.txId(), pid, blockId, totalNeed, res.message());
+            syncLoanState(player, loans);
+            syncState(player, "扣款结果不明（事务 " + tx.txId() + "），已暂停连锁补齐等待对账", true);
+            return;
+        }
+
+        int consumed = res.consumed();
+        if (consumed < 0 || consumed > totalNeed) {
+            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + consumed + "/" + totalNeed);
+            syncLoanState(player, loans);
+            syncState(player, "扣款数量异常（事务 " + tx.txId() + "），已暂停等待对账", true);
+            return;
+        }
+
+        int deficit = totalNeed - consumed;
+        int creditLim = loans.getCreditLimit();
+        int curDebt = loans.getTotalDebt(pid);
+        int availCredit = (creditLim <= 0) ? deficit : Math.max(0, creditLim - curDebt);
+        int toBorrow = Math.min(deficit, availCredit);
+        int toPlace = consumed + toBorrow;
+
+        if (toPlace <= 0) {
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            syncState(player, "背包无可用「" + dispName + "」且信用额度已满 (" + curDebt + "/" + creditLim + ")，请先还款", true);
+            return;
+        }
+
+        for (int i = 0; i < toPlace; i++) {
+            BlockPos bp = validPos.get(i);
+            level.setBlock(bp, validStates.get(i), Block.UPDATE_ALL);
+            if (i >= consumed) {
+                loans.recordLoan(pid, level.dimension(), bp, blockId);
+            }
+        }
+        loans.completeTransaction(pid, tx.txId(), reqId);
+        syncLoanState(player, loans);
+
+        String limStr = creditLim <= 0 ? "不限" : String.valueOf(creditLim);
+        String msg = "连锁补齐 " + dispName + " × " + toPlace + "（扣背包 " + consumed
+                + (toBorrow > 0 ? (" + §e贷款 " + toBorrow + "§r") : "") + "，总欠款 "
+                + loans.getTotalDebt(pid) + "/" + limStr + "）";
+        if (toPlace < totalNeed) {
+            msg += " §c[额度达上限，余 " + (totalNeed - toPlace) + " 格未放]";
+        }
+        syncState(player, msg, false);
+    }
+
+    private static void handleProjectionCountStock(ServerPlayer player, CompoundTag d) {
+        ListTag idsTag = d.getList("ids", 8);
+        Map<String, Long> stock = new java.util.LinkedHashMap<>();
+        boolean incomplete = false;
+        String warning = "";
+
+        int lim = Math.min(256, idsTag.size());
+        for (int i = 0; i < lim; i++) {
+            String blockId = idsTag.getString(i);
+            ResourceLocation rl = ResourceLocation.tryParse(blockId);
+            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
+            net.minecraft.world.item.Item item = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl).asItem();
+            if (item == net.minecraft.world.item.Items.AIR) continue;
+
+            PlayerInventoryHelper.CountResult cr = PlayerInventoryHelper.countForLoan(
+                    player, PlayerInventoryHelper.plainItemMatcher(item));
+            if (cr.status() != PlayerInventoryHelper.Status.OK) {
+                incomplete = true;
+                warning = cr.message();
+                break;
+            }
+            if (cr.count() > 0) {
+                stock.put(blockId, cr.count());
+            }
+        }
+        SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(incomplete, warning, stock));
+    }
+
+    private static void handleProjectionShare(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        String fileName = d.getString("file");
+        if (fileName.isEmpty()) {
+            syncState(player, "当前没有激活的蓝图投影可共享", true);
+            return;
+        }
+        S2CSharedProjectionPacket pkt = new S2CSharedProjectionPacket(
+                player.getScoreboardName(),
+                fileName,
+                d.getInt("ox"), d.getInt("oy"), d.getInt("oz"),
+                d.getInt("rotY"), d.getBoolean("flipX"), d.getBoolean("flipZ"),
+                d.getInt("layerMode"), d.getInt("layerY"), d.getInt("phaseMode")
+        );
+        int sent = 0;
+        for (ServerPlayer other : level.players()) {
+            if (other == player) continue;
+            SculptNetwork.sendToPlayer(other, pkt);
+            sent++;
+        }
+        syncState(player, sent > 0
+                ? ("已向同维度 " + sent + " 位队友广播蓝图投影「" + fileName + "」（队友可在投影面板一键接收）")
+                : ("当前同维度没有其他在线队友"), sent == 0);
+    }
+
+    private static void handleSplineApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        List<BlockPos> points = new ArrayList<>();
+        if (d.contains("pointsLong", 12)) {
+            for (long packed : d.getLongArray("pointsLong")) {
+                points.add(BlockPos.of(packed));
+            }
+        }
+        if (points.size() < 2) {
+            syncState(player, "样条曲线至少需要 2 个控制点（左键添加控制点，右键生成）", true);
+            return;
+        }
+
+        int mode = d.getInt("mode");
+        int width = Math.max(1, Math.min(31, d.getInt("width")));
+        int height = Math.max(1, Math.min(32, d.getInt("height")));
+        boolean hollow = d.getBoolean("hollow");
+        boolean scatter = d.getBoolean("scatter");
+        String patternStr = d.getString("pattern");
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        if (mode == SplineUtil.MODE_SWEEP) {
+            if (session.clipboard == null) {
+                syncState(player, "截面放样需要先复制一段建筑横截面到剪贴板（选区 → Ctrl+C）！", true);
+                return;
+            }
+            SculptClipboard cb = session.clipboard;
+            List<SplineUtil.SweepVoxel> swept = SplineUtil.generateSweep(
+                    points, cb.sizeX, cb.sizeY, cb.sizeZ,
+                    (sx, sy, sz) -> !cb.isAirAt(sx, sy, sz),
+                    250_000);
+            for (SplineUtil.SweepVoxel sv : swept) {
+                BlockState st = cb.getBlock(sv.srcX(), sv.srcY(), sv.srcZ());
+                if (!st.isAir()) {
+                    batch.setBlock(sv.worldPos(), TransformUtil.transformBlockState(st, sv.rotStepsY(), false, false));
+                }
+            }
+            int count = batch.commit(player, "样条截面放样 (" + points.size() + "点)");
+            syncState(player, "已完成截面放样（" + count + " 格，可撤销）", false);
+            return;
+        }
+
+        SculptPattern pat = SculptPattern.parse(patternStr);
+        Random rnd = new Random();
+        int refY = points.get(0).getY();
+        List<BlockPos> path = SplineUtil.generatePathBlocks(
+                points, mode, width, height, hollow, scatter,
+                (wx, wz) -> findLocalSurfaceY(level, wx, refY, wz, 24),
+                250_000);
+        for (BlockPos p : path) {
+            batch.setBlock(p, pat.sample(rnd));
+        }
+        String label = mode == SplineUtil.MODE_ROAD ? "贴地样条道路" : "3D样条桥墙";
+        int count = batch.commit(player, label + " (" + points.size() + "点, 宽" + width + ")");
+        syncState(player, "已生成" + label + "（" + count + " 格，可撤销）", false);
+    }
+
+    private static void handleFloodFillApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        BlockPos start = BlockPos.of(d.getLong("pos"));
+        int mode = d.getInt("mode"); // 0 = Flood Fill Water, 1 = Drain Water & Kelp
+        int radius = Math.max(4, Math.min(64, d.getInt("radius")));
+        int maxRadSq = radius * radius;
+        int maxBlocks = 25_000;
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Set<BlockPos> visited = new HashSet<>();
+        queue.add(start);
+        visited.add(start);
+
+        if (mode == 0) {
+            // Horizontal + downward flood fill water capped at start.getY()
+            int waterY = start.getY();
+            BlockState water = Blocks.WATER.defaultBlockState();
+            int filled = 0;
+            while (!queue.isEmpty() && filled < maxBlocks) {
+                BlockPos cur = queue.poll();
+                if (!level.isInWorldBounds(cur) || cur.getY() > waterY) continue;
+                int dx = cur.getX() - start.getX(), dz = cur.getZ() - start.getZ();
+                if (dx * dx + dz * dz > maxRadSq) continue;
+                BlockState st = level.getBlockState(cur);
+                if (!st.isAir() && !st.canBeReplaced() && st.getBlock() != Blocks.WATER) continue;
+
+                if (st.getBlock() != Blocks.WATER) {
+                    batch.setBlock(cur, water);
+                    filled++;
+                }
+                BlockPos[] nexts = {cur.north(), cur.south(), cur.east(), cur.west(), cur.below()};
+                for (BlockPos n : nexts) {
+                    if (n.getY() >= waterY - 24 && visited.add(n)) queue.add(n);
+                }
+            }
+            int committed = batch.commit(player, "一键注水 (水位 Y=" + waterY + ")");
+            syncState(player, "一键注水完成：填充 " + committed + " 格水源（半径上限 " + radius + "，支持撤销）", false);
+        } else {
+            // Drain all water, kelp, seagrass, and clear WATERLOGGED blocks in radius
+            BlockState air = Blocks.AIR.defaultBlockState();
+            int drained = 0;
+            int minY = Math.max(level.getMinBuildHeight(), start.getY() - 24);
+            int maxY = Math.min(level.getMaxBuildHeight() - 1, start.getY() + 24);
+            for (int y = maxY; y >= minY && drained < maxBlocks; y--) {
+                for (int dz = -radius; dz <= radius && drained < maxBlocks; dz++) {
+                    for (int dx = -radius; dx <= radius && drained < maxBlocks; dx++) {
+                        if (dx * dx + dz * dz > maxRadSq) continue;
+                        BlockPos p = new BlockPos(start.getX() + dx, y, start.getZ() + dz);
+                        BlockState st = level.getBlockState(p);
+                        if (st.getBlock() == Blocks.WATER || st.getBlock() == Blocks.KELP
+                                || st.getBlock() == Blocks.KELP_PLANT || st.getBlock() == Blocks.SEAGRASS
+                                || st.getBlock() == Blocks.TALL_SEAGRASS) {
+                            batch.setBlock(p, air);
+                            drained++;
+                        } else if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                                && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
+                            batch.setBlock(p, st.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false));
+                            drained++;
+                        }
+                    }
+                }
+            }
+            int committed = batch.commit(player, "一键抽水 (" + drained + " 格)");
+            syncState(player, "一键抽水完成：清除 " + committed + " 格水域与含水状态（支持撤销）", false);
+        }
+    }
+
+    private static void handleNatureGenApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
+        BlockPos origin = BlockPos.of(d.getLong("pos"));
+        int type = d.getInt("type");
+        int size = Math.max(4, Math.min(28, d.getInt("size")));
+        long seed = d.getLong("seed");
+        String trunkPatStr = d.getString("trunkPattern");
+        String leafStr = d.getString("leafBlock");
+
+        SculptPattern trunkPat = SculptPattern.parse(trunkPatStr);
+        BlockState leafState = Blocks.SPRUCE_LEAVES.defaultBlockState();
+        try {
+            if (!leafStr.isEmpty()) {
+                leafState = BlockStateParser.parseForBlock(
+                        net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(), leafStr, false).blockState();
+                if (leafState.hasProperty(net.minecraft.world.level.block.LeavesBlock.PERSISTENT)) {
+                    leafState = leafState.setValue(net.minecraft.world.level.block.LeavesBlock.PERSISTENT, true);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        List<NatureGenUtil.GenVoxel> voxels = NatureGenUtil.generate(type, size, seed);
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        Random rnd = new Random(seed);
+        for (NatureGenUtil.GenVoxel v : voxels) {
+            BlockPos wp = origin.offset(v.dx(), v.dy(), v.dz());
+            if (!level.isInWorldBounds(wp)) continue;
+            BlockState st = v.isTrunk() ? trunkPat.sample(rnd) : leafState;
+            if (!st.isAir()) batch.setBlock(wp, st);
+        }
+        String[] names = {"自然雪松", "阔叶/樱花树", "古榕/奇木", "自然巨石"};
+        String label = (type >= 0 && type < names.length) ? names[type] : "自然景物";
+        int placed = batch.commit(player, "生态生成: " + label);
+        syncState(player, "已生成" + label + "（" + placed + " 格，支持撤销）", false);
+    }
+
+    private static void handleGradientFillApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        SculptRegion reg = requireDefinedSelection(session);
+        SculptPattern bottomPat = SculptPattern.parse(d.getString("bottomPattern"));
+        SculptPattern topPat = SculptPattern.parse(d.getString("topPattern"));
+        BlockPos min = reg.getMin();
+        BlockPos max = reg.getMax();
+        int minY = min.getY(), maxY = max.getY();
+        int spanY = Math.max(1, maxY - minY);
+        Random rnd = new Random();
+        long seed = level.getSeed() ^ 0x517CC1B727220A95L;
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        reg.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, p -> {
+            double t = (double) (p.getY() - minY) / spanY;
+            double noise = (valueNoise3D(p.getX() * 0.22, p.getY() * 0.22, p.getZ() * 0.22, seed) - 0.5) * 0.35;
+            double pTop = Math.max(0.0, Math.min(1.0, t + noise));
+            BlockState st = (rnd.nextDouble() < pTop) ? topPat.sample(rnd) : bottomPat.sample(rnd);
+            batch.setBlock(p, st);
+        });
+        int count = batch.commit(player, "高度渐变填充 (" + batch.getChangedCount() + " 格)");
+        syncState(player, "高度渐变填充完成（" + count + " 格，支持撤销）", false);
+    }
+
+    private static void handleUndoToIndex(ServerPlayer player, int steps) {
+        int n = Math.max(1, Math.min(25, steps));
+        int done = 0;
+        String lastDesc = "";
+        for (int i = 0; i < n; i++) {
+            String res = SculptHistory.undo(player);
+            if (res == null) break;
+            lastDesc = res;
+            done++;
+        }
+        if (done > 0) {
+            syncState(player, "已连续回退 " + done + " 步（最后撤销: " + lastDesc + "）", false);
+        } else {
+            syncState(player, "没有可撤销的历史记录", true);
+        }
     }
 
     private static void handleProjectionLoanRepay(ServerPlayer player, CompoundTag d) {
@@ -1492,6 +1888,15 @@ public final class ServerSculptEngine {
         int maskMode = d.getInt("mask");
         int strength = Math.max(1, Math.min(8, d.contains("strength") ? d.getInt("strength") : 2));
         String patternStr = d.getString("pattern");
+        boolean maskSteep = d.getBoolean("maskSteep");
+        boolean maskSurface = d.getBoolean("maskSurface");
+        boolean maskTargetOnly = d.getBoolean("maskTargetOnly");
+        boolean gradientMode = d.getBoolean("gradientMode");
+        String topPatternStr = d.getString("topPattern");
+        Block targetBlock = maskTargetOnly ? level.getBlockState(centerPos).getBlock() : null;
+        SculptPattern topPat = (gradientMode && topPatternStr != null && !topPatternStr.isEmpty())
+                ? SculptPattern.parse(topPatternStr) : null;
+        long gradSeed = level.getSeed() ^ 0x517CC1B727220A95L;
         Random rnd = new Random();
 
         SculptHistory.EditBatch batch = newBatch(player, level);
@@ -1506,7 +1911,9 @@ public final class ServerSculptEngine {
                         for (int dz = -radius; dz <= radius; dz++) {
                             if (dx * dx + dy * dy + dz * dz > rSq) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                                batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
+                            }
                         }
                     }
                 }
@@ -1520,7 +1927,9 @@ public final class ServerSculptEngine {
                         if (dx * dx + dz * dz > rSq) continue;
                         for (int dy = 0; dy < h; dy++) {
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                                batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY(), centerPos.getY() + h - 1, gradSeed, rnd));
+                            }
                         }
                     }
                 }
@@ -1556,7 +1965,7 @@ public final class ServerSculptEngine {
                         } else {
                             for (int k = 0; k < delta; k++) {
                                 BlockPos p = new BlockPos(wx, topY - k, wz);
-                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, air);
+                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, false, targetBlock)) batch.setBlock(p, air);
                             }
                         }
                     }
@@ -1570,7 +1979,7 @@ public final class ServerSculptEngine {
                         for (int dz = -radius; dz <= radius; dz++) {
                             if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (!allowBrushMask(level, p, maskMode)) continue;
+                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) continue;
                             BlockState st = level.getBlockState(p);
                             boolean isAir = st.isAir();
                             int solidNeighbors = 0;
@@ -1624,12 +2033,14 @@ public final class ServerSculptEngine {
                             if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (level.getBlockState(p).isAir()) continue;
-                            if (!allowBrushMask(level, p, maskMode)) continue;
+                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) continue;
                             if (isWithinAirDepth(level, p, depth)) targets.add(p);
                         }
                     }
                 }
-                for (BlockPos p : targets) batch.setBlock(p, pat.sample(rnd));
+                for (BlockPos p : targets) {
+                    batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
+                }
             }
             case 8 -> { // Slope Paint
                 SculptPattern pat = SculptPattern.parse(patternStr);
@@ -1653,7 +2064,9 @@ public final class ServerSculptEngine {
                         if (maxDiff >= minSlope) {
                             for (int k = 0; k <= Math.min(3, maxDiff); k++) {
                                 BlockPos p = new BlockPos(wx, yC - k, wz);
-                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                                if (allowBrushMaskV2(level, p, maskMode, false, maskSurface, targetBlock)) {
+                                    batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
+                                }
                             }
                         }
                     }
@@ -1669,7 +2082,9 @@ public final class ServerSculptEngine {
                             double noise = valueNoise3D((centerPos.getX() + dx) * 0.35, (centerPos.getY() + dy) * 0.35, (centerPos.getZ() + dz) * 0.35, seed);
                             if (dist + (noise - 0.5) * 0.55 <= 0.88) {
                                 BlockPos p = centerPos.offset(dx, dy, dz);
-                                if (allowBrushMask(level, p, maskMode)) batch.setBlock(p, pat.sample(rnd));
+                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                                    batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
+                                }
                             }
                         }
                     }
@@ -1723,6 +2138,40 @@ public final class ServerSculptEngine {
         String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
         int affected = batch.commit(player, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
         syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格）", false);
+    }
+
+    private static BlockState sampleBrushState(SculptPattern bottomPat, @Nullable SculptPattern topPat,
+                                               BlockPos p, int minY, int maxY, long seed, Random rnd) {
+        if (topPat == null) return bottomPat.sample(rnd);
+        int span = Math.max(1, maxY - minY);
+        double t = (double) (p.getY() - minY) / span;
+        double noise = (valueNoise3D(p.getX() * 0.24, p.getY() * 0.24, p.getZ() * 0.24, seed) - 0.5) * 0.35;
+        double probTop = Math.max(0.0, Math.min(1.0, t + noise));
+        return (rnd.nextDouble() < probTop) ? topPat.sample(rnd) : bottomPat.sample(rnd);
+    }
+
+    private static boolean allowBrushMaskV2(ServerLevel level, BlockPos pos, int maskMode,
+                                            boolean maskSteep, boolean maskSurface, @Nullable Block targetBlock) {
+        if (!allowBrushMask(level, pos, maskMode)) return false;
+        BlockState st = level.getBlockState(pos);
+        if (targetBlock != null && st.getBlock() != targetBlock) return false;
+        if (maskSurface && (st.isAir() || !isWithinAirDepth(level, pos, 1))) return false;
+        if (maskSteep) {
+            int wx = pos.getX(), wy = pos.getY(), wz = pos.getZ();
+            int yC = findLocalSurfaceY(level, wx, wy, wz, 6);
+            if (yC == Integer.MIN_VALUE) return false;
+            int yE = findLocalSurfaceY(level, wx + 1, yC, wz, 6);
+            int yW = findLocalSurfaceY(level, wx - 1, yC, wz, 6);
+            int yS = findLocalSurfaceY(level, wx, yC, wz + 1, 6);
+            int yN = findLocalSurfaceY(level, wx, yC, wz - 1, 6);
+            int maxDiff = 0;
+            if (yE != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yE));
+            if (yW != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yW));
+            if (yS != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yS));
+            if (yN != Integer.MIN_VALUE) maxDiff = Math.max(maxDiff, Math.abs(yC - yN));
+            if (maxDiff < 2) return false;
+        }
+        return true;
     }
 
     // ==================== GAUSSIAN TERRAIN SMOOTHER & HELPERS ====================

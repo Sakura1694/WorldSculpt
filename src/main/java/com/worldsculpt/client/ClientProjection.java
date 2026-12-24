@@ -1,14 +1,37 @@
 package com.worldsculpt.client;
 
 import com.worldsculpt.common.TransformUtil;
+import com.worldsculpt.network.C2SActionPacket;
+import com.worldsculpt.network.S2CSharedProjectionPacket;
+import com.worldsculpt.network.SculptNetwork;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.block.BaseEntityBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BushBlock;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CarpetBlock;
+import net.minecraft.world.level.block.ChainBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.FlowerPotBlock;
+import net.minecraft.world.level.block.IronBarsBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.PressurePlateBlock;
+import net.minecraft.world.level.block.SignBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TorchBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.VineBlock;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -19,34 +42,45 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Client-side Persistent Blueprint Projection (Hologram) engine:
- * - Receives RLE + Gzip chunked full-blueprint streams (supports 4M+ block .litematic files at ~2 bytes/cell)
- * - Supports Permanent World Anchoring, Layer Modes (ALL / SINGLE / BELOW), Rotation & X/Z Mirror
- * - View-distance clipped cached slice validation (Missing / Wrong Block RED / Wrong State ORANGE / Extra PURPLE)
- * - Exact Material List computation (per-layer or full build) & Crosshair Raytrace + Pick Block
+ * Client-side Persistent Blueprint Projection 2.0 Engine:
+ * - 16x16x16 Chunked GPU VBO (ChunkedProjectionVbo) breaking old 12,000-block caps for full mega-cathedrals!
+ * - 4 Construction Phases: ALL / OUTER SHELL CONTOUR (3D exterior BFS) / STRUCTURE / DETAILS ONLY
+ * - 3 Zone Modes: FULL / SELECTION BOX CLIP / GRID SUB-REGION
+ * - Single-Material Focus Filter & Magic-Wand-style Same-Material BFS Chain Fill (count + radius + 2D/3D)
+ * - Persistent local anchor restore, Teammate Shared Projection sync, & PocketPages Material Stock counts
  */
 public final class ClientProjection {
     public static final int LAYER_ALL = 0;
     public static final int LAYER_SINGLE = 1;
     public static final int LAYER_BELOW = 2;
 
+    public static final int PHASE_ALL = 0;       // 全部方块
+    public static final int PHASE_SHELL = 1;     // 仅外壳轮廓 (3D外部可见表皮，隐藏室内隔断/家具)
+    public static final int PHASE_STRUCTURE = 2; // 仅主体结构 (实心大块框架，隐藏楼梯/半砖/栏杆/灯具等细节)
+    public static final int PHASE_DETAILS = 3;   // 仅装饰细节 (楼梯/半砖/栏杆/门窗/光源/植物等收尾细节)
+
+    public static final int ZONE_ALL = 0;        // 全图显示
+    public static final int ZONE_SELECTION = 1;  // 仅选区框内施工
+    public static final int ZONE_GRID = 2;       // 按网格分块施工
+
     public static final int STATUS_CORRECT = 0;
     public static final int STATUS_MISSING = 1;
     public static final int STATUS_WRONG_BLOCK = 2;
     public static final int STATUS_WRONG_STATE = 3;
     public static final int STATUS_EXTRA = 4;
-
-    public static final int MAX_RENDER_MISSING = 12_000;
-    public static final int MAX_RENDER_FULL_TEX = 5_000;
-    public static final int MAX_RENDER_ERRORS = 4_000;
 
     public record DecodedData(String name, int sizeX, int sizeY, int sizeZ,
                               BlockState[] palette, @Nullable short[] blocksShort, @Nullable int[] blocksInt,
@@ -56,7 +90,8 @@ public final class ClientProjection {
 
     public record HoverInfo(BlockPos worldPos, BlockState expectedState, BlockState actualState, int status) {}
 
-    public record MaterialRow(Block block, String blockId, String displayName, int totalNeeded, int placedCorrect, int missing) {}
+    public record MaterialRow(Block block, String blockId, String displayName,
+                              int totalNeeded, int placedCorrect, int missing) {}
 
     public record MaterialReport(int totalRequired, int totalCorrect, int totalMissing,
                                  int totalWrongBlock, int totalWrongState, List<MaterialRow> rows) {}
@@ -66,6 +101,9 @@ public final class ClientProjection {
     public static ClientProjection get() {
         return INSTANCE;
     }
+
+    // 16x16x16 Chunked GPU VBO Renderer
+    public final ChunkedProjectionVbo chunkedVbo = new ChunkedProjectionVbo();
 
     // Chunk reassembly buffer
     private int incomingTransferId = -1;
@@ -84,36 +122,52 @@ public final class ClientProjection {
     @Nullable private short[] blocksShort = null;
     @Nullable private int[] blocksInt = null;
 
-    // World placement & transform
+    // Cached 3D exterior shell mask (for PHASE_SHELL) & palette classification (for PHASE_STRUCTURE / DETAILS)
+    @Nullable private BitSet outerShellMask = null;
+    private boolean[] paletteIsDetail = new boolean[0];
+    private String[] paletteBlockIds = new String[0];
+
+    // World placement, transform & rendering settings
     public int originX = 0, originY = 64, originZ = 0;
     public int rotY = 0;
     public boolean flipX = false;
     public boolean flipZ = false;
     public int layerMode = LAYER_ALL;
-    public int layerY = 0; // local 0 .. sizeY-1
+    public int layerY = 0;
+    public int phaseMode = PHASE_ALL;
+    public int zoneMode = ZONE_ALL;
+    public int gridCellSize = 32; // 16 / 32 / 48 / 64
+    public int gridCellX = 0;
+    public int gridCellZ = 0;
+    public String focusBlockId = ""; // "" = show all materials; non-empty = focus ONLY this material
+
     public boolean validationEnabled = true;
     public boolean showExtraBlocks = false;
-    public int renderRadius = 48; // 16 .. 128
+    public int renderRadius = 0; // 0 = FULL BUILDING (unlimited with Chunked VBO!), else 16..256
+    public float projectionAlpha = 0.58f;
+    public boolean farShellLod = true;
+    public int nearTexRadius = 56;
 
-    // Cached transformed palette for O(1) lookup without reallocating states
+    // Magic-wand-style Same-Material Chain Fill settings
+    public boolean chainFillEnabled = false;
+    public int chainFillMaxCount = 32; // 1 .. 256
+    public int chainFillRadius = 8;    // 1 .. 32
+    public boolean chainFill3D = true; // true = 26-neighbor 3D; false = same-layer 8-neighbor
+
+    // Pending restore / shared teammate projection
+    @Nullable public PaletteStorage.SavedProjectionAnchor pendingRestore = null;
+    @Nullable public S2CSharedProjectionPacket sharedIncoming = null;
+    @Nullable private S2CSharedProjectionPacket pendingSharedApply = null;
+
+    // Cached transformed palette
     private BlockState[] transformedPalette = new BlockState[0];
     private int cachedTransformKey = -1;
 
-    // Cached visible render slice
-    public final List<RenderEntry> cachedMissing = new ArrayList<>();
-    public final List<BlockPos> cachedWrongBlock = new ArrayList<>();
-    public final List<BlockPos> cachedWrongState = new ArrayList<>();
-    public final List<BlockPos> cachedExtra = new ArrayList<>();
+    // Aggregate stats updated by ChunkedProjectionVbo
     public int sliceCorrectCount = 0;
     public int sliceMissingCount = 0;
     public int sliceWrongBlockCount = 0;
     public int sliceWrongStateCount = 0;
-
-    private boolean sliceDirty = true;
-    private int lastScanPlayerX = Integer.MIN_VALUE;
-    private int lastScanPlayerY = Integer.MIN_VALUE;
-    private int lastScanPlayerZ = Integer.MIN_VALUE;
-    private int tickCounter = 0;
 
     // Crosshair hover info
     @Nullable public HoverInfo hoveredBlock = null;
@@ -122,11 +176,23 @@ public final class ClientProjection {
     public int loanCreditLimit = 1024;
     public int loanTotalDebt = 0;
     public boolean loanCanEditLimit = false;
-    public final Map<String, Integer> loanDebts = new java.util.LinkedHashMap<>();
+    public final Map<String, Integer> loanDebts = new LinkedHashMap<>();
     public String loanUnresolvedTxId = "";
     public String loanUnresolvedTxReason = "";
 
-    private ClientProjection() {}
+    // Synced Material List stock counts from PocketPagesAPI v1 / Vanilla
+    public final Map<String, Long> syncedMaterialStock = new HashMap<>();
+    public boolean materialStockIncomplete = false;
+    public String materialStockWarning = "";
+
+    private int tickCounter = 0;
+
+    private ClientProjection() {
+        PaletteStorage.StorageData cfg = PaletteStorage.get();
+        this.projectionAlpha = cfg.projectionAlpha;
+        this.farShellLod = cfg.projectionFarLod;
+        this.nearTexRadius = cfg.projectionNearTexRadius;
+    }
 
     public void applyLoanState(int creditLimit, int totalDebt, boolean canEditLimit, Map<String, Integer> debts) {
         applyLoanState(creditLimit, totalDebt, canEditLimit, debts, "", "");
@@ -141,7 +207,59 @@ public final class ClientProjection {
         if (debts != null) this.loanDebts.putAll(debts);
         this.loanUnresolvedTxId = unresolvedTxId != null ? unresolvedTxId : "";
         this.loanUnresolvedTxReason = unresolvedTxReason != null ? unresolvedTxReason : "";
-        this.sliceDirty = true;
+    }
+
+    public void applyMaterialStock(boolean incomplete, String warning, Map<String, Long> stock) {
+        this.materialStockIncomplete = incomplete;
+        this.materialStockWarning = warning != null ? warning : "";
+        this.syncedMaterialStock.clear();
+        if (stock != null) this.syncedMaterialStock.putAll(stock);
+    }
+
+    public void receiveSharedProjection(S2CSharedProjectionPacket pkt) {
+        this.sharedIncoming = pkt;
+        ClientState.get().showToast("队友「" + pkt.senderName + "」共享了投影「" + pkt.fileName
+                + "」，可在蓝图投影页点击「接收队友投影」同步！", false);
+    }
+
+    public void acceptSharedProjection() {
+        if (sharedIncoming == null) return;
+        pendingSharedApply = sharedIncoming;
+        CompoundTag t = new CompoundTag();
+        t.putString("name", sharedIncoming.fileName);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REQUEST_PROJECTION, t));
+        ClientState.get().showToast("正在加载队友共享的投影「" + sharedIncoming.fileName + "」...", false);
+    }
+
+    public void saveAnchorToConfig() {
+        if (!active || name.isEmpty() || positioningMode) return;
+        PaletteStorage.SavedProjectionAnchor a = new PaletteStorage.SavedProjectionAnchor();
+        a.fileName = name;
+        a.originX = originX;
+        a.originY = originY;
+        a.originZ = originZ;
+        a.rotY = rotY;
+        a.flipX = flipX;
+        a.flipZ = flipZ;
+        a.layerMode = layerMode;
+        a.layerY = layerY;
+        a.phaseMode = phaseMode;
+        a.renderRadius = renderRadius;
+        PaletteStorage.get().lastProjection = a;
+        PaletteStorage.save();
+    }
+
+    public void requestRestoreSavedAnchor() {
+        PaletteStorage.SavedProjectionAnchor saved = PaletteStorage.get().lastProjection;
+        if (saved == null || saved.fileName == null || saved.fileName.isEmpty()) {
+            ClientState.get().showToast("没有可恢复的上次投影记录", true);
+            return;
+        }
+        pendingRestore = saved;
+        CompoundTag t = new CompoundTag();
+        t.putString("file", saved.fileName);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REQUEST_PROJECTION, t));
+        ClientState.get().showToast("正在恢复上次投影「" + saved.fileName + "」...", false);
     }
 
     public void resetAll() {
@@ -151,24 +269,48 @@ public final class ClientProjection {
         sizeX = sizeY = sizeZ = totalNonAir = 0;
         palette = new BlockState[0];
         transformedPalette = new BlockState[0];
+        paletteIsDetail = new boolean[0];
+        paletteBlockIds = new String[0];
         blocksShort = null;
         blocksInt = null;
+        outerShellMask = null;
         incomingTransferId = -1;
         incomingChunks = null;
-        cachedMissing.clear();
-        cachedWrongBlock.clear();
-        cachedWrongState.clear();
-        cachedExtra.clear();
         hoveredBlock = null;
         loanDebts.clear();
         loanTotalDebt = 0;
         loanUnresolvedTxId = "";
         loanUnresolvedTxReason = "";
-        sliceDirty = true;
+        syncedMaterialStock.clear();
+        materialStockIncomplete = false;
+        materialStockWarning = "";
+        sharedIncoming = null;
+        pendingSharedApply = null;
+        pendingRestore = null;
+        focusBlockId = "";
+        chunkedVbo.clearAll();
     }
 
     public void markDirty() {
-        sliceDirty = true;
+        chunkedVbo.invalidateAllChunks();
+    }
+
+    public void onBlockChanged(BlockPos pos) {
+        if (!active || !visible || pos == null) return;
+        chunkedVbo.invalidateWorldBlock(pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    public void setProjectionAlpha(float alpha) {
+        this.projectionAlpha = Math.max(0.15f, Math.min(0.95f, alpha));
+        PaletteStorage.get().projectionAlpha = this.projectionAlpha;
+        PaletteStorage.save();
+    }
+
+    public void setFarShellLod(boolean farLod) {
+        this.farShellLod = farLod;
+        PaletteStorage.get().projectionFarLod = farLod;
+        PaletteStorage.save();
+        markDirty();
     }
 
     public void receiveChunk(int transferId, int chunkIndex, int totalChunks, byte[] data) {
@@ -200,9 +342,7 @@ public final class ClientProjection {
         }
     }
 
-    /**
-     * Pure static RLE + Gzip decoder (callable in headless unit tests too!).
-     */
+    /** Pure static RLE + Gzip decoder (callable in headless unit tests). */
     public static DecodedData decodePayload(byte[] compressed) throws IOException {
         try (BufferedInputStream bis = new BufferedInputStream(
                 new GZIPInputStream(new ByteArrayInputStream(compressed), 65536), 65536);
@@ -284,80 +424,256 @@ public final class ClientProjection {
         this.blocksShort = d.blocksShort();
         this.blocksInt = d.blocksInt();
         this.totalNonAir = d.nonAirCount();
+        this.outerShellMask = null;
         this.active = true;
         this.visible = true;
         this.cachedTransformKey = -1;
+        this.focusBlockId = "";
+        this.gridCellX = 0;
+        this.gridCellZ = 0;
         this.layerY = Math.max(0, Math.min(sizeY - 1, layerY));
 
-        // Inherit current blueprint preview placement/rotation if available, else place near player!
-        ClientState cs = ClientState.get();
-        this.rotY = Math.floorMod(cs.pasteRotY, 4);
-        this.flipX = cs.pasteFlipX;
-        this.flipZ = cs.pasteFlipZ;
+        // Precompute detail classification & registry IDs once per palette entry (O(paletteSize))
+        this.paletteIsDetail = new boolean[palette.length];
+        this.paletteBlockIds = new String[palette.length];
+        for (int i = 0; i < palette.length; i++) {
+            BlockState st = palette[i];
+            paletteIsDetail[i] = classifyDetailBlock(st);
+            ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(st.getBlock());
+            paletteBlockIds[i] = rl != null ? rl.toString() : "minecraft:air";
+        }
 
-        Minecraft mc = Minecraft.getInstance();
-        if (cs.pasteLocked && cs.lockedPasteTarget != null) {
-            setOriginFromTargetCenter(cs.lockedPasteTarget.offset(cs.pasteOffset));
+        ClientState cs = ClientState.get();
+        if (pendingSharedApply != null && pendingSharedApply.fileName.equals(name)) {
+            S2CSharedProjectionPacket sh = pendingSharedApply;
+            pendingSharedApply = null;
+            this.originX = sh.originX;
+            this.originY = sh.originY;
+            this.originZ = sh.originZ;
+            this.rotY = Math.floorMod(sh.rotY, 4);
+            this.flipX = sh.flipX;
+            this.flipZ = sh.flipZ;
+            this.layerMode = sh.layerMode;
+            this.layerY = Math.max(0, Math.min(sizeY - 1, sh.layerY));
+            this.phaseMode = sh.phaseMode;
             this.positioningMode = false;
-            cs.showToast("蓝图投影「" + name + "」已锁定在目标位置（" + sizeX + "×" + sizeY + "×" + sizeZ + "）", false);
-        } else if (mc.player != null) {
-            BlockHitResult hit = ClientState.raytraceBlock(48.0);
-            BlockPos anchor = hit != null ? hit.getBlockPos().above() : mc.player.blockPosition();
-            setOriginFromTargetCenter(anchor);
-            this.positioningMode = true;
-            cs.showToast("蓝图投影「" + name + "」就绪：移动准星选址，右键锚定到世界（←/→旋转，Shift+滚轮调高度）", false);
+            cs.showToast("已同步队友「" + sh.senderName + "」的蓝图投影「" + name + "」到原位！", false);
+        } else if (pendingRestore != null && pendingRestore.fileName.equals(name)) {
+            PaletteStorage.SavedProjectionAnchor saved = pendingRestore;
+            pendingRestore = null;
+            this.originX = saved.originX;
+            this.originY = saved.originY;
+            this.originZ = saved.originZ;
+            this.rotY = Math.floorMod(saved.rotY, 4);
+            this.flipX = saved.flipX;
+            this.flipZ = saved.flipZ;
+            this.layerMode = saved.layerMode;
+            this.layerY = Math.max(0, Math.min(sizeY - 1, saved.layerY));
+            this.phaseMode = saved.phaseMode;
+            this.renderRadius = saved.renderRadius;
+            this.positioningMode = false;
+            cs.showToast("已自动恢复上次投影「" + name + "」（" + originX + "," + originY + "," + originZ + "）", false);
+        } else {
+            this.rotY = Math.floorMod(cs.pasteRotY, 4);
+            this.flipX = cs.pasteFlipX;
+            this.flipZ = cs.pasteFlipZ;
+            Minecraft mc = Minecraft.getInstance();
+            if (cs.pasteLocked && cs.lockedPasteTarget != null) {
+                setOriginFromTargetCenter(cs.lockedPasteTarget.offset(cs.pasteOffset));
+                this.positioningMode = false;
+                cs.showToast("蓝图投影「" + name + "」已锁定在目标位置（" + sizeX + "×" + sizeY + "×" + sizeZ + "）", false);
+            } else if (mc.player != null) {
+                BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                BlockPos anchor = hit != null ? hit.getBlockPos().above() : mc.player.blockPosition();
+                setOriginFromTargetCenter(anchor);
+                this.positioningMode = true;
+                cs.showToast("蓝图投影「" + name + "」就绪：移动准星选址，右键锚定（←/→旋转，Shift+滚轮调高）", false);
+            }
         }
         rebuildTransformedPalette();
-        this.sliceDirty = true;
+        chunkedVbo.clearAll();
+        if (!positioningMode) saveAnchorToConfig();
     }
 
-    /** Places projection so its bottom-center (sizeX/2, 0, sizeZ/2) lands cleanly on targetPos. */
+    private static boolean classifyDetailBlock(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        if (b instanceof StairBlock || b instanceof SlabBlock || b instanceof FenceBlock
+                || b instanceof FenceGateBlock || b instanceof WallBlock || b instanceof TrapDoorBlock
+                || b instanceof DoorBlock || b instanceof LanternBlock || b instanceof TorchBlock
+                || b instanceof BushBlock || b instanceof VineBlock || b instanceof CarpetBlock
+                || b instanceof SignBlock || b instanceof ButtonBlock || b instanceof PressurePlateBlock
+                || b instanceof IronBarsBlock || b instanceof ChainBlock || b instanceof FlowerPotBlock
+                || b instanceof BaseEntityBlock) {
+            return true;
+        }
+        return !st.canOcclude();
+    }
+
+    /**
+     * Computes 3D Exterior Shell mask via outside-air flood fill from the 6 bounding faces.
+     * Any non-air block adjacent to outside air (or on the outer boundary) is marked as shell!
+     * Interior rooms, partitions, and furniture remain hidden in PHASE_SHELL mode!
+     */
+    private void ensureOuterShellMask() {
+        if (outerShellMask != null || !active || sizeX <= 0) return;
+        int total = sizeX * sizeY * sizeZ;
+        BitSet shell = new BitSet(total);
+        if (total > 20_000_000) {
+            // Ultra-giant fallback: mark any non-air block with at least 1 air neighbor
+            for (int y = 0; y < sizeY; y++) {
+                for (int z = 0; z < sizeZ; z++) {
+                    for (int x = 0; x < sizeX; x++) {
+                        int idx = (y * sizeZ + z) * sizeX + x;
+                        if (getRawPaletteIndexFlat(idx) == 0) continue;
+                        if (x == 0 || x == sizeX - 1 || y == 0 || y == sizeY - 1 || z == 0 || z == sizeZ - 1
+                                || isLocalAir(x - 1, y, z) || isLocalAir(x + 1, y, z)
+                                || isLocalAir(x, y - 1, z) || isLocalAir(x, y + 1, z)
+                                || isLocalAir(x, y, z - 1) || isLocalAir(x, y, z + 1)) {
+                            shell.set(idx);
+                        }
+                    }
+                }
+            }
+            outerShellMask = shell;
+            return;
+        }
+
+        // Fast primitive-array BFS over outside air cells
+        BitSet visitedAir = new BitSet(total);
+        int[] queue = new int[Math.min(total, 65536)];
+        int qHead = 0, qTail = 0;
+        int qMask = 0;
+
+        // Actually use an expandable ring queue via primitive int[]
+        int[] ring = new int[Math.max(4096, Math.min(total, 262144))];
+        int cap = ring.length;
+        int head = 0, tail = 0, count = 0;
+
+        // Seed all 6 boundary faces: non-air boundary blocks are shell; air boundary blocks seed outside-air BFS!
+        for (int y = 0; y < sizeY; y++) {
+            for (int z = 0; z < sizeZ; z++) {
+                for (int x = 0; x < sizeX; x++) {
+                    if (x != 0 && x != sizeX - 1 && y != 0 && y != sizeY - 1 && z != 0 && z != sizeZ - 1) continue;
+                    int idx = (y * sizeZ + z) * sizeX + x;
+                    if (getRawPaletteIndexFlat(idx) == 0) {
+                        if (!visitedAir.get(idx)) {
+                            visitedAir.set(idx);
+                            if (count == cap) {
+                                int[] grown = new int[cap * 2];
+                                for (int k = 0; k < count; k++) grown[k] = ring[(head + k) % cap];
+                                ring = grown; head = 0; tail = count; cap = ring.length;
+                            }
+                            ring[tail] = idx;
+                            tail = (tail + 1) % cap;
+                            count++;
+                        }
+                    } else {
+                        shell.set(idx);
+                    }
+                }
+            }
+        }
+
+        int strideY = sizeZ * sizeX;
+        while (count > 0) {
+            int cur = ring[head];
+            head = (head + 1) % cap;
+            count--;
+
+            int cy = cur / strideY;
+            int rem = cur - cy * strideY;
+            int cz = rem / sizeX;
+            int cx = rem - cz * sizeX;
+
+            // 6 neighbors
+            for (int d = 0; d < 6; d++) {
+                int nx = cx + (d == 4 ? -1 : d == 5 ? 1 : 0);
+                int ny = cy + (d == 0 ? -1 : d == 1 ? 1 : 0);
+                int nz = cz + (d == 2 ? -1 : d == 3 ? 1 : 0);
+                if (nx < 0 || nx >= sizeX || ny < 0 || ny >= sizeY || nz < 0 || nz >= sizeZ) continue;
+                int nIdx = (ny * sizeZ + nz) * sizeX + nx;
+                if (getRawPaletteIndexFlat(nIdx) == 0) {
+                    if (!visitedAir.get(nIdx)) {
+                        visitedAir.set(nIdx);
+                        if (count == cap) {
+                            int[] grown = new int[cap * 2];
+                            for (int k = 0; k < count; k++) grown[k] = ring[(head + k) % cap];
+                            ring = grown; head = 0; tail = count; cap = ring.length;
+                        }
+                        ring[tail] = nIdx;
+                        tail = (tail + 1) % cap;
+                        count++;
+                    }
+                } else {
+                    // Touched by outside air -> part of the exterior building shell!
+                    shell.set(nIdx);
+                }
+            }
+        }
+        outerShellMask = shell;
+    }
+
+    private boolean isLocalAir(int x, int y, int z) {
+        if (x < 0 || x >= sizeX || y < 0 || y >= sizeY || z < 0 || z >= sizeZ) return true;
+        return getRawPaletteIndex(x, y, z) == 0;
+    }
+
+    private int getRawPaletteIndexFlat(int idx) {
+        if (blocksInt != null) return blocksInt[idx];
+        return blocksShort != null ? (blocksShort[idx] & 0xFFFF) : 0;
+    }
+
     public void setOriginFromTargetCenter(BlockPos targetPos) {
         BlockPos tCenter = TransformUtil.apply(sizeX / 2, 0, sizeZ / 2, rotY, flipX, flipZ);
         this.originX = targetPos.getX() - tCenter.getX();
         this.originY = targetPos.getY() - tCenter.getY();
         this.originZ = targetPos.getZ() - tCenter.getZ();
-        this.sliceDirty = true;
+        markDirty();
     }
 
     public void moveOrigin(int dx, int dy, int dz) {
         this.originX += dx;
         this.originY += dy;
         this.originZ += dz;
-        this.sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public void rotateCW() {
         rotY = (rotY + 1) % 4;
         rebuildTransformedPalette();
-        sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public void rotateCCW() {
         rotY = (rotY + 3) % 4;
         rebuildTransformedPalette();
-        sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public void toggleFlipX() {
         flipX = !flipX;
         rebuildTransformedPalette();
-        sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public void toggleFlipZ() {
         flipZ = !flipZ;
         rebuildTransformedPalette();
-        sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public void stepLayer(int delta) {
         if (!active || sizeY <= 0) return;
-        if (layerMode == LAYER_ALL) {
-            layerMode = LAYER_SINGLE;
-        }
+        if (layerMode == LAYER_ALL) layerMode = LAYER_SINGLE;
         layerY = Math.max(0, Math.min(sizeY - 1, layerY + delta));
-        sliceDirty = true;
+        markDirty();
+        saveAnchorToConfig();
     }
 
     public String getLayerModeLabel() {
@@ -366,6 +682,139 @@ public final class ClientProjection {
             case LAYER_BELOW -> "以下 1~" + (layerY + 1) + "/" + sizeY;
             default -> "全层 (" + sizeY + "层)";
         };
+    }
+
+    public String getPhaseModeLabel() {
+        return switch (phaseMode) {
+            case PHASE_SHELL -> "仅外壳轮廓";
+            case PHASE_STRUCTURE -> "仅主体结构";
+            case PHASE_DETAILS -> "仅装饰细节";
+            default -> "全部阶段";
+        };
+    }
+
+    public String getZoneModeLabel() {
+        return switch (zoneMode) {
+            case ZONE_SELECTION -> "选区施工区";
+            case ZONE_GRID -> "网格[" + (gridCellX + 1) + "," + (gridCellZ + 1) + "](" + gridCellSize + "格)";
+            default -> "全图";
+        };
+    }
+
+    public int getGridColsX() {
+        BlockPos ws = getWorldSize();
+        return Math.max(1, (ws.getX() + gridCellSize - 1) / gridCellSize);
+    }
+
+    public int getGridColsZ() {
+        BlockPos ws = getWorldSize();
+        return Math.max(1, (ws.getZ() + gridCellSize - 1) / gridCellSize);
+    }
+
+    public boolean isZoneClipped() {
+        return zoneMode != ZONE_ALL;
+    }
+
+    public int getActiveZoneMinX() {
+        BlockPos wMin = getWorldMinCorner();
+        BlockPos wSize = getWorldSize();
+        int bx0 = wMin.getX();
+        int bx1 = wMin.getX() + wSize.getX() - 1;
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMin != null) {
+            return Math.max(bx0, ClientState.get().selMin.getX());
+        }
+        if (zoneMode == ZONE_GRID) {
+            int cx = Math.max(0, Math.min(getGridColsX() - 1, gridCellX));
+            return Math.min(bx1, bx0 + cx * gridCellSize);
+        }
+        return bx0;
+    }
+
+    public int getActiveZoneMaxX() {
+        BlockPos wMin = getWorldMinCorner();
+        BlockPos wSize = getWorldSize();
+        int bx0 = wMin.getX();
+        int bx1 = wMin.getX() + wSize.getX() - 1;
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMax != null) {
+            return Math.min(bx1, ClientState.get().selMax.getX());
+        }
+        if (zoneMode == ZONE_GRID) {
+            int cx = Math.max(0, Math.min(getGridColsX() - 1, gridCellX));
+            return Math.min(bx1, bx0 + (cx + 1) * gridCellSize - 1);
+        }
+        return bx1;
+    }
+
+    public int getActiveZoneMinZ() {
+        BlockPos wMin = getWorldMinCorner();
+        BlockPos wSize = getWorldSize();
+        int bz0 = wMin.getZ();
+        int bz1 = wMin.getZ() + wSize.getZ() - 1;
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMin != null) {
+            return Math.max(bz0, ClientState.get().selMin.getZ());
+        }
+        if (zoneMode == ZONE_GRID) {
+            int cz = Math.max(0, Math.min(getGridColsZ() - 1, gridCellZ));
+            return Math.min(bz1, bz0 + cz * gridCellSize);
+        }
+        return bz0;
+    }
+
+    public int getActiveZoneMaxZ() {
+        BlockPos wMin = getWorldMinCorner();
+        BlockPos wSize = getWorldSize();
+        int bz0 = wMin.getZ();
+        int bz1 = wMin.getZ() + wSize.getZ() - 1;
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMax != null) {
+            return Math.min(bz1, ClientState.get().selMax.getZ());
+        }
+        if (zoneMode == ZONE_GRID) {
+            int cz = Math.max(0, Math.min(getGridColsZ() - 1, gridCellZ));
+            return Math.min(bz1, bz0 + (cz + 1) * gridCellSize - 1);
+        }
+        return bz1;
+    }
+
+    public int getActiveZoneMinY() {
+        int y0 = originY + getActiveMinLocalY();
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMin != null) {
+            return Math.max(y0, ClientState.get().selMin.getY());
+        }
+        return y0;
+    }
+
+    public int getActiveZoneMaxY() {
+        int y1 = originY + getActiveMaxLocalY();
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection && ClientState.get().selMax != null) {
+            return Math.min(y1, ClientState.get().selMax.getY());
+        }
+        return y1;
+    }
+
+    public long computeFilterSignature() {
+        long h = 1469598103934665603L;
+        h = (h ^ originX) * 1099511628211L;
+        h = (h ^ originY) * 1099511628211L;
+        h = (h ^ originZ) * 1099511628211L;
+        h = (h ^ rotY) * 1099511628211L;
+        h = (h ^ (flipX ? 1 : 0)) * 1099511628211L;
+        h = (h ^ (flipZ ? 1 : 0)) * 1099511628211L;
+        h = (h ^ layerMode) * 1099511628211L;
+        h = (h ^ layerY) * 1099511628211L;
+        h = (h ^ phaseMode) * 1099511628211L;
+        h = (h ^ zoneMode) * 1099511628211L;
+        h = (h ^ gridCellSize) * 1099511628211L;
+        h = (h ^ gridCellX) * 1099511628211L;
+        h = (h ^ gridCellZ) * 1099511628211L;
+        h = (h ^ (validationEnabled ? 1 : 0)) * 1099511628211L;
+        h = (h ^ (showExtraBlocks ? 1 : 0)) * 1099511628211L;
+        h = (h ^ (positioningMode ? 1 : 0)) * 1099511628211L;
+        h = (h ^ focusBlockId.hashCode()) * 1099511628211L;
+        if (zoneMode == ZONE_SELECTION && ClientState.get().selMin != null && ClientState.get().selMax != null) {
+            h = (h ^ ClientState.get().selMin.asLong()) * 1099511628211L;
+            h = (h ^ ClientState.get().selMax.asLong()) * 1099511628211L;
+        }
+        return h;
     }
 
     private void rebuildTransformedPalette() {
@@ -381,17 +830,66 @@ public final class ClientProjection {
     public int getRawPaletteIndex(int dx, int dy, int dz) {
         if (dx < 0 || dx >= sizeX || dy < 0 || dy >= sizeY || dz < 0 || dz >= sizeZ) return 0;
         int idx = (dy * sizeZ + dz) * sizeX + dx;
-        if (blocksInt != null) return blocksInt[idx];
-        return blocksShort != null ? (blocksShort[idx] & 0xFFFF) : 0;
+        return getRawPaletteIndexFlat(idx);
     }
 
-    /** Exact O(1) world-coordinate lookup returning transformed BlockState (or null if outside projection bounds). */
+    /** Exact O(1) world-coordinate lookup (unfiltered by phase/focus/zone). */
     @Nullable
     public BlockState getExpectedStateAt(int wx, int wy, int wz) {
         if (!active || sizeX <= 0) return null;
         int dy = wy - originY;
         if (dy < 0 || dy >= sizeY) return null;
+        int localIdx = worldToLocalFlatIndex(wx, dy, wz);
+        if (localIdx < 0) return null;
+        int pid = getRawPaletteIndexFlat(localIdx);
+        rebuildTransformedPalette();
+        return (pid >= 0 && pid < transformedPalette.length) ? transformedPalette[pid] : Blocks.AIR.defaultBlockState();
+    }
 
+    /**
+     * Filtered O(1) lookup applying active Layer, Zone, Phase (Shell/Structure/Details), and Focus Material.
+     * Returns null if outside or filtered out; returns AIR state if blueprint explicitly has air there.
+     */
+    @Nullable
+    public BlockState getExpectedStateFiltered(int wx, int wy, int wz) {
+        if (!active || sizeX <= 0) return null;
+        if (wx < getActiveZoneMinX() || wx > getActiveZoneMaxX()
+                || wy < getActiveZoneMinY() || wy > getActiveZoneMaxY()
+                || wz < getActiveZoneMinZ() || wz > getActiveZoneMaxZ()) {
+            return null;
+        }
+        int dy = wy - originY;
+        if (dy < 0 || dy >= sizeY) return null;
+        int localIdx = worldToLocalFlatIndex(wx, dy, wz);
+        if (localIdx < 0) return null;
+
+        int pid = getRawPaletteIndexFlat(localIdx);
+        if (pid <= 0 || pid >= palette.length) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        rebuildTransformedPalette();
+        BlockState st = transformedPalette[pid];
+        if (st.isAir()) return st;
+
+        // Focus Material filter
+        if (!focusBlockId.isEmpty() && !focusBlockId.equals(paletteBlockIds[pid])) {
+            return null;
+        }
+
+        // Construction Phase filter
+        if (phaseMode == PHASE_SHELL) {
+            ensureOuterShellMask();
+            if (outerShellMask != null && !outerShellMask.get(localIdx)) return null;
+        } else if (phaseMode == PHASE_STRUCTURE) {
+            if (paletteIsDetail[pid]) return null;
+        } else if (phaseMode == PHASE_DETAILS) {
+            if (!paletteIsDetail[pid]) return null;
+        }
+
+        return st;
+    }
+
+    private int worldToLocalFlatIndex(int wx, int dy, int wz) {
         int tx = wx - originX;
         int tz = wz - originZ;
         int rx = flipX ? -tx : tx;
@@ -403,11 +901,64 @@ public final class ClientProjection {
             case 3 -> { dx = -rz; dz = rx; }
             default -> { dx = rx; dz = rz; }
         }
-        if (dx < 0 || dx >= sizeX || dz < 0 || dz >= sizeZ) return null;
+        if (dx < 0 || dx >= sizeX || dz < 0 || dz >= sizeZ) return -1;
+        return (dy * sizeZ + dz) * sizeX + dx;
+    }
 
-        int pid = getRawPaletteIndex(dx, dy, dz);
-        rebuildTransformedPalette();
-        return (pid >= 0 && pid < transformedPalette.length) ? transformedPalette[pid] : Blocks.AIR.defaultBlockState();
+    /**
+     * Magic-wand-style BFS Same-Material Chain Fill target collector!
+     * Starts at `start` and collects up to `chainFillMaxCount` connected missing blocks
+     * within `chainFillRadius` sharing the EXACT same Block type (keeping each block's individual orientation!).
+     */
+    public List<RenderEntry> collectChainFillTargets(ClientLevel level, HoverInfo start) {
+        if (start == null || level == null) return List.of();
+        if (!chainFillEnabled || start.status() != STATUS_MISSING) {
+            return List.of(new RenderEntry(start.worldPos(), start.expectedState()));
+        }
+        int maxCount = Math.max(1, Math.min(256, chainFillMaxCount));
+        int maxRad = Math.max(1, Math.min(32, chainFillRadius));
+        int maxRadSq = maxRad * maxRad;
+        Block targetBlock = start.expectedState().getBlock();
+
+        List<RenderEntry> result = new ArrayList<>();
+        Set<BlockPos> visited = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        BlockPos originPos = start.worldPos();
+        visited.add(originPos);
+        queue.add(originPos);
+
+        int dyMin = chainFill3D ? -1 : 0;
+        int dyMax = chainFill3D ? 1 : 0;
+
+        while (!queue.isEmpty() && result.size() < maxCount) {
+            BlockPos cur = queue.poll();
+            BlockState exp = getExpectedStateFiltered(cur.getX(), cur.getY(), cur.getZ());
+            if (exp == null || exp.isAir() || exp.getBlock() != targetBlock) continue;
+            BlockState actual = level.getBlockState(cur);
+            if (!actual.isAir() && !actual.canBeReplaced()) continue;
+
+            result.add(new RenderEntry(cur, exp));
+            if (result.size() >= maxCount) break;
+
+            for (int dy = dyMin; dy <= dyMax; dy++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos next = cur.offset(dx, dy, dz);
+                        if (next.distSqr(originPos) > maxRadSq) continue;
+                        if (!visited.add(next)) continue;
+                        BlockState nExp = getExpectedStateFiltered(next.getX(), next.getY(), next.getZ());
+                        if (nExp != null && !nExp.isAir() && nExp.getBlock() == targetBlock) {
+                            BlockState nAct = level.getBlockState(next);
+                            if (nAct.isAir() || nAct.canBeReplaced()) {
+                                queue.add(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return result.isEmpty() ? List.of(new RenderEntry(start.worldPos(), start.expectedState())) : result;
     }
 
     public int getActiveMinLocalY() {
@@ -439,7 +990,6 @@ public final class ClientProjection {
             return;
         }
 
-        // In positioning mode, follow player's crosshair live until right-clicked to pin!
         if (positioningMode) {
             BlockHitResult hit = ClientState.raytraceBlock(48.0);
             BlockPos aim = hit != null ? hit.getBlockPos().above() : mc.player.blockPosition();
@@ -451,110 +1001,18 @@ public final class ClientProjection {
                 originX = nx;
                 originY = ny;
                 originZ = nz;
-                sliceDirty = true;
+                markDirty();
+            }
+        } else {
+            // Lightweight nearby-chunk check every 15 ticks ONLY around player (handles remote teammate edits without full rescan!)
+            tickCounter++;
+            if (visible && tickCounter % 15 == 0) {
+                BlockPos pp = mc.player.blockPosition();
+                chunkedVbo.invalidateWorldBlock(pp.getX(), pp.getY(), pp.getZ());
             }
         }
 
-        tickCounter++;
-        int px = mc.player.blockPosition().getX();
-        int py = mc.player.blockPosition().getY();
-        int pz = mc.player.blockPosition().getZ();
-        boolean movedFar = Math.abs(px - lastScanPlayerX) >= 2
-                || Math.abs(py - lastScanPlayerY) >= 2
-                || Math.abs(pz - lastScanPlayerZ) >= 2;
-
-        if (visible && (sliceDirty || movedFar || (tickCounter % 10 == 0))) {
-            refreshVisibleSlice(mc.level, px, py, pz);
-            lastScanPlayerX = px;
-            lastScanPlayerY = py;
-            lastScanPlayerZ = pz;
-            sliceDirty = false;
-        }
-
-        hoveredBlock = (visible && !positioningMode) ? raytraceProjection(mc, 8.0) : null;
-    }
-
-    /**
-     * Scans only the view-distance clipped slice around the player (and active layer range)
-     * so even 4M+ block projections stay smooth under Embeddium + Oculus + Com shaders!
-     */
-    private void refreshVisibleSlice(ClientLevel level, int px, int py, int pz) {
-        rebuildTransformedPalette();
-        cachedMissing.clear();
-        cachedWrongBlock.clear();
-        cachedWrongState.clear();
-        cachedExtra.clear();
-        sliceCorrectCount = 0;
-        sliceMissingCount = 0;
-        sliceWrongBlockCount = 0;
-        sliceWrongStateCount = 0;
-
-        BlockPos wMin = getWorldMinCorner();
-        BlockPos wSize = getWorldSize();
-        int wMaxX = wMin.getX() + wSize.getX() - 1;
-        int wMaxZ = wMin.getZ() + wSize.getZ() - 1;
-
-        int rad = Math.max(16, Math.min(128, renderRadius));
-        int x0 = Math.max(wMin.getX(), px - rad);
-        int x1 = Math.min(wMaxX, px + rad);
-        int z0 = Math.max(wMin.getZ(), pz - rad);
-        int z1 = Math.min(wMaxZ, pz + rad);
-
-        int yMinLocal = getActiveMinLocalY();
-        int yMaxLocal = getActiveMaxLocalY();
-        int y0 = originY + yMinLocal;
-        int y1 = originY + yMaxLocal;
-        if (layerMode == LAYER_ALL) {
-            y0 = Math.max(y0, py - rad);
-            y1 = Math.min(y1, py + rad);
-        }
-        if (x0 > x1 || y0 > y1 || z0 > z1) return;
-
-        // If the clipped slice itself is huge (> 350k cells), tighten stride in positioning mode only
-        long sliceCells = (long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
-        int step = (positioningMode && sliceCells > 250_000L) ? 2 : 1;
-
-        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-        for (int wy = y0; wy <= y1; wy += step) {
-            for (int wz = z0; wz <= z1; wz += step) {
-                for (int wx = x0; wx <= x1; wx += step) {
-                    BlockState expected = getExpectedStateAt(wx, wy, wz);
-                    if (expected == null) continue;
-                    boolean expAir = expected.isAir();
-                    if (expAir && (!showExtraBlocks || positioningMode)) continue;
-
-                    mpos.set(wx, wy, wz);
-                    BlockState actual = level.getBlockState(mpos);
-                    if (expAir) {
-                        if (!actual.isAir() && cachedExtra.size() < MAX_RENDER_ERRORS) {
-                            cachedExtra.add(mpos.immutable());
-                        }
-                        continue;
-                    }
-
-                    if (actual.equals(expected)) {
-                        sliceCorrectCount++;
-                    } else if (actual.isAir() || actual.canBeReplaced()) {
-                        sliceMissingCount++;
-                        if (cachedMissing.size() < MAX_RENDER_MISSING) {
-                            cachedMissing.add(new RenderEntry(mpos.immutable(), expected));
-                        }
-                    } else if (validationEnabled) {
-                        if (actual.getBlock() == expected.getBlock()) {
-                            sliceWrongStateCount++;
-                            if (cachedWrongState.size() < MAX_RENDER_ERRORS) {
-                                cachedWrongState.add(mpos.immutable());
-                            }
-                        } else {
-                            sliceWrongBlockCount++;
-                            if (cachedWrongBlock.size() < MAX_RENDER_ERRORS) {
-                                cachedWrongBlock.add(mpos.immutable());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        hoveredBlock = (visible && !positioningMode) ? raytraceProjection(mc, 10.0) : null;
     }
 
     @Nullable
@@ -562,12 +1020,10 @@ public final class ClientProjection {
         if (mc.player == null || mc.level == null) return null;
         Vec3 eye = mc.player.getEyePosition(1.0f);
         Vec3 look = mc.player.getViewVector(1.0f);
-        int minWy = originY + getActiveMinLocalY();
-        int maxWy = originY + getActiveMaxLocalY();
 
         int lastX = Integer.MIN_VALUE, lastY = Integer.MIN_VALUE, lastZ = Integer.MIN_VALUE;
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-        for (double dist = 0.25; dist <= reach; dist += 0.18) {
+        for (double dist = 0.25; dist <= reach; dist += 0.16) {
             int wx = (int) Math.floor(eye.x + look.x * dist);
             int wy = (int) Math.floor(eye.y + look.y * dist);
             int wz = (int) Math.floor(eye.z + look.z * dist);
@@ -576,8 +1032,7 @@ public final class ClientProjection {
 
             mpos.set(wx, wy, wz);
             BlockState actual = mc.level.getBlockState(mpos);
-            boolean inLayer = (wy >= minWy && wy <= maxWy);
-            BlockState expected = inLayer ? getExpectedStateAt(wx, wy, wz) : null;
+            BlockState expected = getExpectedStateFiltered(wx, wy, wz);
 
             if (expected != null && !expected.isAir()) {
                 if (actual.isAir() || actual.canBeReplaced()) {
@@ -587,7 +1042,6 @@ public final class ClientProjection {
                     return new HoverInfo(mpos.immutable(), expected, actual, st);
                 }
             }
-            // Stop ray if we hit an opaque solid real block that isn't an error
             if (!actual.isAir() && actual.canOcclude()) {
                 return null;
             }
@@ -596,53 +1050,79 @@ public final class ClientProjection {
     }
 
     /**
-     * Computes exact Material List for either the current Y layer or the entire blueprint!
-     * Compares loaded chunks in ClientLevel so already-placed blocks are subtracted accurately.
+     * Computes exact Material List respecting the active Zone (Full / Selection / Grid) and Phase filter!
      */
-    public MaterialReport computeMaterialList(@Nullable ClientLevel level, boolean currentLayerOnly) {
+    public MaterialReport computeMaterialList(boolean layerOnly) {
         if (!active || sizeX <= 0) {
             return new MaterialReport(0, 0, 0, 0, 0, List.of());
         }
         rebuildTransformedPalette();
-        int dyStart = currentLayerOnly ? Math.max(0, Math.min(sizeY - 1, layerY)) : 0;
-        int dyEnd = currentLayerOnly ? dyStart : (sizeY - 1);
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc.level;
 
-        Map<Block, int[]> counts = new HashMap<>(); // [0]=totalNeeded, [1]=placedCorrect
-        int totalReq = 0, totalCor = 0, totalMiss = 0, totalWrongB = 0, totalWrongS = 0;
+        int minX = getActiveZoneMinX();
+        int maxX = getActiveZoneMaxX();
+        int minZ = getActiveZoneMinZ();
+        int maxZ = getActiveZoneMaxZ();
+        int minY = layerOnly ? (originY + getActiveMinLocalY()) : originY;
+        int maxY = layerOnly ? (originY + getActiveMaxLocalY()) : (originY + sizeY - 1);
+        if (zoneMode == ZONE_SELECTION && ClientState.get().hasSelection
+                && ClientState.get().selMin != null && ClientState.get().selMax != null) {
+            minY = Math.max(minY, ClientState.get().selMin.getY());
+            maxY = Math.min(maxY, ClientState.get().selMax.getY());
+        }
+
+        Map<Block, int[]> counts = new HashMap<>(); // [0]=total, [1]=correct
+        int totalReq = 0, totalCor = 0, totalMis = 0, totalWrongB = 0, totalWrongS = 0;
+
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-
-        for (int dy = dyStart; dy <= dyEnd; dy++) {
-            for (int dz = 0; dz < sizeZ; dz++) {
-                for (int dx = 0; dx < sizeX; dx++) {
-                    int pid = getRawPaletteIndex(dx, dy, dz);
-                    if (pid == 0) continue;
+        // Fast path: iterate world bounds clipped to zone
+        for (int wy = minY; wy <= maxY; wy++) {
+            int dy = wy - originY;
+            if (dy < 0 || dy >= sizeY) continue;
+            for (int wz = minZ; wz <= maxZ; wz++) {
+                for (int wx = minX; wx <= maxX; wx++) {
+                    int localIdx = worldToLocalFlatIndex(wx, dy, wz);
+                    if (localIdx < 0) continue;
+                    int pid = getRawPaletteIndexFlat(localIdx);
+                    if (pid <= 0 || pid >= transformedPalette.length) continue;
                     BlockState expected = transformedPalette[pid];
                     if (expected.isAir()) continue;
 
+                    // Respect Phase filter in Material List too!
+                    if (phaseMode == PHASE_SHELL) {
+                        ensureOuterShellMask();
+                        if (outerShellMask != null && !outerShellMask.get(localIdx)) continue;
+                    } else if (phaseMode == PHASE_STRUCTURE) {
+                        if (paletteIsDetail[pid]) continue;
+                    } else if (phaseMode == PHASE_DETAILS) {
+                        if (!paletteIsDetail[pid]) continue;
+                    }
+
                     totalReq++;
-                    int[] arr = counts.computeIfAbsent(expected.getBlock(), k -> new int[2]);
+                    Block blk = expected.getBlock();
+                    int[] arr = counts.computeIfAbsent(blk, k -> new int[2]);
                     arr[0]++;
 
                     if (level != null) {
-                        BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
-                        mpos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                        mpos.set(wx, wy, wz);
                         if (level.isLoaded(mpos)) {
                             BlockState actual = level.getBlockState(mpos);
                             if (actual.equals(expected)) {
                                 arr[1]++;
                                 totalCor++;
                             } else if (actual.isAir() || actual.canBeReplaced()) {
-                                totalMiss++;
-                            } else if (actual.getBlock() == expected.getBlock()) {
+                                totalMis++;
+                            } else if (actual.getBlock() == blk) {
                                 totalWrongS++;
                             } else {
                                 totalWrongB++;
                             }
                         } else {
-                            totalMiss++;
+                            totalMis++;
                         }
                     } else {
-                        totalMiss++;
+                        totalMis++;
                     }
                 }
             }
@@ -651,34 +1131,32 @@ public final class ClientProjection {
         List<MaterialRow> rows = new ArrayList<>(counts.size());
         for (Map.Entry<Block, int[]> e : counts.entrySet()) {
             Block b = e.getKey();
-            int needed = e.getValue()[0];
-            int placed = e.getValue()[1];
-            int missing = Math.max(0, needed - placed);
+            int tot = e.getValue()[0];
+            int cor = e.getValue()[1];
             ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(b);
             String id = rl != null ? rl.toString() : "minecraft:air";
-            String disp = b.getName().getString();
-            rows.add(new MaterialRow(b, id, disp, needed, placed, missing));
+            rows.add(new MaterialRow(b, id, b.getName().getString(), tot, cor, Math.max(0, tot - cor)));
         }
         rows.sort(Comparator.comparingInt(MaterialRow::missing).reversed()
                 .thenComparingInt(MaterialRow::totalNeeded).reversed());
-        return new MaterialReport(totalReq, totalCor, totalMiss, totalWrongB, totalWrongS, rows);
+        return new MaterialReport(totalReq, totalCor, totalMis, totalWrongB, totalWrongS, rows);
     }
 
     public static String formatStackCount(int count) {
-        if (count <= 0) return "已齐";
+        if (count <= 0) return "0";
         int shulkers = count / 1728;
-        int rem = count % 1728;
-        int stacks = rem / 64;
-        int items = rem % 64;
+        int remAfterShulker = count % 1728;
+        int stacks = remAfterShulker / 64;
+        int singles = remAfterShulker % 64;
         StringBuilder sb = new StringBuilder();
         if (shulkers > 0) sb.append(shulkers).append("盒");
         if (stacks > 0) {
-            if (!sb.isEmpty()) sb.append("+");
+            if (sb.length() > 0) sb.append("+");
             sb.append(stacks).append("组");
         }
-        if (items > 0 || sb.isEmpty()) {
-            if (!sb.isEmpty()) sb.append("+");
-            sb.append(items).append("个");
+        if (singles > 0 || sb.length() == 0) {
+            if (sb.length() > 0) sb.append("+");
+            sb.append(singles);
         }
         return sb.toString();
     }

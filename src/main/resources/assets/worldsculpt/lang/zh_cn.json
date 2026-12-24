@@ -26,5 +26,7 @@
   "key.worldsculpt.projection_layer_up": "投影：切换至上一层",
   "key.worldsculpt.projection_layer_down": "投影：切换至下一层",
   "key.worldsculpt.projection_toggle": "投影：显示/隐藏蓝图投影",
-  "key.worldsculpt.projection_loan_place": "投影：放置/贷款填充准星投影方块"
+  "key.worldsculpt.projection_loan_place": "投影：放置/连锁贷款填充准星投影方块",
+  "key.worldsculpt.peek_hide_ui": "界面：临时隐藏主面板透视场景",
+  "key.worldsculpt.toggle_light_overlay": "辅助：开关刷怪光照检测 (红X/黄X)"
 }
