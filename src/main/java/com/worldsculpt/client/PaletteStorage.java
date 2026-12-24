@@ -79,12 +79,23 @@ public final class PaletteStorage {
         public java.util.LinkedHashMap<String, SavedProjectionAnchor> projectionBookmarks = new java.util.LinkedHashMap<>();
 
         public List<String> recentBlocks = new ArrayList<>();
+        public List<String> recentBiomes = new ArrayList<>();
         public List<SavedPalette> savedPalettes = new ArrayList<>();
     }
 
     private static StorageData data;
 
     private PaletteStorage() {}
+
+    public static void addRecentBiome(String biomeId) {
+        if (biomeId == null || biomeId.isEmpty()) return;
+        StorageData d = get();
+        if (d.recentBiomes == null) d.recentBiomes = new ArrayList<>();
+        d.recentBiomes.remove(biomeId);
+        d.recentBiomes.add(0, biomeId);
+        while (d.recentBiomes.size() > 8) d.recentBiomes.remove(d.recentBiomes.size() - 1);
+        save();
+    }
 
     private static Path getFilePath() {
         return FMLPaths.CONFIGDIR.get().resolve("worldsculpt_config.json");
@@ -102,6 +113,7 @@ public final class PaletteStorage {
                 StorageData loaded = GSON.fromJson(reader, StorageData.class);
                 if (loaded != null) {
                     if (loaded.recentBlocks == null) loaded.recentBlocks = new ArrayList<>();
+                    if (loaded.recentBiomes == null) loaded.recentBiomes = new ArrayList<>();
                     if (loaded.savedPalettes == null) loaded.savedPalettes = new ArrayList<>();
                     if (loaded.projectionBookmarks == null) loaded.projectionBookmarks = new java.util.LinkedHashMap<>();
                     if (loaded.hudConfigVersion < 2) {

@@ -51,6 +51,7 @@ import java.util.Set;
 
 public final class ClientState {
     public static final int BRUSH_SHATTER = 12;
+    public static final int BRUSH_BIOME = 13;
 
     public enum ToolMode {
         NORMAL("常规建造", 0xFF8FA8C8),
@@ -274,6 +275,10 @@ public final class ClientState {
     public int cleanIllegalMode = 0;           // 0=直接清空, 1=物理沉降与重连
     public boolean cleanIllegalAllAttached = false; // false=仅自然地表与液体, true=全部非法方块
 
+    // v2.2.0 Biome Brush & 3D Biome Boundary Overlay
+    public boolean biomeBrush3D = false;       // false=整柱(默认), true=3D球体(地下洞穴专用)
+    public boolean biomeOverlayEnabled = false; // 3D Biome Boundary lines overlay
+
     private ClientState() {
         activePattern.add(new PaletteStorage.WeightedBlock("minecraft:stone_bricks", 100));
         this.placePreviewEnabled = PaletteStorage.get().placePreviewEnabled;
@@ -406,6 +411,7 @@ public final class ClientState {
         splinePoints.clear();
         entityTemplates.clear();
         lightOverlayEnabled = false;
+        biomeOverlayEnabled = false;
         ClientProjection.get().resetAll();
         GhostMeshVbo.clearAll();
         blueprintMesh = new GhostMesh();

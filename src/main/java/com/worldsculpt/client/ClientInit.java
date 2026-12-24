@@ -827,7 +827,9 @@ public final class ClientInit {
 
             if (state.toolMode == ClientState.ToolMode.BRUSH) {
                 event.setCanceled(true);
-                state.brushRadius = Math.max(1, Math.min(24, state.brushRadius + dir));
+                int maxR = state.brushType == ClientState.BRUSH_BIOME ? 32 : 24;
+                int minR = state.brushType == ClientState.BRUSH_BIOME ? 2 : 1;
+                state.brushRadius = Math.max(minR, Math.min(maxR, state.brushRadius + dir));
                 state.showToast("笔刷半径: " + state.brushRadius + " 格", false);
                 return;
             }
@@ -1051,11 +1053,29 @@ public final class ClientInit {
             if (mc.player == null || mc.level == null || mc.screen != null) return;
             ClientState state = ClientState.get();
 
-            // Smart Middle-Click Eyedropper (including Blueprint Projection Hologram Pick!)
+            // Smart Middle-Click Eyedropper (Biome Brush Pick + Blueprint Projection Hologram Pick + Block Pick!)
             if (event.isPickBlock()) {
                 boolean selectIsMid = SculptKeybinds.isBoundToMiddleMouse(SculptKeybinds.MODE_SELECT);
                 boolean shift = Screen.hasShiftDown();
                 boolean ctrl = Screen.hasControlDown();
+
+                // 0. Biome Brush Eyedropper (Shift+Middle-Click picks biome at aimed block or player feet!)
+                if (state.toolMode == ClientState.ToolMode.BRUSH && state.brushType == ClientState.BRUSH_BIOME
+                        && (shift || !selectIsMid)) {
+                    BlockHitResult bHit = ClientState.raytraceBlock(72.0);
+                    BlockPos samplePos = bHit != null ? bHit.getBlockPos() : mc.player.blockPosition();
+                    String pickedId = com.worldsculpt.client.gui.BiomePickerScreen.getBiomeIdAt(samplePos);
+                    if (pickedId != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(false);
+                        state.selectedBiome = pickedId;
+                        PaletteStorage.addRecentBiome(pickedId);
+                        state.showToast("已吸取生物群系: "
+                                + com.worldsculpt.client.gui.BiomePickerScreen.getBiomeDisplayName(pickedId)
+                                + " (" + pickedId + ")", false);
+                        return;
+                    }
+                }
 
                 // 1. Pick directly from hovered Blueprint Projection block (works in Survival hotbar + Creative!)
                 ClientProjection projPick = ClientProjection.get();
@@ -1341,6 +1361,16 @@ public final class ClientInit {
             BlockHitResult hit = ClientState.raytraceBlock(72.0);
             if (hit == null) {
                 if (showMissToast) state.showToast("请将准星对准 72 格内的方块再涂刷", true);
+                return;
+            }
+            if (state.brushType == ClientState.BRUSH_BIOME) {
+                CompoundTag t = new CompoundTag();
+                t.putLong("pos", hit.getBlockPos().asLong());
+                t.putInt("type", ClientState.BRUSH_BIOME);
+                t.putInt("radius", Math.max(2, Math.min(32, state.brushRadius)));
+                t.putString("biome", state.selectedBiome);
+                t.putBoolean("biome3D", state.biomeBrush3D);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BRUSH_APPLY, t));
                 return;
             }
             if (state.brushType == ClientState.BRUSH_SHATTER) {
@@ -1703,10 +1733,20 @@ public final class ClientInit {
                 }
             }
             if (s.toolMode == ClientState.ToolMode.BRUSH) {
-                String[] bn = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点", "破碎"};
+                String[] bn = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点", "破碎", "群系"};
                 String name = (s.brushType >= 0 && s.brushType < bn.length) ? bn[s.brushType] : "笔刷";
                 if (s.brushType == ClientState.BRUSH_SHATTER) {
                     return "破碎工具 | 半径:" + s.brushRadius + " 缩放:" + s.shatterParams.scale + " 宽:" + s.shatterParams.width;
+                }
+                if (s.brushType == ClientState.BRUSH_BIOME) {
+                    BlockHitResult bHit = ClientState.raytraceBlock(72.0);
+                    Minecraft mc = Minecraft.getInstance();
+                    BlockPos sp = bHit != null ? bHit.getBlockPos() : (mc.player != null ? mc.player.blockPosition() : null);
+                    String curId = sp != null ? com.worldsculpt.client.gui.BiomePickerScreen.getBiomeIdAt(sp) : null;
+                    String curNm = curId != null ? com.worldsculpt.client.gui.BiomePickerScreen.getBiomeDisplayName(curId) : "?";
+                    String tgtNm = com.worldsculpt.client.gui.BiomePickerScreen.getBiomeDisplayName(s.selectedBiome);
+                    return "群系笔刷(" + (s.biomeBrush3D ? "3D球" : "整柱") + ") R" + s.brushRadius
+                            + " | " + curNm + " → " + tgtNm;
                 }
                 String extra = (s.brushMaskSteep ? " 陡坡" : "") + (s.brushMaskSurface ? " 表层" : "")
                         + (s.brushMaskTargetOnly ? " 同材" : "") + (s.brushGradientMode ? " 渐变" : "");
@@ -1775,6 +1815,7 @@ public final class ClientInit {
             if (s.placePreviewEnabled) sb.append("放置预览 ");
             if (s.caps.symmetryEnabled) sb.append(s.caps.symmetryHalfOffset ? "对称(缝) " : "对称 ");
             if (s.lightOverlayEnabled) sb.append("光照 ");
+            if (s.biomeOverlayEnabled) sb.append("群系界 ");
             return sb.toString().trim();
         }
 

@@ -1984,6 +1984,10 @@ public final class ServerSculptEngine {
     private static void handleBrushApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
         BlockPos centerPos = BlockPos.of(d.getLong("pos"));
         int brushType = d.getInt("type");
+        if (brushType == 13) {
+            handleBiomeBrushApply(player, level, centerPos, d);
+            return;
+        }
         int radius = Math.max(1, Math.min(24, d.getInt("radius")));
         int maskMode = d.getInt("mask");
         int strength = Math.max(1, Math.min(8, d.contains("strength") ? d.getInt("strength") : 2));
@@ -2247,6 +2251,62 @@ public final class ServerSculptEngine {
                 ? (illegalMode == 1 ? ("，沉降/处理 " + cleanedOrSettled + " 格") : ("，自动清理悬空 " + cleanedOrSettled + " 格"))
                 : "";
         syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格" + extra + "）", false);
+    }
+
+    /**
+     * Biome Brush (v2.2.0): paints 4x4x4 QuartPos biome cells either across the full vertical column (default)
+     * or within a 3D sphere (ideal for underground Lush Caves / Deep Dark without affecting the surface).
+     * Fully undoable via SculptHistory and refreshes client chunk biome colors immediately!
+     */
+    private static void handleBiomeBrushApply(ServerPlayer player, ServerLevel level, BlockPos centerPos, CompoundTag d) {
+        String biomeId = d.getString("biome");
+        if (biomeId == null || biomeId.isEmpty()) biomeId = "minecraft:plains";
+        String idStr = biomeId.contains(":") ? biomeId : "minecraft:" + biomeId;
+        ResourceLocation rl = ResourceLocation.tryParse(idStr);
+        if (rl == null) {
+            syncState(player, "无效的生物群系 ID: " + idStr, true);
+            return;
+        }
+        Registry<Biome> biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
+        Optional<Holder.Reference<Biome>> holderOpt = biomeRegistry.getHolder(ResourceKey.create(Registries.BIOME, rl));
+        if (holderOpt.isEmpty()) {
+            syncState(player, "未找到生物群系: " + idStr, true);
+            return;
+        }
+        Holder<Biome> targetBiome = holderOpt.get();
+        int radius = Math.max(2, Math.min(32, d.getInt("radius")));
+        boolean is3D = d.getBoolean("biome3D");
+
+        int cx = centerPos.getX(), cy = centerPos.getY(), cz = centerPos.getZ();
+        int qMinX = QuartPos.fromBlock(cx - radius), qMaxX = QuartPos.fromBlock(cx + radius);
+        int qMinZ = QuartPos.fromBlock(cz - radius), qMaxZ = QuartPos.fromBlock(cz + radius);
+        int qMinY = is3D ? QuartPos.fromBlock(Math.max(level.getMinBuildHeight(), cy - radius))
+                : QuartPos.fromBlock(level.getMinBuildHeight());
+        int qMaxY = is3D ? QuartPos.fromBlock(Math.min(level.getMaxBuildHeight() - 1, cy + radius))
+                : QuartPos.fromBlock(level.getMaxBuildHeight() - 1);
+
+        double rEffSq = (radius + 2.0) * (radius + 2.0);
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        int changed = 0;
+        for (int qx = qMinX; qx <= qMaxX; qx++) {
+            double dx = (QuartPos.toBlock(qx) + 2.0) - cx;
+            for (int qz = qMinZ; qz <= qMaxZ; qz++) {
+                double dz = (QuartPos.toBlock(qz) + 2.0) - cz;
+                double horizSq = dx * dx + dz * dz;
+                if (horizSq > rEffSq) continue;
+                for (int qy = qMinY; qy <= qMaxY; qy++) {
+                    if (is3D) {
+                        double dy = (QuartPos.toBlock(qy) + 2.0) - cy;
+                        if (horizSq + dy * dy > rEffSq) continue;
+                    }
+                    if (batch.setBiomeAtQuart(qx, qy, qz, targetBiome)) {
+                        changed++;
+                    }
+                }
+            }
+        }
+        batch.commit(player, "群系笔刷: " + idStr);
+        syncState(player, "群系笔刷生效（" + (is3D ? "3D球体" : "整柱") + " R" + radius + " → " + idStr + "，更新 " + changed + " 处）", false);
     }
 
     private static BlockState sampleBrushState(SculptPattern bottomPat, @Nullable SculptPattern topPat,

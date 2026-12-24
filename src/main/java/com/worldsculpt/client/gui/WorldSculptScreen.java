@@ -1648,20 +1648,27 @@ public class WorldSculptScreen extends Screen {
                 onClose();
             });
 
-            // Mob-Spawn Light Level Overlay
+            // Mob-Spawn Light Level Overlay + 3D Biome Boundary Overlay (v2.2.0)
             int ly2 = wy + 40;
             String lk = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_LIGHT_OVERLAY);
-            addTipBtn(lx, ly2, 240, 18,
-                    (state.lightOverlayEnabled ? "§a● 刷怪光照检测: 开启" : "§e刷怪光照检测 (红X/黄X)") + (lk.isEmpty() ? "" : " [" + lk + "]"),
-                    "在周围 16 格可刷怪表面实时绘制：\n• 红 X：方块光照 = 0 且天空光照 = 0（全天刷怪！）\n• 黄 X：方块光照 = 0 但白天有阳光（夜晚刷怪！）\n大型城堡/地牢内饰插火把防刷怪神器！", b -> {
+            addTipBtn(lx, ly2, 118, 18,
+                    (state.lightOverlayEnabled ? "§a●光照检测:开" : "§e光照检测") + (lk.isEmpty() ? "" : "[" + lk + "]"),
+                    "在周围 16 格可刷怪表面实时绘制：\n• 红 X：方块光照 = 0 且天空光照 = 0（全天刷怪！）\n• 黄 X：方块光照 = 0 但白天有阳光（夜晚刷怪！）", b -> {
                 state.lightOverlayEnabled = !state.lightOverlayEnabled;
                 state.showToast(state.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 122, ly2, 118, 18,
+                    state.biomeOverlayEnabled ? "§a●群系边界:开" : "§b群系边界显示",
+                    "在周围 ±32 格范围内以青绿色 3D 发光分界线实时标出不同生物群系的 4×4 边界，配合群系笔刷一目了然！", b -> {
+                state.biomeOverlayEnabled = !state.biomeOverlayEnabled;
+                state.showToast(state.biomeOverlayEnabled ? "已开启 3D 群系边界显示（周围 ±32 格）" : "已关闭群系边界显示", false);
                 rebuildWidgetsForTab();
             });
             return;
         }
 
-        // Sub-tab 0: 12 Terrain Brushes + 13th Shatter Tool
+        // Sub-tab 0: 12 Terrain Brushes + Shatter Tool + Biome Brush (v2.2.0)
         int bt = ly + 20;
         String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点"};
         for (int i = 0; i < bNames.length; i++) {
@@ -1673,12 +1680,60 @@ public class WorldSculptScreen extends Screen {
         }
 
         boolean isShatter = (state.brushType == ClientState.BRUSH_SHATTER);
-        addTipBtn(lx, bt + 53, 240, 16, isShatter ? "§c★ [破碎工具 Shatter]" : "§c破碎工具 (裂纹/碎裂)",
+        boolean isBiome = (state.brushType == ClientState.BRUSH_BIOME);
+        addTipBtn(lx, bt + 53, 118, 16, isShatter ? "§c★ [破碎工具]" : "§c破碎工具 (裂纹)",
                 "Axiom 风格 Voronoi 3D 裂纹碎裂工具：可在建筑/岩壁上雕刻自然裂痕或填充发光缝隙！", b -> {
             state.brushType = ClientState.BRUSH_SHATTER; rebuildWidgetsForTab();
         });
+        addTipBtn(lx + 122, bt + 53, 118, 16, isBiome ? "§a★ [群系笔刷]" : "§b群系笔刷 (涂群系)",
+                "直接用笔刷涂刷生物群系（支持整柱/3D球体、实时刷新草色水色、Shift+中键吸群系、完整撤销）！", b -> {
+            state.brushType = ClientState.BRUSH_BIOME;
+            if (state.brushRadius < 2) state.brushRadius = 8;
+            rebuildWidgetsForTab();
+        });
 
-        if (isShatter) {
+        if (isBiome) {
+            String curBiomeName = font.plainSubstrByWidth(BiomePickerScreen.getBiomeDisplayName(state.selectedBiome), 110);
+            addTipBtn(lx, bt + 74, 174, 18, "§b群系: §f" + curBiomeName,
+                    "打开「色卡群系选择器」：\n带草/叶/水真实色卡、天气图标、分类筛选与中文拼音搜索！", b ->
+                    Minecraft.getInstance().setScreen(new BiomePickerScreen(this)));
+            addTipBtn(lx + 178, bt + 74, 62, 18, "§e吸脚下",
+                    "直接读取你当前站立位置的生物群系并设为目标群系", b -> {
+                Minecraft mc = Minecraft.getInstance();
+                if (mc.player != null) {
+                    String bid = BiomePickerScreen.getBiomeIdAt(mc.player.blockPosition());
+                    if (bid != null) {
+                        state.selectedBiome = bid;
+                        PaletteStorage.addRecentBiome(bid);
+                        state.showToast("已吸取脚下群系: " + BiomePickerScreen.getBiomeDisplayName(bid), false);
+                        rebuildWidgetsForTab();
+                        return;
+                    }
+                }
+                state.showToast("无法读取当前位置群系", true);
+            });
+
+            addNumericStepper(lx, bt + 97, "群系笔刷半径", Math.max(2, Math.min(32, state.brushRadius)), 2, 32,
+                    v -> state.brushRadius = v, 2);
+
+            addTipBtn(lx, bt + 120, 118, 18, state.biomeBrush3D ? "§d模式: 3D球体" : "§a模式: 整柱(默认)",
+                    "切换群系修改高度范围：\n• 整柱（默认）：地底到天空一起改，室外造景草色与下雪/下雨完全统一无断层\n• 3D球体：只改球体半径高度，适合涂地下繁茂洞穴/深暗之域而不影响地表", b -> {
+                state.biomeBrush3D = !state.biomeBrush3D;
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 122, bt + 120, 118, 18, state.biomeOverlayEnabled ? "§a●群系边界:开" : "§b群系边界:关",
+                    "在周围 ±32 格以 3D 发光青绿分界线标出不同群系边界，涂刷范围一目了然！", b -> {
+                state.biomeOverlayEnabled = !state.biomeOverlayEnabled;
+                rebuildWidgetsForTab();
+            });
+
+            addTipBtn(lx, ly + 201, 240, 20, "§a★ 启动群系笔刷 (左涂 / 右撤 / Shift+中键吸)",
+                    "关闭面板后左键涂刷生物群系（支持长按连涂，实时刷草/水色），右键立刻撤销，Shift+中键吸取准星群系！", b -> {
+                state.toolMode = ClientState.ToolMode.BRUSH;
+                state.showToast("已进入群系笔刷：左键涂刷 / 右键撤销 / Shift+中键吸取群系 / Shift+滚轮调半径", false);
+                onClose();
+            });
+        } else if (isShatter) {
             ShatterUtil.Params sp = state.shatterParams;
             addRenderableWidget(Button.builder(Component.literal(sp.shape == 0 ? "形状:球体" : "形状:立方体"), b -> {
                 sp.shape = 1 - sp.shape; rebuildWidgetsForTab();
