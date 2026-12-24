@@ -1,6 +1,9 @@
-# WorldSculpt（塑界工坊）v2.2.0
+# WorldSculpt（塑界工坊）v2.2.1
 
 面向 **Minecraft 1.20.1 + Forge 47.3.0** 的纯原生独立 3D 可视化建筑与雕塑模组（零 WorldEdit 依赖，支持未装本 Mod 的原版联机客户端自由进服，完美兼容 Embeddium + Oculus + ComplementaryReimagined 光影）。
+
+## v2.2.1 紧急渲染修复
+- **修复蓝图投影/预览真纹理变白蓝纯色块的问题**：将 [`ChunkedProjectionVbo`](src/main/java/com/worldsculpt/client/ChunkedProjectionVbo.java) 与 [`GhostMeshVbo`](src/main/java/com/worldsculpt/client/GhostMeshVbo.java) 的真纹理通道从受 `ChunkOffset`/Embeddium 影响的 `RenderType.translucent()` (`BLOCK`) 切换为显式绑定 `InventoryMenu.BLOCK_ATLAS` 与光照/覆层的 `Sheets.translucentCullBlockSheet()` (`NEW_ENTITY` + `EntityTranslucentCull`)，彻底恢复原版、Embeddium、Oculus 与光影下的清晰方块真纹理。
 
 ## v2.2.0 群系笔刷、色卡选择器与 3D 群系边界
 - **可视化色卡群系选择器（[`BiomePickerScreen`](src/main/java/com/worldsculpt/client/gui/BiomePickerScreen.java)）**：
@@ -87,4 +90,4 @@ WorldSculpt 服务端通过 [`PocketPagesAdapter`](src/main/java/com/worldsculpt
 gradle clean build
 ```
 
-编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.0.jar`。
+编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.1.jar`。

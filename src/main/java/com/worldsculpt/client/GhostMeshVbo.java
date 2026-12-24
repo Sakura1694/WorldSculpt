@@ -94,10 +94,17 @@ public final class GhostMeshVbo {
         Matrix4f modelView = ps.last().pose();
 
         if (slot.hasTex && slot.texVbo != null) {
-            RenderType rt = RenderType.translucent();
+            net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+            RenderType rt = net.minecraft.client.renderer.Sheets.translucentCullBlockSheet();
             rt.setupRenderState();
+            RenderSystem.setShader(GameRenderer::getRendertypeEntityTranslucentCullShader);
+            RenderSystem.setShaderTexture(0, net.minecraft.world.inventory.InventoryMenu.BLOCK_ATLAS);
+            mc.gameRenderer.lightTexture().turnOnLightLayer();
+            mc.gameRenderer.overlayTexture().setupOverlayColor();
             RenderSystem.enableBlend();
             RenderSystem.defaultBlendFunc();
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthMask(false);
             RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
             ShaderInstance shader = RenderSystem.getShader();
             if (shader != null) {
@@ -106,6 +113,9 @@ public final class GhostMeshVbo {
                 VertexBuffer.unbind();
             }
             RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+            RenderSystem.depthMask(true);
+            mc.gameRenderer.overlayTexture().teardownOverlayColor();
+            mc.gameRenderer.lightTexture().turnOffLightLayer();
             rt.clearRenderState();
         } else if (slot.hasColor && slot.colorVbo != null) {
             float cAlpha = Math.max(0.28f, alpha - 0.10f);
@@ -144,7 +154,7 @@ public final class GhostMeshVbo {
             }
 
             BufferBuilder bb = new BufferBuilder(Math.max(4096, mesh.fullBlocks.size() * 256));
-            bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.BLOCK);
+            bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.NEW_ENTITY);
             PoseStack bakePs = new PoseStack();
             boolean anyVertex = false;
 

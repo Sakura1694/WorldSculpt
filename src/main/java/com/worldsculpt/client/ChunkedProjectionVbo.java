@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.client.renderer.Sheets;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -20,6 +21,7 @@ import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -257,12 +259,18 @@ public final class ChunkedProjectionVbo {
         float alpha = proj.positioningMode ? Math.min(0.55f, proj.projectionAlpha) : proj.projectionAlpha;
         Matrix4f modelView = ps.last().pose();
 
-        // Pass 1: Near Real-Textured VBOs (lightweight RenderType.translucent() -> Oculus/Embeddium fast path!)
+        // Pass 1: Near Real-Textured VBOs (NEW_ENTITY + EntityTranslucentCull + explicit BLOCK_ATLAS — zero ChunkOffset bug, works on Vanilla/Embeddium/Oculus!)
         if (!texDrawList.isEmpty()) {
-            RenderType rt = RenderType.translucent();
+            RenderType rt = Sheets.translucentCullBlockSheet();
             rt.setupRenderState();
+            RenderSystem.setShader(GameRenderer::getRendertypeEntityTranslucentCullShader);
+            RenderSystem.setShaderTexture(0, InventoryMenu.BLOCK_ATLAS);
+            mc.gameRenderer.lightTexture().turnOnLightLayer();
+            mc.gameRenderer.overlayTexture().setupOverlayColor();
             RenderSystem.enableBlend();
             RenderSystem.defaultBlendFunc();
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthMask(false);
             RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
             ShaderInstance shader = RenderSystem.getShader();
             if (shader != null) {
@@ -273,6 +281,9 @@ public final class ChunkedProjectionVbo {
                 VertexBuffer.unbind();
             }
             RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+            RenderSystem.depthMask(true);
+            mc.gameRenderer.overlayTexture().teardownOverlayColor();
+            mc.gameRenderer.lightTexture().turnOffLightLayer();
             rt.clearRenderState();
         }
 
@@ -412,7 +423,7 @@ public final class ChunkedProjectionVbo {
         boolean anyTexVertex = false;
         if (buildTex) {
             texBb = new BufferBuilder(Math.max(2048, missingFound * 192));
-            texBb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.BLOCK);
+            texBb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.NEW_ENTITY);
             bakePs = new PoseStack();
         }
 
