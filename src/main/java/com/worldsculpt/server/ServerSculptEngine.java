@@ -1195,6 +1195,10 @@ public final class ServerSculptEngine {
             return;
         }
 
+        if (!level.isLoaded(pos)) {
+            syncState(player, "目标区块尚未加载，无法放置方块", true);
+            return;
+        }
         BlockState current = level.getBlockState(pos);
         if (current.equals(targetState)) {
             syncState(player, "该格方块已经与投影完全一致", false);
@@ -1203,7 +1207,10 @@ public final class ServerSculptEngine {
 
         // Case A: Same block, only facing/state differs -> adjust orientation/state in-place for free!
         if (current.getBlock() == targetState.getBlock()) {
-            level.setBlock(pos, targetState, Block.UPDATE_ALL);
+            if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
+                syncState(player, "方块朝向/状态修改失败（可能受保护区或权限限制）", true);
+                return;
+            }
             syncState(player, "已自动修正朝向/状态: " + targetState.getBlock().getName().getString(), false);
             return;
         }
@@ -1218,7 +1225,11 @@ public final class ServerSculptEngine {
         if (player.isCreative()) {
             SculptHistory.EditBatch batch = newBatch(player, level);
             batch.setBlock(pos, targetState);
-            batch.commit(player, "投影快捷放置: " + targetState.getBlock().getName().getString());
+            int placed = batch.commit(player, "投影快捷放置: " + targetState.getBlock().getName().getString());
+            if (placed <= 0) {
+                syncState(player, "方块放置失败（可能受保护区或区块状态限制）", true);
+                return;
+            }
             syncState(player, "已放置投影方块: " + targetState.getBlock().getName().getString(), false);
             return;
         }
@@ -1255,7 +1266,15 @@ public final class ServerSculptEngine {
         }
 
         if (res.consumed() == 1) {
-            level.setBlock(pos, targetState, Block.UPDATE_ALL);
+            if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
+                // Placement failed after inventory debit -> refund the deducted item and abort tx!
+                refundPlayerItems(player, blockItem, 1);
+                loans.abortIncompleteTransaction(pid, tx.txId());
+                syncLoanState(player, loans);
+                syncState(player, "方块放置失败（可能受保护区或权限限制），已自动退还 1 个「"
+                        + targetState.getBlock().getName().getString() + "」", true);
+                return;
+            }
             loans.completeTransaction(pid, tx.txId(), reqId);
             syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
             return;
@@ -1277,7 +1296,12 @@ public final class ServerSculptEngine {
             return;
         }
 
-        level.setBlock(pos, targetState, Block.UPDATE_ALL);
+        if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            syncState(player, "方块放置失败（可能受保护区或权限限制），未产生贷款", true);
+            return;
+        }
         loans.recordLoan(pid, level.dimension(), pos, blockId);
         loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
@@ -1285,6 +1309,24 @@ public final class ServerSculptEngine {
         String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
         syncState(player, "§e贷款放置 " + targetState.getBlock().getName().getString()
                 + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
+    }
+
+    private static void refundPlayerItems(ServerPlayer player, net.minecraft.world.item.Item item, int count) {
+        if (item == null || item == net.minecraft.world.item.Items.AIR || count <= 0) return;
+        int maxStack = Math.max(1, item.getMaxStackSize());
+        int left = count;
+        while (left > 0) {
+            int chunk = Math.min(left, maxStack);
+            net.minecraft.world.item.ItemStack stack = new net.minecraft.world.item.ItemStack(item, chunk);
+            if (!player.getInventory().add(stack) && !stack.isEmpty()) {
+                player.drop(stack, false);
+            }
+            left -= chunk;
+        }
+        player.getInventory().setChanged();
+        if (player.inventoryMenu != null) {
+            player.inventoryMenu.broadcastChanges();
+        }
     }
 
     private static void handleProjectionLoanChainPlace(ServerPlayer player, ServerLevel level,
@@ -1307,7 +1349,7 @@ public final class ServerSculptEngine {
         for (int i = 0; i < limit; i++) {
             CompoundTag item = chainTag.getCompound(i);
             BlockPos bp = BlockPos.of(item.getLong("pos"));
-            if (!level.isInWorldBounds(bp) || !seen.add(bp)) continue;
+            if (!level.isInWorldBounds(bp) || !level.isLoaded(bp) || !seen.add(bp)) continue;
             if (player.getEyePosition().distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5) > maxReachSq) {
                 continue;
             }
@@ -1397,20 +1439,47 @@ public final class ServerSculptEngine {
             return;
         }
 
+        int actualPlaced = 0;
+        int actualBorrowed = 0;
+        int failedCount = 0;
         for (int i = 0; i < toPlace; i++) {
             BlockPos bp = validPos.get(i);
-            level.setBlock(bp, validStates.get(i), Block.UPDATE_ALL);
-            if (i >= consumed) {
+            if (!level.setBlock(bp, validStates.get(i), Block.UPDATE_ALL)) {
+                failedCount++;
+                continue;
+            }
+            actualPlaced++;
+            if (actualPlaced > consumed) {
                 loans.recordLoan(pid, level.dimension(), bp, blockId);
+                actualBorrowed++;
             }
         }
+
+        int refunded = 0;
+        if (actualPlaced < consumed) {
+            refunded = consumed - actualPlaced;
+            refundPlayerItems(player, blockItem, refunded);
+        }
+
+        if (actualPlaced == 0) {
+            loans.abortIncompleteTransaction(pid, tx.txId());
+            syncLoanState(player, loans);
+            syncState(player, "连锁补齐全部放置失败（可能受保护区或权限限制）"
+                    + (refunded > 0 ? ("，已自动退还 " + refunded + " 个「" + dispName + "」") : "，未产生贷款"), true);
+            return;
+        }
+
         loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
 
+        int usedFromInv = Math.min(consumed, actualPlaced);
         String limStr = creditLim <= 0 ? "不限" : String.valueOf(creditLim);
-        String msg = "连锁补齐 " + dispName + " × " + toPlace + "（扣背包 " + consumed
-                + (toBorrow > 0 ? (" + §e贷款 " + toBorrow + "§r") : "") + "，总欠款 "
+        String msg = "连锁补齐 " + dispName + " × " + actualPlaced + "（扣背包 " + usedFromInv
+                + (actualBorrowed > 0 ? (" + §e贷款 " + actualBorrowed + "§r") : "") + "，总欠款 "
                 + loans.getTotalDebt(pid) + "/" + limStr + "）";
+        if (failedCount > 0) {
+            msg += " §6[失败 " + failedCount + " 格" + (refunded > 0 ? ("，已退还 " + refunded) : "") + "]";
+        }
         if (toPlace < totalNeed) {
             msg += " §c[额度达上限，余 " + (totalNeed - toPlace) + " 格未放]";
         }
@@ -1419,30 +1488,39 @@ public final class ServerSculptEngine {
 
     private static void handleProjectionCountStock(ServerPlayer player, CompoundTag d) {
         ListTag idsTag = d.getList("ids", 8);
-        Map<String, Long> stock = new java.util.LinkedHashMap<>();
-        boolean incomplete = false;
-        String warning = "";
-
-        int lim = Math.min(256, idsTag.size());
+        boolean append = d.getBoolean("append");
+        // Support up to 2048 distinct block IDs per batch (client chunks larger blueprints into multiple batches)
+        int lim = Math.min(2048, idsTag.size());
+        Map<net.minecraft.world.item.Item, List<String>> itemToBlockIds = new java.util.LinkedHashMap<>();
         for (int i = 0; i < lim; i++) {
             String blockId = idsTag.getString(i);
             ResourceLocation rl = ResourceLocation.tryParse(blockId);
             if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
             net.minecraft.world.item.Item item = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl).asItem();
             if (item == net.minecraft.world.item.Items.AIR) continue;
+            itemToBlockIds.computeIfAbsent(item, k -> new ArrayList<>(1)).add(blockId);
+        }
 
-            PlayerInventoryHelper.CountResult cr = PlayerInventoryHelper.countForLoan(
-                    player, PlayerInventoryHelper.plainItemMatcher(item));
-            if (cr.status() != PlayerInventoryHelper.Status.OK) {
-                incomplete = true;
-                warning = cr.message();
-                break;
-            }
-            if (cr.count() > 0) {
-                stock.put(blockId, cr.count());
+        PlayerInventoryHelper.BatchCountResult batchRes =
+                PlayerInventoryHelper.countPlainItemsBatch(player, itemToBlockIds.keySet());
+        if (batchRes.status() != PlayerInventoryHelper.Status.OK) {
+            SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(
+                    append, true, batchRes.message(), Map.of()));
+            return;
+        }
+
+        Map<String, S2CMaterialStockPacket.StockEntry> stock = new java.util.LinkedHashMap<>();
+        for (Map.Entry<net.minecraft.world.item.Item, PocketPagesAdapter.StockBreakdown> e : batchRes.stockByItem().entrySet()) {
+            PocketPagesAdapter.StockBreakdown b = e.getValue();
+            if (b.total() <= 0) continue;
+            List<String> blockIds = itemToBlockIds.get(e.getKey());
+            if (blockIds == null) continue;
+            S2CMaterialStockPacket.StockEntry entry = new S2CMaterialStockPacket.StockEntry(b.available(), b.locked());
+            for (String bid : blockIds) {
+                stock.put(bid, entry);
             }
         }
-        SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(incomplete, warning, stock));
+        SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(append, false, "", stock));
     }
 
     private static void handleProjectionShare(ServerPlayer player, ServerLevel level, CompoundTag d) {
@@ -1458,15 +1536,33 @@ public final class ServerSculptEngine {
                 d.getInt("rotY"), d.getBoolean("flipX"), d.getBoolean("flipZ"),
                 d.getInt("layerMode"), d.getInt("layerY"), d.getInt("phaseMode")
         );
+        net.minecraft.world.scores.Team senderTeam = player.getTeam();
         int sent = 0;
-        for (ServerPlayer other : level.players()) {
-            if (other == player) continue;
-            SculptNetwork.sendToPlayer(other, pkt);
-            sent++;
+        if (senderTeam != null) {
+            for (ServerPlayer other : level.players()) {
+                if (other == player) continue;
+                if (senderTeam.equals(other.getTeam())) {
+                    SculptNetwork.sendToPlayer(other, pkt);
+                    sent++;
+                }
+            }
+            syncState(player, sent > 0
+                    ? ("已向同队伍[" + senderTeam.getName() + "]同维度 " + sent + " 位队友共享蓝图投影「" + fileName + "」")
+                    : ("同维度当前没有同队伍[" + senderTeam.getName() + "]的在线队友"), sent == 0);
+        } else {
+            double maxDistSq = 64.0 * 64.0;
+            for (ServerPlayer other : level.players()) {
+                if (other == player) continue;
+                if (other.getTeam() != null) continue;
+                if (other.distanceToSqr(player) <= maxDistSq) {
+                    SculptNetwork.sendToPlayer(other, pkt);
+                    sent++;
+                }
+            }
+            syncState(player, sent > 0
+                    ? ("未加入队伍，已仅向周围 64 格内 " + sent + " 位玩家共享投影「" + fileName + "」（建议用 /team 组队精准共享）")
+                    : ("你尚未加入队伍，且周围 64 格内没有可接收玩家（请先用 /team 加入队伍）"), sent == 0);
         }
-        syncState(player, sent > 0
-                ? ("已向同维度 " + sent + " 位队友广播蓝图投影「" + fileName + "」（队友可在投影面板一键接收）")
-                : ("当前同维度没有其他在线队友"), sent == 0);
     }
 
     private static void handleSplineApply(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {

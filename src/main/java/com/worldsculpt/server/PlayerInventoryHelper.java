@@ -14,8 +14,10 @@ import net.minecraftforge.items.IItemHandler;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -122,6 +124,72 @@ public final class PlayerInventoryHelper {
             }
         }
         return CountResult.ok(total);
+    }
+
+    public record BatchCountResult(Status status, Map<Item, PocketPagesAdapter.StockBreakdown> stockByItem, String message) {
+        public static BatchCountResult ok(Map<Item, PocketPagesAdapter.StockBreakdown> stock) {
+            return new BatchCountResult(Status.OK, stock, "");
+        }
+        public static BatchCountResult incomplete(String message) {
+            return new BatchCountResult(Status.INCOMPLETE, Map.of(), message);
+        }
+    }
+
+    /**
+     * Single-pass O(slots) batch stock count for MaterialListScreen.
+     * Separates extractable (available) vs locked/frozen counts:
+     * - PocketPages installed: 1 call to PocketPagesAPI.snapshot(player) + non-overlapping vanilla offhand.
+     * - Vanilla only: 1 pass over inv.items + inv.offhand (all unlocked/available).
+     */
+    public static BatchCountResult countPlainItemsBatch(ServerPlayer player, Set<Item> targetItems) {
+        if (player == null) {
+            return BatchCountResult.incomplete("无效的玩家对象");
+        }
+        if (targetItems == null || targetItems.isEmpty()) {
+            return BatchCountResult.ok(Map.of());
+        }
+        if (PocketPagesAdapter.isModLoaded()) {
+            PocketPagesAdapter.BatchStockResult pp = PocketPagesAdapter.countPlainItemsSinglePass(player, targetItems);
+            if (pp.status() != PocketPagesAdapter.Status.OK) {
+                return BatchCountResult.incomplete(pp.reason());
+            }
+            Map<Item, PocketPagesAdapter.StockBreakdown> merged = new HashMap<>(pp.stockByItem());
+            // Add strictly non-overlapping vanilla offhand (offhand is always unlocked)
+            Inventory inv = player.getInventory();
+            for (int i = 0; i < inv.offhand.size(); i++) {
+                ItemStack st = inv.offhand.get(i);
+                if (st.isEmpty() || st.hasTag()) continue;
+                Item item = st.getItem();
+                if (!targetItems.contains(item)) continue;
+                PocketPagesAdapter.StockBreakdown prev = merged.get(item);
+                long avail = (prev != null ? prev.available() : 0L) + st.getCount();
+                long locked = prev != null ? prev.locked() : 0L;
+                merged.put(item, new PocketPagesAdapter.StockBreakdown(avail, locked));
+            }
+            return BatchCountResult.ok(merged);
+        }
+
+        // Vanilla path (PocketPages not installed): single O(slots) pass
+        Inventory inv = player.getInventory();
+        Map<Item, Long> counts = new HashMap<>();
+        Set<ItemStack> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < inv.items.size(); i++) {
+            ItemStack st = inv.items.get(i);
+            if (!st.isEmpty() && !st.hasTag() && visited.add(st) && targetItems.contains(st.getItem())) {
+                counts.merge(st.getItem(), (long) st.getCount(), Long::sum);
+            }
+        }
+        for (int i = 0; i < inv.offhand.size(); i++) {
+            ItemStack st = inv.offhand.get(i);
+            if (!st.isEmpty() && !st.hasTag() && visited.add(st) && targetItems.contains(st.getItem())) {
+                counts.merge(st.getItem(), (long) st.getCount(), Long::sum);
+            }
+        }
+        Map<Item, PocketPagesAdapter.StockBreakdown> out = new HashMap<>(counts.size());
+        for (Map.Entry<Item, Long> e : counts.entrySet()) {
+            out.put(e.getKey(), new PocketPagesAdapter.StockBreakdown(e.getValue(), 0L));
+        }
+        return BatchCountResult.ok(out);
     }
 
     /**

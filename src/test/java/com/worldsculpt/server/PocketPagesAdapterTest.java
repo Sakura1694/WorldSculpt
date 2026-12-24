@@ -266,6 +266,31 @@ public final class PocketPagesAdapterTest {
         ServerSculptEngine.RepayOutcome finalOut = ServerSculptEngine.executeRepaySettlement(player, reloaded, "", "req-pp-final");
         check(!finalOut.paused() && finalOut.totalPaid() == 6 && reloaded.getTotalDebt(pid) == 0, "Post-reconcile repay failed: " + finalOut);
 
+        // 7. v2.0.1 single-pass batch stock breakdown (available vs locked/frozen) + safe Chinese warning
+        MockApiV1.reset();
+        player.getInventory().offhand.set(0, ItemStack.EMPTY);
+        // Frozen page has 64 stone (locked=true), unlocked page has 0 stone -> available=0, locked=64, total=64!
+        MockApiV1.STORE.add(new MockApiV1.MutableSlot(3, 9, true, new ItemStack(Items.STONE, 64)));
+        // Mixed: 12 unlocked + 5 locked + 3 in offhand -> available=15, locked=5, total=20
+        MockApiV1.STORE.add(new MockApiV1.MutableSlot(0, 9, false, new ItemStack(Items.OAK_PLANKS, 12)));
+        MockApiV1.STORE.add(new MockApiV1.MutableSlot(2, 9, true, new ItemStack(Items.OAK_PLANKS, 5)));
+        player.getInventory().offhand.set(0, new ItemStack(Items.OAK_PLANKS, 3));
+
+        PlayerInventoryHelper.BatchCountResult batch = PlayerInventoryHelper.countPlainItemsBatch(
+                player, java.util.Set.of(Items.STONE, Items.OAK_PLANKS, Items.DIRT));
+        check(batch.status() == PlayerInventoryHelper.Status.OK, "Batch stock count failed: " + batch);
+        PocketPagesAdapter.StockBreakdown stoneStock = batch.stockByItem().get(Items.STONE);
+        check(stoneStock != null && stoneStock.total() == 64 && stoneStock.available() == 0 && stoneStock.locked() == 64,
+                "Frozen page stone must report total=64, available=0, locked=64, got: " + stoneStock);
+        PocketPagesAdapter.StockBreakdown planksStock = batch.stockByItem().get(Items.OAK_PLANKS);
+        check(planksStock != null && planksStock.total() == 20 && planksStock.available() == 15 && planksStock.locked() == 5,
+                "Mixed planks stock mismatch: " + planksStock);
+        check(!batch.stockByItem().containsKey(Items.DIRT), "Missing item should not appear in batch stock");
+
+        String safeWarn = PocketPagesAdapter.describeThrowable(new IllegalStateException("Unreadable saved stack 5/9"));
+        check(safeWarn.contains("第 6 页") && safeWarn.contains("备份存档") && !safeWarn.contains("切回即可清理"),
+                "Unreadable warning must advise backup/mod-check instead of blind cleanup: " + safeWarn);
+
         PocketPagesAdapter.resetTestHooks();
         System.out.println("POCKETPAGES_ADAPTER_TEST_PASSED");
     }

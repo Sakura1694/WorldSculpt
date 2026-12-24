@@ -174,6 +174,9 @@ public class WorldSculptScreen extends Screen {
         this.listScrollRow = 0;
         this.showHistoryPopup = false;
         ClientState.get().lastTab = tab;
+        if (tab != 6) {
+            ClientState.get().displayEditMode = false;
+        }
         if (tab == 1 && ClientState.get().hasSelection) {
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION));
         }
@@ -1651,6 +1654,7 @@ public class WorldSculptScreen extends Screen {
             final int si = i;
             addRenderableWidget(Button.builder(Component.literal(state.lastBuildSubTab == si ? "§b[" + subTabs[i] + "]" : subTabs[i]), b -> {
                 state.lastBuildSubTab = si;
+                state.displayEditMode = (si == 1);
                 listScrollRow = 0;
                 rebuildWidgetsForTab();
             }).bounds(lx + i * 81, ly, 78, 17).build());
@@ -1762,23 +1766,35 @@ public class WorldSculptScreen extends Screen {
             }).bounds(lx, fy + 46, 240, 18).build());
 
         } else if (state.lastBuildSubTab == 1) {
-            // Display Entity Studio v2.0: Basic Edit + Per-Character Rich Text Editor + Linear Array + .wsent Templates!
+            // Display Entity Studio v2.0.1: Basic Edit + Array/Templates + Rich Text + Explicit Edit Mode Toggle
             int l3y = ly + 21;
-            addSubMenuBar(3, l3y, 15, displaySubMode == 0 ? lx : lx + 78, 76);
-            addTipBtn(lx, l3y, 76, 15, displaySubMode == 0 ? "§e[基础编辑]" : "基础编辑",
+            addSubMenuBar(3, l3y, 15, displaySubMode == 0 ? lx : lx + 58, 56);
+            addTipBtn(lx, l3y, 56, 15, displaySubMode == 0 ? "§e[基础]" : "基础",
                     "生成方块/物品/悬浮文字实体，批量替换、碰撞箱、缩放旋转、复制移动与删除", b -> {
                 displaySubMode = 0; rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 78, l3y, 82, 15, displaySubMode == 1 ? "§e[排列与模板]" : "排列与模板",
+            addTipBtn(lx + 58, l3y, 60, 15, displaySubMode == 1 ? "§e[模板]" : "模板",
                     "将选中实体沿视角等距排列，以及保存/一键复用 .wsent 复合装饰实体模板（吊灯/雕像/门匾等）！", b -> {
                 displaySubMode = 1;
                 CompoundTag lt = new CompoundTag(); lt.putString("op", "list");
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.ENTITY_TEMPLATE_OP, lt));
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 162, l3y, 78, 15, "§d★逐字编辑",
+            addTipBtn(lx + 120, l3y, 56, 15, "§d★逐字",
                     "打开「逐字富文本编辑器」：\n可单独编辑每个字的 RGB 颜色、彩虹渐变、粗斜体/下划线/删除线，以及不同 Minecraft 字体！", b ->
                     Minecraft.getInstance().setScreen(new RichTextEditorScreen(this)));
+            addTipBtn(lx + 178, l3y, 62, 15, state.displayEditMode ? "§a●编辑:开" : "§7○编辑:关",
+                    "显式控制「实体编辑模式」：\n开启后游戏内准星瞄准展示实体才显示绿框与快捷提示；关闭后自动清除选中与预览，恢复日常纯净视野！", b -> {
+                state.displayEditMode = !state.displayEditMode;
+                if (!state.displayEditMode) {
+                    state.clearSelectedDisplays();
+                    state.clearDisplayPreview();
+                    state.showToast("已退出实体编辑模式（日常视角不再显示展示实体绿框）", false);
+                } else {
+                    state.showToast("已开启实体编辑模式（准星瞄准展示实体将显示绿框与快捷操作）", false);
+                }
+                rebuildWidgetsForTab();
+            });
 
             if (displaySubMode == 1) {
                 int ay = ly + 42;

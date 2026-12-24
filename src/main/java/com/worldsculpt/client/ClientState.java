@@ -275,12 +275,15 @@ public final class ClientState {
         return INSTANCE;
     }
 
+    /** Explicit Display Entity Edit Mode: must be actively enabled (or have selected/preview displays) to show hover hints! */
+    public boolean displayEditMode = false;
+
     /**
-     * Display Entity hover highlight & crosshair pill ONLY appear when user is actively in the
-     * Display Workshop (tab 6 -> sub-tab 1) or has selected / copying display entities — NEVER during normal play!
+     * Display Entity hover highlight & crosshair pill ONLY appear when explicit Display Edit Mode is ON,
+     * or the user currently has selected / pasting display entities — NEVER during normal gameplay!
      */
     public boolean isDisplayWorkshopActive() {
-        return (lastTab == 6 && lastBuildSubTab == 1) || hasSelectedDisplays() || displayPreviewActive;
+        return displayEditMode || hasSelectedDisplays() || displayPreviewActive;
     }
 
     public boolean hasSelectedDisplays() {
@@ -388,6 +391,7 @@ public final class ClientState {
         geoLocked = false;
         geoCurveHasStart = false;
         rotatePivotLocked = false;
+        displayEditMode = false;
         selectedDisplayIds.clear();
         hoveredDisplayEntityId = -1;
         clearDisplayPreview();

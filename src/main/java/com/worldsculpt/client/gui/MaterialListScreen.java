@@ -55,14 +55,19 @@ public class MaterialListScreen extends Screen {
 
     private void requestServerStockCount() {
         if (report.rows().isEmpty()) return;
-        CompoundTag t = new CompoundTag();
-        ListTag list = new ListTag();
-        int cap = Math.min(256, report.rows().size());
-        for (int i = 0; i < cap; i++) {
-            list.add(StringTag.valueOf(report.rows().get(i).blockId()));
+        final int batchSize = 1024;
+        int total = report.rows().size();
+        for (int start = 0; start < total; start += batchSize) {
+            int end = Math.min(total, start + batchSize);
+            CompoundTag t = new CompoundTag();
+            t.putBoolean("append", start > 0);
+            ListTag list = new ListTag();
+            for (int i = start; i < end; i++) {
+                list.add(StringTag.valueOf(report.rows().get(i).blockId()));
+            }
+            t.put("ids", list);
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_COUNT_STOCK, t));
         }
-        t.put("ids", list);
-        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_COUNT_STOCK, t));
     }
 
     private void applyFilter() {
@@ -183,6 +188,7 @@ public class MaterialListScreen extends Screen {
 
         int vis = visibleRows();
         int focusBtnX = listX + listW - FOCUS_BTN_W - 4;
+        ClientProjection.MaterialRow hoveredRow = null;
         for (int i = 0; i < vis; i++) {
             int idx = scrollOffset + i;
             if (idx >= filteredRows.size()) break;
@@ -190,6 +196,7 @@ public class MaterialListScreen extends Screen {
             int ry = listY + i * ROW_H;
             boolean focused = row.blockId().equals(proj.focusBlockId);
             boolean hov = mouseX >= listX && mouseX < listX + listW && mouseY >= ry && mouseY < ry + ROW_H;
+            if (hov) hoveredRow = row;
             if (focused) {
                 gg.fill(listX + 1, ry + 1, listX + listW - 1, ry + ROW_H - 1, 0x4440E0A0);
             } else if (hov) {
@@ -203,24 +210,33 @@ public class MaterialListScreen extends Screen {
                 gg.renderFakeItem(icon, listX + 4, ry + 2);
             }
 
-            String nameStr = font.plainSubstrByWidth(row.displayName(), 118);
+            String nameStr = font.plainSubstrByWidth(row.displayName(), 114);
             gg.drawString(font, nameStr, listX + 24, ry + 6, focused ? 0xFF7BFFB0 : 0xFFFFFFFF, false);
 
-            // Stock & missing summary
-            Long stock = proj.syncedMaterialStock.get(row.blockId());
+            // Stock & missing summary (strictly computed from AVAILABLE unlocked stock, never locked/frozen stock!)
+            com.worldsculpt.network.S2CMaterialStockPacket.StockEntry stock = proj.syncedMaterialStock.get(row.blockId());
             String countText;
             if (row.missing() <= 0) {
                 countText = "§a✓ 已齐 (" + row.totalNeeded() + ")";
-            } else if (stock != null) {
-                long needBuy = Math.max(0L, row.missing() - stock);
-                String stockPart = needBuy == 0L
-                        ? ("§a包够(" + stock + ")")
-                        : ("§7包" + stock + " §c采" + needBuy);
-                countText = "§e缺" + row.missing() + " §8(" + ClientProjection.formatStackCount(row.missing()) + ") " + stockPart;
+            } else if (proj.materialStockSynced) {
+                long avail = stock != null ? stock.available() : 0L;
+                long locked = stock != null ? stock.locked() : 0L;
+                long needBuy = Math.max(0L, row.missing() - avail);
+                String stockPart;
+                if (needBuy == 0L) {
+                    stockPart = locked > 0L
+                            ? ("§a可用够(" + avail + ") §6锁" + locked)
+                            : ("§a可用够(" + avail + ")");
+                } else {
+                    stockPart = locked > 0L
+                            ? ("§7可用" + avail + " §6锁" + locked + " §c采" + needBuy)
+                            : ("§7可用" + avail + " §c采" + needBuy);
+                }
+                countText = "§e缺" + row.missing() + " " + stockPart;
             } else {
                 countText = "§e缺 " + row.missing() + " §7(" + ClientProjection.formatStackCount(row.missing()) + ")";
             }
-            int maxCountW = focusBtnX - (listX + 144);
+            int maxCountW = focusBtnX - (listX + 140);
             String clipped = font.plainSubstrByWidth(countText, Math.max(40, maxCountW));
             int cw = font.width(clipped);
             gg.drawString(font, clipped, focusBtnX - cw - 6, ry + 6, 0xFFD0DCEB, false);
@@ -240,10 +256,32 @@ public class MaterialListScreen extends Screen {
             gg.drawString(font, empty, listX + 12, listY + 12, 0xFF9FB4CC, false);
         }
 
-        String footer = "§7共 " + filteredRows.size() + " 种 | 点左侧选材 · 点[聚焦]在3D投影中只高亮此种方块";
+        String footer = "§7共 " + filteredRows.size() + " 种 | 悬停查看总量/可用/锁定明细 · 点[聚焦]仅高亮此方块";
         gg.drawString(font, font.plainSubstrByWidth(footer, pw - 96), px + 10, py + ph - 19, 0xFF8FA6C0, false);
 
         super.render(gg, mouseX, mouseY, partialTick);
+
+        if (hoveredRow != null && mouseX < focusBtnX) {
+            com.worldsculpt.network.S2CMaterialStockPacket.StockEntry stock = proj.syncedMaterialStock.get(hoveredRow.blockId());
+            List<Component> tip = new ArrayList<>();
+            tip.add(Component.literal("§b" + hoveredRow.displayName() + " §8(" + hoveredRow.blockId() + ")"));
+            tip.add(Component.literal("§7蓝图需求: §f" + hoveredRow.totalNeeded()
+                    + " §7| 仍缺: §e" + hoveredRow.missing()
+                    + " §8(" + ClientProjection.formatStackCount(hoveredRow.missing()) + ")"));
+            if (proj.materialStockSynced) {
+                long avail = stock != null ? stock.available() : 0L;
+                long locked = stock != null ? stock.locked() : 0L;
+                long total = avail + locked;
+                long needBuy = Math.max(0L, hoveredRow.missing() - avail);
+                tip.add(Component.literal("§7背包总量: §f" + total));
+                tip.add(Component.literal("§7可用数量: §a" + avail));
+                tip.add(Component.literal("§7锁定数量: " + (locked > 0 ? ("§6" + locked + " §8(锁定格/冻结页不自动扣除)") : "§80")));
+                tip.add(Component.literal("§7仍需采购: " + (needBuy > 0 ? ("§c" + needBuy) : "§a0 (可用库存充足)")));
+            } else if (proj.materialStockIncomplete) {
+                tip.add(Component.literal("§e库存统计未完成，请先处理上方提示"));
+            }
+            gg.renderComponentTooltip(font, tip, mouseX, mouseY);
+        }
     }
 
     @Override

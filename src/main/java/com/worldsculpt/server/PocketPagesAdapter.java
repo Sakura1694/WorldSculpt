@@ -6,6 +6,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraftforge.fml.ModList;
@@ -14,8 +15,10 @@ import javax.annotation.Nullable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -66,6 +69,19 @@ public final class PocketPagesAdapter {
         public static IntResult ok(int value) { return new IntResult(Status.OK, value, ""); }
         public static IntResult incomplete(String reason) { return new IntResult(Status.INCOMPLETE, 0, reason); }
         public static IntResult uncertain(String reason) { return new IntResult(Status.UNCERTAIN, 0, reason); }
+    }
+
+    public record StockBreakdown(long available, long locked) {
+        public long total() { return available + locked; }
+    }
+
+    public record BatchStockResult(Status status, Map<Item, StockBreakdown> stockByItem, String reason) {
+        public static BatchStockResult ok(Map<Item, StockBreakdown> stock) {
+            return new BatchStockResult(Status.OK, stock, "");
+        }
+        public static BatchStockResult incomplete(String reason) {
+            return new BatchStockResult(Status.INCOMPLETE, Map.of(), reason);
+        }
     }
 
     private record ResolvedApi(
@@ -375,13 +391,62 @@ public final class PocketPagesAdapter {
         return total;
     }
 
+    /**
+     * Single-pass O(slots) batch stock summary via PocketPagesAPI.snapshot(player).
+     * Separates extractable (available) vs locked/frozen/overstacked counts for any number of requested plain items
+     * in ONE API call instead of N separate full-inventory scans!
+     */
+    public static BatchStockResult countPlainItemsSinglePass(ServerPlayer player, Set<Item> targetItems) {
+        if (targetItems == null || targetItems.isEmpty()) {
+            return BatchStockResult.ok(Map.of());
+        }
+        String playerErr = checkLiveServerPlayer(player);
+        if (playerErr != null) return BatchStockResult.incomplete(playerErr);
+        ResolvedApi api = ensureResolved();
+        if (api == null) return BatchStockResult.incomplete(resolutionError);
+        try {
+            int ver = (int) api.getApiVersion().invoke(null);
+            if (ver != SUPPORTED_API_VERSION) {
+                return BatchStockResult.incomplete("PocketPages API 版本不支持（v" + ver + "）");
+            }
+            List<?> slots = (List<?>) api.snapshot().invoke(null, player);
+            if (slots == null) return BatchStockResult.incomplete("PocketPagesAPI.snapshot 返回 null");
+
+            Map<Item, long[]> acc = new HashMap<>();
+            for (Object slotObj : slots) {
+                if (slotObj == null) continue;
+                ItemStack stack = (ItemStack) api.slotStack().invoke(slotObj);
+                if (stack == null || stack.isEmpty() || stack.hasTag()) continue;
+                Item item = stack.getItem();
+                if (!targetItems.contains(item)) continue;
+                boolean locked = (boolean) api.slotLocked().invoke(slotObj);
+                // PocketPagesAPI.extract skips locked/frozen slots and overstacked stacks (> maxStackSize)
+                boolean extractable = !locked && stack.getCount() <= stack.getMaxStackSize();
+                long[] pair = acc.computeIfAbsent(item, k -> new long[2]);
+                if (extractable) {
+                    pair[0] += stack.getCount();
+                } else {
+                    pair[1] += stack.getCount();
+                }
+            }
+            Map<Item, StockBreakdown> out = new HashMap<>(acc.size());
+            for (Map.Entry<Item, long[]> e : acc.entrySet()) {
+                out.put(e.getKey(), new StockBreakdown(e.getValue()[0], e.getValue()[1]));
+            }
+            return BatchStockResult.ok(out);
+        } catch (Throwable t) {
+            return BatchStockResult.incomplete("PocketPagesAPI.snapshot 批量统计失败: " + describeThrowable(t));
+        }
+    }
+
     static String describeThrowable(Throwable t) {
         Throwable cause = (t instanceof InvocationTargetException ite && ite.getTargetException() != null)
                 ? ite.getTargetException()
                 : t;
         String msg = cause.getMessage();
         if (msg != null) {
-            // Translate PocketPagesAPI "Unreadable saved stack <page>/<slot>" into plain 1-based Chinese coordinates!
+            // Translate PocketPagesAPI "Unreadable saved stack <page>/<slot>" into plain 1-based Chinese coordinates
+            // WITHOUT advising blind page-switching cleanup (which could permanently delete temporarily unloaded mod items!)
             if (msg.startsWith("Unreadable saved stack ")) {
                 String coords = msg.substring("Unreadable saved stack ".length()).trim();
                 String[] parts = coords.split("/");
@@ -394,12 +459,12 @@ public final class PocketPagesAdapter {
                             int rowNum = ((slotId - 9) / 9) + 1;
                             int colNum = ((slotId - 9) % 9) + 1;
                             return "PocketPages 第 " + pageNum + " 页第 " + rowNum + " 行第 " + colNum
-                                    + " 格存在无效旧物品（多为已卸载模组残留），请打开背包切到第 " + pageNum + " 页再切回即可清理";
+                                    + " 格存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组，确认无需保留后再处理";
                         }
-                        return "PocketPages 第 " + pageNum + " 页存在无法读取的旧物品残留，请打开背包切到该页再切回即可清理";
+                        return "PocketPages 第 " + pageNum + " 页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组，切勿盲目清理";
                     } catch (NumberFormatException ignored) {}
                 }
-                return "PocketPages 某隐藏页存在无法读取的旧物品残留（可能是已卸载模组物品），请切页检查清理";
+                return "PocketPages 某隐藏页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组后再决定如何处理";
             }
             if (msg.contains("live online player on the server thread")) {
                 return "玩家当前不在线、已死亡或处于旁观模式，已暂停结算";

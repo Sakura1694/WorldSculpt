@@ -180,8 +180,9 @@ public final class ClientProjection {
     public String loanUnresolvedTxId = "";
     public String loanUnresolvedTxReason = "";
 
-    // Synced Material List stock counts from PocketPagesAPI v1 / Vanilla
-    public final Map<String, Long> syncedMaterialStock = new HashMap<>();
+    // Synced Material List stock counts from PocketPagesAPI v1 / Vanilla (separated available vs locked)
+    public final Map<String, com.worldsculpt.network.S2CMaterialStockPacket.StockEntry> syncedMaterialStock = new HashMap<>();
+    public boolean materialStockSynced = false;
     public boolean materialStockIncomplete = false;
     public String materialStockWarning = "";
 
@@ -209,10 +210,19 @@ public final class ClientProjection {
         this.loanUnresolvedTxReason = unresolvedTxReason != null ? unresolvedTxReason : "";
     }
 
-    public void applyMaterialStock(boolean incomplete, String warning, Map<String, Long> stock) {
-        this.materialStockIncomplete = incomplete;
-        this.materialStockWarning = warning != null ? warning : "";
-        this.syncedMaterialStock.clear();
+    public void applyMaterialStock(boolean append, boolean incomplete, String warning,
+                                   Map<String, com.worldsculpt.network.S2CMaterialStockPacket.StockEntry> stock) {
+        if (!append) {
+            this.syncedMaterialStock.clear();
+            this.materialStockIncomplete = incomplete;
+            this.materialStockWarning = warning != null ? warning : "";
+            this.materialStockSynced = !incomplete;
+        } else {
+            if (incomplete) {
+                this.materialStockIncomplete = true;
+                if (warning != null && !warning.isEmpty()) this.materialStockWarning = warning;
+            }
+        }
         if (stock != null) this.syncedMaterialStock.putAll(stock);
     }
 
@@ -257,7 +267,7 @@ public final class ClientProjection {
         }
         pendingRestore = saved;
         CompoundTag t = new CompoundTag();
-        t.putString("file", saved.fileName);
+        t.putString("name", saved.fileName);
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REQUEST_PROJECTION, t));
         ClientState.get().showToast("正在恢复上次投影「" + saved.fileName + "」...", false);
     }
@@ -282,6 +292,7 @@ public final class ClientProjection {
         loanUnresolvedTxId = "";
         loanUnresolvedTxReason = "";
         syncedMaterialStock.clear();
+        materialStockSynced = false;
         materialStockIncomplete = false;
         materialStockWarning = "";
         sharedIncoming = null;
