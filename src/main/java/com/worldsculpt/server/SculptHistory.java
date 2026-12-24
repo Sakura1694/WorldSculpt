@@ -1,5 +1,6 @@
 package com.worldsculpt.server;
 
+import com.worldsculpt.WorldSculptMod;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
@@ -527,25 +528,40 @@ public final class SculptHistory {
      */
     public static void setBlockRaw(ServerLevel level, BlockPos pos, BlockState state,
                                    @Nullable CompoundTag beNbt, int flags) {
-        if (!level.isInWorldBounds(pos)) return;
+        if (state == null || !level.isInWorldBounds(pos)) return;
         BlockState cur = level.getBlockState(pos);
         if (cur.hasBlockEntity()) {
             BlockEntity existing = level.getBlockEntity(pos);
             if (existing != null) {
-                Clearable.tryClear(existing);
-                level.removeBlockEntity(pos);
+                try {
+                    Clearable.tryClear(existing);
+                } catch (Throwable ignored) {}
+                try {
+                    level.removeBlockEntity(pos);
+                } catch (Throwable ignored) {}
             }
         }
-        level.setBlock(pos, state, flags);
+        try {
+            level.setBlock(pos, state, flags);
+        } catch (Throwable t) {
+            WorldSculptMod.LOGGER.warn("WorldSculpt setBlock failed at {} ({}): {}", pos, state, t.toString());
+            return;
+        }
         if (beNbt != null && state.hasBlockEntity()) {
             BlockEntity created = level.getBlockEntity(pos);
             if (created != null) {
-                CompoundTag copy = beNbt.copy();
-                copy.putInt("x", pos.getX());
-                copy.putInt("y", pos.getY());
-                copy.putInt("z", pos.getZ());
-                created.load(copy);
-                created.setChanged();
+                try {
+                    CompoundTag copy = beNbt.copy();
+                    copy.putInt("x", pos.getX());
+                    copy.putInt("y", pos.getY());
+                    copy.putInt("z", pos.getZ());
+                    created.load(copy);
+                    created.setChanged();
+                } catch (Throwable t) {
+                    // Cross-version (1.19/1.20.4/1.21) or modded schematic BlockEntity NBT mismatch:
+                    // keep the placed block intact instead of aborting the entire blueprint paste!
+                    WorldSculptMod.LOGGER.warn("WorldSculpt skipped incompatible BlockEntity NBT at {} ({}): {}", pos, state, t.toString());
+                }
             }
         }
     }
@@ -553,7 +569,13 @@ public final class SculptHistory {
     @Nullable
     public static CompoundTag captureBlockEntityNbt(ServerLevel level, BlockPos pos) {
         BlockEntity be = level.getBlockEntity(pos);
-        return be != null ? be.saveWithFullMetadata() : null;
+        if (be == null) return null;
+        try {
+            return be.saveWithFullMetadata();
+        } catch (Throwable t) {
+            WorldSculptMod.LOGGER.warn("WorldSculpt captureBlockEntityNbt failed at {}: {}", pos, t.toString());
+            return null;
+        }
     }
 
     @Nullable

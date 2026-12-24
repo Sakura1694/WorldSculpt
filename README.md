@@ -1,6 +1,9 @@
-# WorldSculpt（塑界工坊）v2.2.3
+# WorldSculpt（塑界工坊）v2.2.4
 
 面向 **Minecraft 1.20.1 + Forge 47.3.0** 的纯原生独立 3D 可视化建筑与雕塑模组（零 WorldEdit 依赖，支持未装本 Mod 的原版联机客户端自由进服，完美兼容 Embeddium + Oculus + ComplementaryReimagined 光影）。
+
+## v2.2.4 蓝图粘贴防中断容错修复
+- **修复外部蓝图粘贴中途触发 `NullPointerException` 导致只贴了一两层的问题**：下载的跨版本（1.19 / 1.20.4 / 1.21）或含模组方块实体的蓝图（告示牌、箱子、头颅、旗帜、饰纹陶罐等）在 `BlockEntity.load(nbt)` 时可能因 NBT 字段格式差异抛出 `NullPointerException`，此前会直接中断整次粘贴且丢失撤销记录。现已在 [`SculptHistory.setBlockRaw`](src/main/java/com/worldsculpt/server/SculptHistory.java)、[`TransformUtil.transformBlockState`](src/main/java/com/worldsculpt/common/TransformUtil.java)、[`SculptClipboard`](src/main/java/com/worldsculpt/server/SculptClipboard.java) 与 [`LargeEditScheduler`](src/main/java/com/worldsculpt/server/LargeEditScheduler.java) 中加入逐方块 / 逐方块实体 / 逐实体容错保护，遇到不兼容 NBT 时保留方块并跳过异常 NBT，确保整栋建筑完整粘贴且 100% 可撤销。
 
 ## v2.2.3 透视遮挡排序（Z-Prepass）与远景 LOD 修复
 - **彻底修复半透明投影前后错乱透视（底层穿到屋顶前面）**：[`ChunkedProjectionVbo`](src/main/java/com/worldsculpt/client/ChunkedProjectionVbo.java) 与 [`GhostMeshVbo`](src/main/java/com/worldsculpt/client/GhostMeshVbo.java) 新增 **GPU 深度预通道（Depth Pre-Pass + `GL_LEQUAL` 单次透明混合）**。前表面先写入精确深度，再只对最近的前表面做单次半透明混合——彻底消除内部墙体/地板透过屋顶反穿、多层半透明叠加发白的问题，同时保留真实世界方块的正常遮挡。
@@ -97,4 +100,4 @@ WorldSculpt 服务端通过 [`PocketPagesAdapter`](src/main/java/com/worldsculpt
 gradle clean build
 ```
 
-编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.3.jar`。
+编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.4.jar`。

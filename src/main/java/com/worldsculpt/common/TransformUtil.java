@@ -75,9 +75,24 @@ public final class TransformUtil {
     }
 
     public static BlockState transformBlockState(BlockState state, int rotYSteps, boolean flipX, boolean flipZ, boolean flipY) {
-        BlockState st = state.rotate(toMcRotation(rotYSteps));
-        if (flipX) st = st.mirror(Mirror.FRONT_BACK);
-        if (flipZ) st = st.mirror(Mirror.LEFT_RIGHT);
+        if (state == null) return null;
+        BlockState st = state;
+        try {
+            BlockState rotated = st.rotate(toMcRotation(rotYSteps));
+            if (rotated != null) st = rotated;
+        } catch (Throwable ignored) {}
+        if (flipX) {
+            try {
+                BlockState mirrored = st.mirror(Mirror.FRONT_BACK);
+                if (mirrored != null) st = mirrored;
+            } catch (Throwable ignored) {}
+        }
+        if (flipZ) {
+            try {
+                BlockState mirrored = st.mirror(Mirror.LEFT_RIGHT);
+                if (mirrored != null) st = mirrored;
+            } catch (Throwable ignored) {}
+        }
         if (flipY) {
             if (st.hasProperty(BlockStateProperties.HALF)) {
                 Half h = st.getValue(BlockStateProperties.HALF);

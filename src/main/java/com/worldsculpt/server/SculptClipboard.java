@@ -293,10 +293,11 @@ public final class SculptClipboard {
                 for (int dx = 0; dx < sizeX; dx++) {
                     if (ignoreAir && isAirAt(dx, dy, dz)) continue;
                     BlockState st = getBlock(dx, dy, dz);
-                    if (ignoreAir && st.isAir()) continue;
+                    if (st == null || (ignoreAir && st.isAir())) continue;
                     BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
                     BlockPos worldPos = new BlockPos(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
                     BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
+                    if (transformedState == null) continue;
                     CompoundTag beNbt = getBlockEntity(dx, dy, dz);
                     if (batch.setBlock(worldPos, transformedState, beNbt)) {
                         placed++;
@@ -325,43 +326,48 @@ public final class SculptClipboard {
         int count = 0;
         for (SavedEntity se : entities) {
             if (count >= 4096) break; // safety guard against corrupted schematics with 100k items
-            double rx = se.relX() - 0.5;
-            double ry = se.relY();
-            double rz = se.relZ() - 0.5;
-            double tx, tz;
-            switch (steps) {
-                case 1 -> { tx = -rz; tz = rx; }
-                case 2 -> { tx = -rx; tz = -rz; }
-                case 3 -> { tx = rz; tz = -rx; }
-                default -> { tx = rx; tz = rz; }
-            }
-            if (flipX) tx = -tx;
-            if (flipZ) tz = -tz;
+            if (se == null || se.nbt() == null) continue;
+            try {
+                double rx = se.relX() - 0.5;
+                double ry = se.relY();
+                double rz = se.relZ() - 0.5;
+                double tx, tz;
+                switch (steps) {
+                    case 1 -> { tx = -rz; tz = rx; }
+                    case 2 -> { tx = -rx; tz = -rz; }
+                    case 3 -> { tx = rz; tz = -rx; }
+                    default -> { tx = rx; tz = rz; }
+                }
+                if (flipX) tx = -tx;
+                if (flipZ) tz = -tz;
 
-            double wx = originX + tx + 0.5;
-            double wy = originY + ry;
-            double wz = originZ + tz + 0.5;
+                double wx = originX + tx + 0.5;
+                double wy = originY + ry;
+                double wz = originZ + tz + 0.5;
 
-            CompoundTag copyTag = se.nbt().copy();
-            copyTag.remove("UUID");
-            ListTag posList = new ListTag();
-            posList.add(DoubleTag.valueOf(wx));
-            posList.add(DoubleTag.valueOf(wy));
-            posList.add(DoubleTag.valueOf(wz));
-            copyTag.put("Pos", posList);
+                CompoundTag copyTag = se.nbt().copy();
+                copyTag.remove("UUID");
+                ListTag posList = new ListTag();
+                posList.add(DoubleTag.valueOf(wx));
+                posList.add(DoubleTag.valueOf(wy));
+                posList.add(DoubleTag.valueOf(wz));
+                copyTag.put("Pos", posList);
 
-            Entity created = EntityType.loadEntityRecursive(copyTag, level, ent -> {
-                ent.moveTo(wx, wy, wz, ent.getYRot() + steps * 90.0f, ent.getXRot());
-                return ent;
-            });
-            if (created != null && level.addFreshEntity(created)) {
-                count++;
-                if (outUndo != null) {
-                    CompoundTag fullNbt = new CompoundTag();
-                    if (created.save(fullNbt)) {
-                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt));
+                Entity created = EntityType.loadEntityRecursive(copyTag, level, ent -> {
+                    ent.moveTo(wx, wy, wz, ent.getYRot() + steps * 90.0f, ent.getXRot());
+                    return ent;
+                });
+                if (created != null && level.addFreshEntity(created)) {
+                    count++;
+                    if (outUndo != null) {
+                        CompoundTag fullNbt = new CompoundTag();
+                        if (created.save(fullNbt)) {
+                            outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt));
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
+                // Skip incompatible/cross-version schematic entity instead of aborting paste
             }
         }
         return count;

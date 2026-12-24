@@ -182,13 +182,15 @@ public final class LargeEditScheduler {
 
                         if (!ignoreAir || !cb.isAirAt(dx, dy, dz)) {
                             BlockState st = cb.getBlock(dx, dy, dz);
-                            if (!ignoreAir || !st.isAir()) {
+                            if (st != null && (!ignoreAir || !st.isAir())) {
                                 BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
                                 worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
                                 BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
-                                CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
-                                if (batch.setBlock(worldPos, transformedState, beNbt)) {
-                                    writes++;
+                                if (transformedState != null) {
+                                    CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
+                                    if (batch.setBlock(worldPos, transformedState, beNbt)) {
+                                        writes++;
+                                    }
                                 }
                             }
                         }
