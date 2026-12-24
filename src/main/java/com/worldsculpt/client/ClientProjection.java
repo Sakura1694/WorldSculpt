@@ -146,7 +146,7 @@ public final class ClientProjection {
     public int renderRadius = 0; // 0 = FULL BUILDING (unlimited with Chunked VBO!), else 16..256
     public float projectionAlpha = 0.58f;
     public boolean farShellLod = true;
-    public int nearTexRadius = 56;
+    public int nearTexRadius = 96;
 
     // Magic-wand-style Same-Material Chain Fill settings
     public boolean chainFillEnabled = false;

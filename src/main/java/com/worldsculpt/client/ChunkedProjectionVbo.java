@@ -260,7 +260,7 @@ public final class ChunkedProjectionVbo {
         Matrix4f baseModelView = ps.last().pose();
         Matrix4f chunkModelView = new Matrix4f();
 
-        // Pass 1: Near Real-Textured VBOs (NEW_ENTITY + EntityTranslucentCull + explicit BLOCK_ATLAS + chunk-local coords for vanilla cylinder fog!)
+        // Pass 1: Near Real-Textured VBOs with GPU Depth Pre-Pass (eliminates ALL wrong-order see-through / back-over-front overlap!)
         if (!texDrawList.isEmpty()) {
             RenderType rt = Sheets.translucentCullBlockSheet();
             rt.setupRenderState();
@@ -268,49 +268,87 @@ public final class ChunkedProjectionVbo {
             RenderSystem.setShaderTexture(0, InventoryMenu.BLOCK_ATLAS);
             mc.gameRenderer.lightTexture().turnOnLightLayer();
             mc.gameRenderer.overlayTexture().setupOverlayColor();
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
             RenderSystem.enableDepthTest();
-            RenderSystem.depthMask(false);
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
+            RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
             ShaderInstance shader = RenderSystem.getShader();
-            if (shader != null) {
-                for (ChunkRenderData c : texDrawList) {
-                    chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
-                    c.texVbo.bind();
-                    c.texVbo.drawWithShader(chunkModelView, projMat, shader);
+            try {
+                if (shader != null) {
+                    // Pass 1A: Depth-Only Pre-Pass (writes exact front-most hologram surface depth, respecting cutouts)
+                    RenderSystem.colorMask(false, false, false, false);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.disableBlend();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    for (ChunkRenderData c : texDrawList) {
+                        chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
+                        c.texVbo.bind();
+                        c.texVbo.drawWithShader(chunkModelView, projMat, shader);
+                    }
+
+                    // Pass 1B: Translucent Color Pass (only nearest front surface passes GL_LEQUAL, blends cleanly ONCE with world!)
+                    RenderSystem.colorMask(true, true, true, true);
+                    RenderSystem.depthMask(false);
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
+                    for (ChunkRenderData c : texDrawList) {
+                        chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
+                        c.texVbo.bind();
+                        c.texVbo.drawWithShader(chunkModelView, projMat, shader);
+                    }
+                    VertexBuffer.unbind();
                 }
-                VertexBuffer.unbind();
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.depthMask(true);
+                RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+                mc.gameRenderer.overlayTexture().teardownOverlayColor();
+                mc.gameRenderer.lightTexture().turnOffLightLayer();
+                rt.clearRenderState();
             }
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.depthMask(true);
-            mc.gameRenderer.overlayTexture().teardownOverlayColor();
-            mc.gameRenderer.lightTexture().turnOffLightLayer();
-            rt.clearRenderState();
         }
 
-        // Pass 2: Far Lightweight Shaded-Shell VBOs (or Color-Only mode -> ultra-high FPS even on full mega-builds!)
+        // Pass 2: Far Lightweight Shaded-Shell VBOs with GPU Depth Pre-Pass
         if (!shellDrawList.isEmpty()) {
             float shellAlpha = Math.max(0.22f, alpha * 0.72f);
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
             RenderSystem.enableDepthTest();
-            RenderSystem.depthMask(false);
+            RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
             RenderSystem.enableCull();
             RenderSystem.setShader(GameRenderer::getPositionColorShader);
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, shellAlpha);
             ShaderInstance shader = RenderSystem.getShader();
-            if (shader != null) {
-                for (ChunkRenderData c : shellDrawList) {
-                    chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
-                    c.shellVbo.bind();
-                    c.shellVbo.drawWithShader(chunkModelView, projMat, shader);
+            try {
+                if (shader != null) {
+                    // Pass 2A: Depth-Only Pre-Pass
+                    RenderSystem.colorMask(false, false, false, false);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.disableBlend();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    for (ChunkRenderData c : shellDrawList) {
+                        chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
+                        c.shellVbo.bind();
+                        c.shellVbo.drawWithShader(chunkModelView, projMat, shader);
+                    }
+
+                    // Pass 2B: Translucent Color Pass
+                    RenderSystem.colorMask(true, true, true, true);
+                    RenderSystem.depthMask(false);
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, shellAlpha);
+                    for (ChunkRenderData c : shellDrawList) {
+                        chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
+                        c.shellVbo.bind();
+                        c.shellVbo.drawWithShader(chunkModelView, projMat, shader);
+                    }
+                    VertexBuffer.unbind();
                 }
-                VertexBuffer.unbind();
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.depthMask(true);
+                RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+                RenderSystem.disableBlend();
             }
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.depthMask(true);
-            RenderSystem.disableBlend();
         }
     }
 

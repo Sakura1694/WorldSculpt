@@ -108,40 +108,70 @@ public final class GhostMeshVbo {
             RenderSystem.setShaderTexture(0, net.minecraft.world.inventory.InventoryMenu.BLOCK_ATLAS);
             mc.gameRenderer.lightTexture().turnOnLightLayer();
             mc.gameRenderer.overlayTexture().setupOverlayColor();
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
             RenderSystem.enableDepthTest();
-            RenderSystem.depthMask(false);
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
+            RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
             ShaderInstance shader = RenderSystem.getShader();
-            if (shader != null) {
-                slot.texVbo.bind();
-                slot.texVbo.drawWithShader(modelView, projMat, shader);
-                VertexBuffer.unbind();
+            try {
+                if (shader != null) {
+                    slot.texVbo.bind();
+                    // Depth-Only Pre-Pass
+                    RenderSystem.colorMask(false, false, false, false);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.disableBlend();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    slot.texVbo.drawWithShader(modelView, projMat, shader);
+
+                    // Translucent Color Pass (single clean blend on nearest front surface!)
+                    RenderSystem.colorMask(true, true, true, true);
+                    RenderSystem.depthMask(false);
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
+                    slot.texVbo.drawWithShader(modelView, projMat, shader);
+                    VertexBuffer.unbind();
+                }
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.depthMask(true);
+                RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+                mc.gameRenderer.overlayTexture().teardownOverlayColor();
+                mc.gameRenderer.lightTexture().turnOffLightLayer();
+                rt.clearRenderState();
             }
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.depthMask(true);
-            mc.gameRenderer.overlayTexture().teardownOverlayColor();
-            mc.gameRenderer.lightTexture().turnOffLightLayer();
-            rt.clearRenderState();
         } else if (slot.hasColor && slot.colorVbo != null) {
             float cAlpha = Math.max(0.28f, alpha - 0.10f);
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
             RenderSystem.enableDepthTest();
-            RenderSystem.depthMask(false);
+            RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
             RenderSystem.enableCull();
             RenderSystem.setShader(GameRenderer::getPositionColorShader);
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, cAlpha);
             ShaderInstance shader = RenderSystem.getShader();
-            if (shader != null) {
-                slot.colorVbo.bind();
-                slot.colorVbo.drawWithShader(modelView, projMat, shader);
-                VertexBuffer.unbind();
+            try {
+                if (shader != null) {
+                    slot.colorVbo.bind();
+                    // Depth-Only Pre-Pass
+                    RenderSystem.colorMask(false, false, false, false);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.disableBlend();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                    slot.colorVbo.drawWithShader(modelView, projMat, shader);
+
+                    // Translucent Color Pass
+                    RenderSystem.colorMask(true, true, true, true);
+                    RenderSystem.depthMask(false);
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, cAlpha);
+                    slot.colorVbo.drawWithShader(modelView, projMat, shader);
+                    VertexBuffer.unbind();
+                }
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                RenderSystem.depthMask(true);
+                RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+                RenderSystem.disableBlend();
             }
-            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
-            RenderSystem.depthMask(true);
-            RenderSystem.disableBlend();
         }
 
         ps.popPose();

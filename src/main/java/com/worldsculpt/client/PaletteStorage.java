@@ -74,7 +74,7 @@ public final class PaletteStorage {
         public boolean placePreviewEnabled = false; // v2.1.0 primary block placement preview (default OFF)
         public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
         public boolean projectionFarLod = true;
-        public int projectionNearTexRadius = 56;
+        public int projectionNearTexRadius = 96;
         public SavedProjectionAnchor lastProjection = null;
         public java.util.LinkedHashMap<String, SavedProjectionAnchor> projectionBookmarks = new java.util.LinkedHashMap<>();
 
@@ -131,7 +131,7 @@ public final class PaletteStorage {
                     loaded.hudRelY = Math.max(0.0f, Math.min(0.95f, loaded.hudRelY));
                     loaded.uiAlpha = loaded.uiAlpha <= 0.01f ? 0.92f : Math.max(0.25f, Math.min(1.0f, loaded.uiAlpha));
                     loaded.projectionAlpha = loaded.projectionAlpha <= 0.01f ? 0.58f : Math.max(0.15f, Math.min(0.95f, loaded.projectionAlpha));
-                    loaded.projectionNearTexRadius = loaded.projectionNearTexRadius <= 0 ? 56 : Math.max(24, Math.min(128, loaded.projectionNearTexRadius));
+                    loaded.projectionNearTexRadius = (loaded.projectionNearTexRadius <= 0 || loaded.projectionNearTexRadius == 56) ? 96 : Math.max(24, Math.min(256, loaded.projectionNearTexRadius));
                     data = loaded;
                     return;
                 }
