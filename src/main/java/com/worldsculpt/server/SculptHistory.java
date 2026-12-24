@@ -502,12 +502,16 @@ public final class SculptHistory {
     private static void applyEntityChange(ServerLevel level, UUID uuid, @Nullable CompoundTag targetNbt) {
         Entity existing = level.getEntity(uuid);
         if (targetNbt == null) {
+            if (existing instanceof net.minecraft.world.entity.Display d) DisplayCollisionUtil.forget(d);
             if (existing != null) existing.discard();
             return;
         }
         CompoundTag copy = targetNbt.copy();
         if (existing != null) {
+            if (existing instanceof net.minecraft.world.entity.Display && !copy.contains("ForgeData"))
+                copy.put("ForgeData",new CompoundTag());
             existing.load(copy);
+            if (existing instanceof net.minecraft.world.entity.Display d) DisplayCollisionUtil.refresh(d);
             if (copy.contains("Pos", Tag.TAG_LIST)) {
                 ListTag posList = copy.getList("Pos", Tag.TAG_DOUBLE);
                 if (posList.size() == 3) {

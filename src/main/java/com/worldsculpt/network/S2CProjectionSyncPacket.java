@@ -106,8 +106,12 @@ public final class S2CProjectionSyncPacket {
      * Returns total compressed byte length for logging/feedback.
      */
     public static int sendClipboard(ServerPlayer player, String name, SculptClipboard cb) throws IOException {
+        return sendClipboard(player,name,cb,false);
+    }
+    public static int sendClipboard(ServerPlayer player, String name, SculptClipboard cb, boolean repaint) throws IOException {
         byte[] payload = encodeClipboardPayload(name, cb);
-        int transferId = NEXT_TRANSFER_ID.getAndIncrement();
+        int transferId = NEXT_TRANSFER_ID.getAndIncrement() & 0x3fffffff;
+        if (repaint) transferId |= 0x40000000;
         int totalChunks = Math.max(1, (payload.length + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES);
         for (int c = 0; c < totalChunks; c++) {
             int offset = c * MAX_CHUNK_BYTES;

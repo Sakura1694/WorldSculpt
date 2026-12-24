@@ -47,6 +47,9 @@ public class MaterialListScreen extends Screen {
         recomputeReport();
     }
 
+    public void refreshAfterRepaint() {
+        recomputeReport();
+    }
     private void recomputeReport() {
         this.report = ClientProjection.get().computeMaterialList(currentLayerOnly);
         applyFilter();
@@ -256,7 +259,7 @@ public class MaterialListScreen extends Screen {
             gg.drawString(font, empty, listX + 12, listY + 12, 0xFF9FB4CC, false);
         }
 
-        String footer = "§7共 " + filteredRows.size() + " 种 | 悬停查看总量/可用/锁定明细 · 点[聚焦]仅高亮此方块";
+        String footer = "§7共 " + filteredRows.size() + " 种 | 右键全局换为 "+ClientState.getBlockDisplayName(WorldSculptScreen.paintTarget())+" · 左键聚焦";
         gg.drawString(font, font.plainSubstrByWidth(footer, pw - 96), px + 10, py + ph - 19, 0xFF8FA6C0, false);
 
         super.render(gg, mouseX, mouseY, partialTick);
@@ -286,10 +289,14 @@ public class MaterialListScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (button == 0 && mouseX >= listX && mouseX < listX + listW && mouseY >= listY && mouseY < listY + listH) {
+        if ((button==0 || button==1) && mouseX >= listX && mouseX < listX + listW && mouseY >= listY && mouseY < listY + listH) {
             int rowIdx = scrollOffset + (int) ((mouseY - listY) / ROW_H);
             if (rowIdx >= 0 && rowIdx < filteredRows.size()) {
                 ClientProjection.MaterialRow row = filteredRows.get(rowIdx);
+                if (button==1) {
+                    WorldSculptScreen.paint(java.util.Map.of(row.blockId(),WorldSculptScreen.paintTarget()),false,false);
+                    return true;
+                }
                 int focusBtnX = listX + listW - FOCUS_BTN_W - 4;
                 if (mouseX >= focusBtnX && mouseX < focusBtnX + FOCUS_BTN_W) {
                     ClientProjection proj = ClientProjection.get();

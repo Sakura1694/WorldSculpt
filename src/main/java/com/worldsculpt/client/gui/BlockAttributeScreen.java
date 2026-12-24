@@ -31,6 +31,16 @@ public class BlockAttributeScreen extends Screen {
     private static final int W = 296;
     private static final int H = 248;
 
+    private int displayId=-1;
+    public BlockAttributeScreen(net.minecraft.world.entity.Display.BlockDisplay d) {
+        this(d.blockPosition(),false);
+        var tag=new CompoundTag();
+        d.saveWithoutId(tag);
+        singleState=net.minecraft.nbt.NbtUtils.readBlockState(net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(),
+                tag.getCompound("block_state"));
+        displayId=d.getId();
+        batchMode=false;
+    }
     @Nullable private final BlockPos targetPos;
     @Nullable private BlockState singleState;
     private boolean batchMode;
@@ -81,7 +91,7 @@ public class BlockAttributeScreen extends Screen {
         ClientState state = ClientState.get();
 
         // Top mode toggle (Single Block vs Selection Batch)
-        if (state.hasSelection) {
+        if (displayId==-1 && state.hasSelection) {
             addRenderableWidget(Button.builder(Component.literal(batchMode ? "§b[选区批量]" : "切选区批量"), b -> {
                 batchMode = !batchMode;
                 scrollOffset = 0;
@@ -237,6 +247,14 @@ public class BlockAttributeScreen extends Screen {
     private void sendSingleUpdatedState() {
         if (singleState == null || targetPos == null) return;
         CompoundTag t = new CompoundTag();
+        if (displayId!=-1) {
+            t.putString("op","modify");
+            t.putString("sub","attribute");
+            t.putInt("entityId",displayId);
+            t.putString("block",BlockStateParser.serialize(singleState));
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,t));
+            return;
+        }
         t.putLong("pos", targetPos.asLong());
         t.putString("state", BlockStateParser.serialize(singleState));
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.EDIT_BLOCK_STATE, t));

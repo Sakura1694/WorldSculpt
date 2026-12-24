@@ -75,6 +75,43 @@ public final class LargeEditScheduler {
         }
     }
 
+    static void enqueueFlood(ServerPlayer player, ServerLevel level, SculptHistory.EditBatch batch,
+                             BlockPos start, int radius, int depth, java.util.function.Predicate<BlockPos> fillable,
+                             java.util.function.Consumer<BlockPos> place) {
+        ACTIVE_TASKS.putIfAbsent(player.getUUID(),new TickTask() {
+            final java.util.ArrayDeque<BlockPos> queue = new java.util.ArrayDeque<>(List.of(start));
+            final java.util.Set<BlockPos> seen = new java.util.HashSet<>(List.of(start));
+            public int percent() { return Math.min(99, seen.size()*100/((2*radius+1)*(2*radius+1)*depth)); }
+            public void onAbort(MinecraftServer server) { batch.commit(player,"灌填（中断）"); }
+            public boolean step(MinecraftServer server) {
+                if (player.serverLevel()!=level || !ServerEvents.hasBuilderPermission(player)) {
+                    onAbort(server); return true;
+                }
+                long until=System.nanoTime()+6_000_000;
+                for (int i=0; i<2048 && !queue.isEmpty() && System.nanoTime()<until; i++) {
+                    BlockPos p=queue.remove();
+                    try {
+                        if (!level.isInWorldBounds(p) || !level.hasChunkAt(p) || !fillable.test(p)) continue;
+                        place.accept(p);
+                    } catch (RuntimeException failure) {
+                        onAbort(server);
+                        throw failure;
+                    }
+                    for (var dir : net.minecraft.core.Direction.values()) {
+                        if (dir==net.minecraft.core.Direction.UP) continue;
+                        BlockPos next=p.relative(dir);
+                        int dx=next.getX()-start.getX(), dz=next.getZ()-start.getZ();
+                        if (dx*dx+dz*dz<=radius*radius && start.getY()-next.getY()<depth && seen.add(next)) queue.add(next);
+                    }
+                }
+                if (!queue.isEmpty()) return false;
+                int count=batch.commit(player,"灌填笔刷");
+                ServerEvents.syncPlayerState(player,"灌填完成，共 "+count+" 格",false);
+                return true;
+            }
+        });
+    }
+
     public static void enqueuePaste(ServerPlayer player, ServerLevel level, SculptClipboard clipboard,
                                     BlockPos targetPos, int rotYSteps, boolean flipX, boolean flipZ,
                                     boolean ignoreAir, boolean cutMove, @Nullable SculptRegion cutSource,

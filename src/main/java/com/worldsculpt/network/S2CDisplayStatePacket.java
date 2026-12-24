@@ -6,6 +6,7 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.fml.DistExecutor;
 import net.minecraftforge.network.NetworkEvent;
 
+import net.minecraft.world.phys.AABB;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
@@ -50,14 +51,24 @@ public final class S2CDisplayStatePacket {
         return new S2CDisplayStatePacket(KIND_TEMPLATE_LIST, new int[0], false, List.of(), names);
     }
 
-    public static S2CDisplayStatePacket collisionState(int entityId, boolean enabled) {
-        return new S2CDisplayStatePacket(KIND_COLLISION_STATE, new int[]{entityId}, enabled, List.of(), List.of());
+    public List<AABB> collision = List.of();
+    public java.util.UUID group;
+    public boolean interactive;
+    public boolean solid;
+
+    public static S2CDisplayStatePacket snapshot(int id, List<AABB> boxes, java.util.UUID group, boolean interactive) {
+        var packet = new S2CDisplayStatePacket(KIND_COLLISION_STATE,new int[]{id},!boxes.isEmpty(),null,null);
+        packet.collision = boxes;
+        packet.solid=!boxes.isEmpty();
+        packet.group = group;
+        packet.interactive = interactive;
+        return packet;
     }
 
     public static void encode(S2CDisplayStatePacket pkt, FriendlyByteBuf buf) {
         buf.writeVarInt(pkt.kind);
         buf.writeVarIntArray(pkt.entityIds);
-        buf.writeBoolean(pkt.isCut);
+        buf.writeBoolean(pkt.kind==KIND_COLLISION_STATE?pkt.solid:pkt.isCut);
         buf.writeVarInt(pkt.previewBoxes.size());
         for (PreviewBox pb : pkt.previewBoxes) {
             buf.writeFloat(pb.relX());
@@ -71,6 +82,16 @@ public final class S2CDisplayStatePacket {
         buf.writeVarInt(pkt.templateNames.size());
         for (String name : pkt.templateNames) {
             buf.writeUtf(name, 128);
+        }
+        if (pkt.kind == KIND_COLLISION_STATE) {
+            buf.writeBoolean(pkt.interactive);
+            buf.writeBoolean(pkt.group != null);
+            if (pkt.group != null) buf.writeUUID(pkt.group);
+            buf.writeVarInt(pkt.collision.size());
+            for (var b : pkt.collision) {
+                buf.writeDouble(b.minX).writeDouble(b.minY).writeDouble(b.minZ);
+                buf.writeDouble(b.maxX).writeDouble(b.maxY).writeDouble(b.maxZ);
+            }
         }
     }
 
@@ -92,7 +113,18 @@ public final class S2CDisplayStatePacket {
             int tc = buf.readVarInt();
             for (int i = 0; i < tc; i++) templates.add(buf.readUtf(128));
         }
-        return new S2CDisplayStatePacket(kind, ids, isCut, boxes, templates);
+        var packet = new S2CDisplayStatePacket(kind, ids, isCut, boxes, templates);
+        if (kind == KIND_COLLISION_STATE) {
+            packet.solid = isCut;
+            packet.interactive = buf.readBoolean();
+            if (buf.readBoolean()) packet.group = buf.readUUID();
+            int n = buf.readVarInt();
+            var shapes = new ArrayList<AABB>();
+            for (int i=0; i<n; i++) shapes.add(new AABB(buf.readDouble(),buf.readDouble(),buf.readDouble(),
+                    buf.readDouble(),buf.readDouble(),buf.readDouble()));
+            packet.collision = shapes;
+        }
+        return packet;
     }
 
     public static void handle(S2CDisplayStatePacket pkt, Supplier<NetworkEvent.Context> ctxSupplier) {

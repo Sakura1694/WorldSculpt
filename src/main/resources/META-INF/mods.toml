@@ -4,9 +4,8 @@ license="MIT"
 
 [[mods]]
 modId="worldsculpt"
-version="2.3.0"
+version="3.0.0"
 displayName="WorldSculpt (塑界工坊)"
-displayTest="IGNORE_ALL_VERSION"
 description='''
 100% standalone native Forge 1.20.1 3D visual building & sculpting suite with zero external mod dependencies:
 Chunked GPU VBO 3D previews & Blueprint Projection 2.0 (mega-build full view, 4 phases, 3 zones, same-material chain fill,

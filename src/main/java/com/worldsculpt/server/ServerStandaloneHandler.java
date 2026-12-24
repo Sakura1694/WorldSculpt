@@ -333,10 +333,19 @@ public final class ServerStandaloneHandler {
                 out.add(d);
             }
         }
+        if (!"attribute".equals(tag.getString("sub"))) {
+            Set<UUID> groups=new LinkedHashSet<>();
+            for (var d:out) if (d.getPersistentData().hasUUID("ws_group"))
+                groups.add(d.getPersistentData().getUUID("ws_group"));
+            for (UUID group:groups) for (int id:com.worldsculpt.common.DisplayIndex.of(level).members(group)) {
+                if (ids.add(id) && level.getEntity(id) instanceof Display d && !d.isRemoved()) out.add(d);
+            }
+        }
         return out;
     }
 
     public static void handleDisplayEntityOp(ServerPlayer player, CompoundTag tag) {
+        if ("use".equals(tag.getString("op"))) { DisplayStudio.use(player,tag.getInt("entityId")); return; }
         if (!ServerEvents.hasBuilderPermission(player)) {
             ServerEvents.syncPlayerState(player, "操作展示实体需要创造模式或 OP 权限", true);
             return;
@@ -351,22 +360,15 @@ public final class ServerStandaloneHandler {
                     BlockState bs = parseBlockStateOrNull(blockId);
                     if (bs == null) bs = resolveHeldOrPatternState(player, blockId);
                     if (bs == null) bs = Blocks.STONE_BRICKS.defaultBlockState();
-                    Display.BlockDisplay entity = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
-                    Vec3 pos = computeSpawnPos(player, tag);
-                    entity.setPos(pos.x, pos.y, pos.z);
-                    CompoundTag nbt = new CompoundTag();
-                    entity.saveWithoutId(nbt);
-                    nbt.put("block_state", NbtUtils.writeBlockState(bs));
-                    nbt.put("transformation", buildTransformTag(0, 0, 0, 1f, 1f, 1f, 0, 0, 0));
-                    nbt.putInt("interpolation_duration", 2);
-                    entity.load(nbt);
-                    level.addFreshEntity(entity);
-
-                    List<SculptHistory.EntityChange> ec = List.of(
-                            new SculptHistory.EntityChange(entity.getUUID(), null, DisplayCollisionUtil.captureFullNbt(entity)));
-                    SculptHistory.pushEntityChanges(player, level, "创建方块展示实体", List.of(), ec);
-                    SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(new int[]{entity.getId()}));
-                    ServerEvents.syncPlayerState(player, "已创建并自动选中方块展示实体", false);
+                    DisplayStudio.spawn(player,DisplayStudio.connected(bs),computeSpawnPos(player,tag));
+                }
+                case "absorb" -> {
+                    var hit=player.pick(72,1,false);
+                    if (hit instanceof net.minecraft.world.phys.BlockHitResult block
+                            && hit.getType()==net.minecraft.world.phys.HitResult.Type.BLOCK) {
+                        var pos=block.getBlockPos();
+                        DisplayStudio.spawn(player,level.getBlockState(pos),Vec3.atLowerCornerOf(pos.relative(block.getDirection())));
+                    }
                 }
                 case "spawn_item" -> {
                     ItemStack held = player.getMainHandItem();
@@ -486,6 +488,7 @@ public final class ServerStandaloneHandler {
                     List<SculptHistory.EntityChange> entityChanges = new ArrayList<>();
                     List<Integer> resultingIds = new ArrayList<>();
 
+                    Map<UUID,UUID> copiedGroups=new java.util.HashMap<>();
                     for (CopiedDisplay cd : cb.entries) {
                         double rx = cd.relX();
                         double rz = cd.relZ();
@@ -513,6 +516,7 @@ public final class ServerStandaloneHandler {
                         } else {
                             CompoundTag cloneNbt = cd.fullNbt().copy();
                             cloneNbt.remove("UUID");
+                            DisplayStudio.remapIds(cloneNbt,copiedGroups);
                             if (cloneNbt.contains("ForgeData", 10)) {
                                 cloneNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
                             }
@@ -566,6 +570,16 @@ public final class ServerStandaloneHandler {
         int count = displays.size();
 
         switch (sub) {
+            case "group","ungroup","use_toggle","boxes" -> DisplayStudio.edit(player,displays,tag,sub);
+            case "attribute" -> {
+                var d=displays.get(0);
+                var next=parseBlockStateOrNull(tag.getString("block"));
+                if (!(d instanceof Display.BlockDisplay) || next==null || !DisplayStudio.read(d).is(next.getBlock())) return;
+                var before=DisplayCollisionUtil.captureFullNbt(d);
+                DisplayStudio.write(d,next);
+                entityChanges.add(new SculptHistory.EntityChange(d.getUUID(),before,DisplayCollisionUtil.captureFullNbt(d)));
+                SculptHistory.pushEntityChanges(player,level,"展示方块属性",blockChanges,entityChanges);
+            }
             case "move" -> {
                 double dx = tag.getDouble("dx");
                 double dy = tag.getDouble("dy");
@@ -598,6 +612,7 @@ public final class ServerStandaloneHandler {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
                     DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
                     entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
+                    DisplayCollisionUtil.forget(disp);
                     disp.discard();
                 }
                 SculptHistory.pushEntityChanges(player, level, "删除 " + count + " 个展示实体", blockChanges, entityChanges);
@@ -605,10 +620,12 @@ public final class ServerStandaloneHandler {
                 ServerEvents.syncPlayerState(player, "已删除 " + count + " 个展示实体（支持撤销）", false);
             }
             case "duplicate" -> {
+                Map<UUID,UUID> copiedGroups=new java.util.HashMap<>();
                 List<Integer> newIds = new ArrayList<>();
                 for (Display disp : displays) {
                     CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(disp);
                     copyNbt.remove("UUID");
+                    DisplayStudio.remapIds(copyNbt,copiedGroups);
                     if (copyNbt.contains("ForgeData", 10)) {
                         copyNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
                     }
@@ -632,9 +649,17 @@ public final class ServerStandaloneHandler {
                 float dsx = tag.getFloat("dsx");
                 float dsy = tag.getFloat("dsy");
                 float dsz = tag.getFloat("dsz");
+                var pivot=DisplayStudio.pivot(displays,tag);
+                var primary=readScale(displays.get(0));
+                double fx=scaleRatio(primary[0],dsx),fy=scaleRatio(primary[1],dsy),fz=scaleRatio(primary[2],dsz);
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
-                    modifyDisplayTransform(disp, dsx, dsy, dsz, 0, 0, 0);
+                    if (count>1 && tag.getBoolean("orbit")) {
+                        var loc=disp.position().subtract(pivot).multiply(fx,fy,fz).add(pivot);
+                        disp.teleportTo(loc.x,loc.y,loc.z);
+                        float[] base=readScale(disp);
+                        modifyDisplayTransform(disp,(float)((fx-1)*base[0]),(float)((fy-1)*base[1]),(float)((fz-1)*base[2]),0,0,0);
+                    } else modifyDisplayTransform(disp, dsx, dsy, dsz, 0, 0, 0);
                     DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
                     entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                 }
@@ -645,11 +670,8 @@ public final class ServerStandaloneHandler {
                 float ry = tag.getFloat("ry");
                 float rz = tag.getFloat("rz");
                 boolean orbit = tag.getBoolean("orbit") && displays.size() > 1;
-                double cx = 0, cy = 0, cz = 0;
-                if (orbit) {
-                    for (Display d : displays) { cx += d.getX(); cy += d.getY(); cz += d.getZ(); }
-                    cx /= displays.size(); cy /= displays.size(); cz /= displays.size();
-                }
+                var pivot=DisplayStudio.pivot(displays,tag);
+                double cx=pivot.x,cy=pivot.y,cz=pivot.z;
                 Quaternionf orbitQ = orbit ? new Quaternionf().rotateXYZ(
                         (float) Math.toRadians(rx), (float) Math.toRadians(ry), (float) Math.toRadians(rz)) : null;
 
@@ -735,6 +757,8 @@ public final class ServerStandaloneHandler {
                         disp.saveWithoutId(nbt);
                         nbt.put("block_state", NbtUtils.writeBlockState(bs));
                         disp.load(nbt);
+                        disp.getPersistentData().remove("ws_boxes");
+                        DisplayCollisionUtil.refresh(disp);
                         entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                         resultingIds.add(disp.getId());
                     } else {
@@ -743,6 +767,8 @@ public final class ServerStandaloneHandler {
                         entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
                         Display.BlockDisplay replacement = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
                         copyCommonDisplayTransform(disp, replacement);
+                        if (disp.getPersistentData().hasUUID("ws_group"))
+                            replacement.getPersistentData().putUUID("ws_group",disp.getPersistentData().getUUID("ws_group"));
                         CompoundTag newNbt = new CompoundTag();
                         replacement.saveWithoutId(newNbt);
                         newNbt.put("block_state", NbtUtils.writeBlockState(bs));
@@ -750,6 +776,7 @@ public final class ServerStandaloneHandler {
                         if (DisplayCollisionUtil.hasCollision(disp)) {
                             DisplayCollisionUtil.setCollisionEnabled(replacement, true);
                         }
+                        DisplayCollisionUtil.forget(disp);
                         disp.discard();
                         level.addFreshEntity(replacement);
                         DisplayCollisionUtil.syncBarriers(level, replacement, blockChanges);
@@ -776,6 +803,8 @@ public final class ServerStandaloneHandler {
                         disp.saveWithoutId(nbt);
                         nbt.put("item", toShow.save(new CompoundTag()));
                         disp.load(nbt);
+                        disp.getPersistentData().remove("ws_boxes");
+                        DisplayCollisionUtil.refresh(disp);
                         entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                         resultingIds.add(disp.getId());
                     } else {
@@ -783,6 +812,8 @@ public final class ServerStandaloneHandler {
                         entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, null));
                         Display.ItemDisplay replacement = new Display.ItemDisplay(EntityType.ITEM_DISPLAY, level);
                         copyCommonDisplayTransform(disp, replacement);
+                        if (disp.getPersistentData().hasUUID("ws_group"))
+                            replacement.getPersistentData().putUUID("ws_group",disp.getPersistentData().getUUID("ws_group"));
                         CompoundTag newNbt = new CompoundTag();
                         replacement.saveWithoutId(newNbt);
                         newNbt.put("item", toShow.save(new CompoundTag()));
@@ -791,6 +822,7 @@ public final class ServerStandaloneHandler {
                         if (DisplayCollisionUtil.hasCollision(disp)) {
                             DisplayCollisionUtil.setCollisionEnabled(replacement, true);
                         }
+                        DisplayCollisionUtil.forget(disp);
                         disp.discard();
                         level.addFreshEntity(replacement);
                         DisplayCollisionUtil.syncBarriers(level, replacement, blockChanges);
@@ -807,19 +839,25 @@ public final class ServerStandaloneHandler {
                 int totalBarriers = 0;
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
-                    DisplayCollisionUtil.setCollisionEnabled(disp, enable);
-                    if (enable) {
-                        totalBarriers += DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
-                    } else {
-                        totalBarriers += DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
+                    if (enable && disp instanceof Display.ItemDisplay && tag.contains("contours")) {
+                        var boxes=DisplayStudio.validate(tag.getCompound("contours").getList(String.valueOf(disp.getId()),9));
+                        if (!boxes.isEmpty() && !disp.getPersistentData().contains("ws_boxes"))
+                            disp.getPersistentData().put("ws_boxes",boxes);
                     }
+                    if (enable && disp instanceof Display.BlockDisplay && !disp.getPersistentData().contains("ws_use")) {
+                        var block=DisplayStudio.read(disp).getBlock();
+                        if (block instanceof net.minecraft.world.level.block.DoorBlock || block instanceof net.minecraft.world.level.block.TrapDoorBlock)
+                            disp.getPersistentData().putBoolean("ws_use",true);
+                    }
+                    DisplayCollisionUtil.setCollisionEnabled(disp, enable);
+                    totalBarriers += DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
                     entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                 }
                 String label = (enable ? "开启实体碰撞箱" : "清除实体碰撞箱") + " (" + count + " 实体)";
                 SculptHistory.pushEntityChanges(player, level, label, blockChanges, entityChanges);
                 ServerEvents.syncPlayerState(player, enable
-                        ? ("已为 " + count + " 个实体生成隐形屏障碰撞箱（放置 " + totalBarriers + " 格，移动/删除时自动联动）")
-                        : ("已清除 " + count + " 个实体的碰撞箱（恢复 " + totalBarriers + " 格空气）"), false);
+                        ? "已启用 "+count+" 个实体的 "+totalBarriers+" 个碰撞箱"
+                        : "已关闭 "+count+" 个实体的碰撞",false);
             }
             case "linear_array" -> {
                 int copies = Math.max(1, Math.min(32, tag.getInt("copies")));
@@ -830,11 +868,13 @@ public final class ServerStandaloneHandler {
                 double dirZ = hLen > 1e-4 ? (look.z / hLen) : 0.0;
                 List<Integer> createdIds = new ArrayList<>();
                 for (int c = 1; c <= copies; c++) {
+                    Map<UUID,UUID> copiedGroups=new java.util.HashMap<>();
                     double ox = dirX * step * c;
                     double oz = dirZ * step * c;
                     for (Display disp : displays) {
                         CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(disp);
                         copyNbt.remove("UUID");
+                        DisplayStudio.remapIds(copyNbt,copiedGroups);
                         if (copyNbt.contains("ForgeData", 10)) {
                             copyNbt.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
                         }
@@ -944,6 +984,10 @@ public final class ServerStandaloneHandler {
         }
     }
 
+    private static double scaleRatio(float initial,float delta) {
+        return initial<.1f?1:Math.min(16,Math.max(.1,initial+delta))/initial;
+    }
+
     private static float[] readScale(Display disp) {
         CompoundTag nbt = new CompoundTag();
         disp.saveWithoutId(nbt);
@@ -1034,7 +1078,8 @@ public final class ServerStandaloneHandler {
         newTr.put("translation", floatList(tx, ty, tz));
         newTr.put("scale", floatList(sx, sy, sz));
         newTr.put("left_rotation", floatList(q.x, q.y, q.z, q.w));
-        newTr.put("right_rotation", floatList(0f, 0f, 0f, 1f));
+        var oldRight=nbt.getCompound("transformation").getList("right_rotation",5);
+        newTr.put("right_rotation",oldRight.size()==4?oldRight.copy():floatList(0f,0f,0f,1f));
         nbt.put("transformation", newTr);
         nbt.putInt("interpolation_duration", 2);
         nbt.putInt("start_interpolation", 0);

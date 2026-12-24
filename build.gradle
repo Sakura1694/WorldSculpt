@@ -33,6 +33,7 @@ tasks.withType(JavaCompile).configureEach {
 jar {
     manifest {
         attributes([
+                "MixinConfigs"            : "worldsculpt.mixins.json",
                 "Specification-Title"     : mod_id,
                 "Specification-Vendor"    : "WorldSculpt",
                 "Specification-Version"   : "1",
@@ -42,4 +43,32 @@ jar {
         ])
     }
     finalizedBy 'reobfJar'
+}
+
+['PocketPagesAdapterTest', 'WorldSculptV2Test', 'WorldSculptV3Test'].each { suite ->
+    tasks.register(suite, JavaExec) {
+        dependsOn testClasses
+        classpath = sourceSets.test.runtimeClasspath
+        mainClass = "com.worldsculpt.server.${suite}"
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+    }
+    check.dependsOn suite
+}
+
+// Forge loads the real mixin before the movement test. No client window or server world required.
+minecraft.runs {
+    data {
+        workingDirectory project.file('run')
+        args '--mod', 'worldsculpt', '--all', '--output', project.file('build/generated').absolutePath,
+             '--mixin.config', 'worldsculpt.mixins.json'
+        property 'mixin.debug.export', 'true'
+        mods { worldsculpt { source sourceSets.main } }
+    }
+}
+
+tasks.register('stepTest', JavaExec) {
+    dependsOn 'runData', testClasses
+    classpath = files('run/.mixin.out/class') + sourceSets.test.runtimeClasspath
+    mainClass = 'com.worldsculpt.server.DisplayStepTest'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
 }

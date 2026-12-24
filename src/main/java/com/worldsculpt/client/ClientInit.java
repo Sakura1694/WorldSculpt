@@ -76,12 +76,14 @@ public final class ClientInit {
 
         @SubscribeEvent
         public void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
+            ClientState.get().clearDisplays();
             ClientState.get().resetOnDisconnect();
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_SYNC));
         }
 
         @SubscribeEvent
         public void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+            ClientState.get().clearDisplays();
             ClientState.get().resetOnDisconnect();
         }
 
@@ -280,7 +282,7 @@ public final class ClientInit {
             // Continuous Left-Click Hold Paint in BRUSH / SHATTER mode!
             if (state.toolMode == ClientState.ToolMode.BRUSH && mc.screen == null && mc.options.keyAttack.isDown()) {
                 long now = System.currentTimeMillis();
-                if (now - lastBrushTickMs >= 135L) {
+                if (state.brushType!=10 && now - lastBrushTickMs >= 135L) {
                     applyActiveBrushAtAim(state, false);
                 }
             }
@@ -365,17 +367,17 @@ public final class ClientInit {
                     int id = hit.getId();
                     if (Screen.hasShiftDown()) {
                         if (state.selectedDisplayIds.contains(id)) {
-                            state.selectedDisplayIds.remove(id);
+                            state.selectGroup(id,false);
                             state.showToast("已取消勾选 " + ClientState.getDisplayShortName(hit)
                                     + "（当前共 " + state.selectedDisplayIds.size() + " 个）", false);
                         } else {
-                            state.selectedDisplayIds.add(id);
+                            state.selectGroup(id,true);
                             state.showToast("多选加入 " + ClientState.getDisplayShortName(hit)
                                     + "（当前共 " + state.selectedDisplayIds.size() + " 个）", false);
                         }
                     } else {
                         state.selectedDisplayIds.clear();
-                        state.selectedDisplayIds.add(id);
+                        state.selectGroup(id,true);
                         state.showToast("已选中 " + ClientState.getDisplayShortName(hit)
                                 + "（Ctrl+C/X 复移 | Alt+方向微移 | Ctrl+D取消）", false);
                     }
@@ -710,7 +712,7 @@ public final class ClientInit {
                 t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
                 t.putString("sub", "rotate");
                 t.putFloat("rx", 0f); t.putFloat("ry", deg); t.putFloat("rz", 0f);
-                t.putBoolean("orbit", state.displayOrbitRotate);
+                state.putPivot(t);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
                 state.showToast("旋转 " + state.selectedDisplayIds.size() + " 个实体 " + (deg > 0 ? "+" : "") + (int) deg + "°", false);
             }
@@ -940,6 +942,7 @@ public final class ClientInit {
                 t.putString("op", "modify");
                 t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
                 t.putString("sub", "scale");
+                state.putPivot(t);
                 t.putFloat("dsx", d); t.putFloat("dsy", d); t.putFloat("dsz", d);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
                 state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+0.1" : "-0.1"), false);
@@ -1066,6 +1069,16 @@ public final class ClientInit {
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null || mc.screen != null) return;
             ClientState state = ClientState.get();
+
+            if (event.isUseItem() && event.getHand()==net.minecraft.world.InteractionHand.MAIN_HAND && !mc.player.isShiftKeyDown()) {
+                int id=state.aimedSwitch();
+                if (id>=0) {
+                    CompoundTag t=new CompoundTag();
+                    t.putString("op","use"); t.putInt("entityId",id);
+                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,t));
+                    event.setCanceled(true); return;
+                }
+            }
 
             // Smart Middle-Click Eyedropper (Biome Brush Pick + Blueprint Projection Hologram Pick + Block Pick!)
             if (event.isPickBlock()) {
@@ -1408,11 +1421,21 @@ public final class ClientInit {
         }
 
         @SubscribeEvent
-        public void onClientPlayerTick(TickEvent.PlayerTickEvent event) {
-            if (event.phase != TickEvent.Phase.END) return;
-            if (!event.player.level().isClientSide) return;
-            com.worldsculpt.common.DisplayCollisionPhysics.resolvePlayerCollision(
-                    event.player, id -> ClientState.get().collisionDisplayIds.contains(id));
+        public void clearDisplays(net.minecraftforge.event.level.LevelEvent.Unload event) {
+            if (event.getLevel().isClientSide()) {
+                ClientState.get().clearDisplays();
+                WorldPreviewRenderer.invalidateBiomes();
+            }
+        }
+
+        @SubscribeEvent
+        public void clearDisplay(net.minecraftforge.event.entity.EntityLeaveLevelEvent event) {
+            if (event.getLevel().isClientSide() && event.getEntity() instanceof net.minecraft.world.entity.Display d) {
+                var s = ClientState.get();
+                s.groups.remove(d.getId());
+                s.interactive.remove(d.getId());
+                s.collisionDisplayIds.remove(d.getId());
+            }
         }
 
         private void applyActiveBrushAtAim(ClientState state, boolean showMissToast) {
@@ -1430,6 +1453,7 @@ public final class ClientInit {
                 t.putInt("radius", Math.max(2, Math.min(32, state.brushRadius)));
                 t.putString("biome", state.selectedBiome);
                 t.putBoolean("biome3D", state.biomeBrush3D);
+                t.putInt("shape",PaletteStorage.get().shape);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BRUSH_APPLY, t));
                 return;
             }
@@ -1449,6 +1473,13 @@ public final class ClientInit {
                 t.putInt("radius", state.brushRadius);
                 t.putInt("mask", state.brushMaskMode);
                 t.putInt("strength", state.brushStrength);
+                var prefs = PaletteStorage.get();
+                t.putInt("shape",prefs.shape);
+                t.putInt("spacing",prefs.spacing);
+                t.putInt("overlay",prefs.overlay);
+                t.putInt("depth",prefs.floodDepth);
+                t.putBoolean("liquids",prefs.floodLiquids);
+                t.putInt("face",hit.getDirection().get3DDataValue());
                 t.putString("pattern", state.buildPatternString());
                 t.putBoolean("maskSteep", state.brushMaskSteep);
                 t.putBoolean("maskSurface", state.brushMaskSurface);
@@ -1569,6 +1600,11 @@ public final class ClientInit {
             WorldPreviewRenderer.render(event);
         }
 
+        private String biomeName(BlockPos p) {
+            String id=com.worldsculpt.client.gui.BiomePickerScreen.getBiomeIdAt(p);
+            return id==null?"—":com.worldsculpt.client.gui.BiomePickerScreen.getBiomeDisplayName(id);
+        }
+
         @SubscribeEvent
         public void onRenderHud(RenderGuiOverlayEvent.Post event) {
             if (event.getOverlay() != VanillaGuiOverlay.HOTBAR.type()) return;
@@ -1580,6 +1616,17 @@ public final class ClientInit {
             boolean anyCapOn = state.caps.noClip || state.caps.angelPlacement || state.caps.fastPlace
                     || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
                     || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
+            if (state.biomeOverlayEnabled) {
+                var hit=ClientState.raytraceBlock(72);
+                int right=mc.getWindow().getGuiScaledWidth()-8;
+                String feet="脚下  "+biomeName(mc.player.blockPosition());
+                String aimed="准星  "+(hit==null?"—":biomeName(hit.getBlockPos()));
+                event.getGuiGraphics().drawString(mc.font,feet,right-mc.font.width(feet),8,0xffffffff);
+                event.getGuiGraphics().drawString(mc.font,aimed,right-mc.font.width(aimed),21,0xff65ffdf);
+            }
+            if (state.aimedSwitch()>=0)
+                event.getGuiGraphics().drawCenteredString(mc.font,"右键开关",mc.getWindow().getGuiScaledWidth()/2,
+                        mc.getWindow().getGuiScaledHeight()-64,0xc0dcffff);
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
                     || state.hasSelectedDisplays() || state.displayPreviewActive
                     || (proj.active && proj.visible) || state.lightOverlayEnabled;

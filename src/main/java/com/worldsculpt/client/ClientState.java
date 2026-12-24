@@ -218,6 +218,38 @@ public final class ClientState {
     // Display Entity multi-selection, hover highlight, 3D Copy/Cut-Move preview & Text styling
     public final Set<Integer> selectedDisplayIds = new LinkedHashSet<>();
     public int hoveredDisplayEntityId = -1;
+    public int pivot;
+    public BlockPos customPivot;
+    public void putPivot(CompoundTag t) {
+        t.putBoolean("orbit",displayOrbitRotate);
+        t.putInt("pivot",pivot);
+        if (customPivot!=null) t.putLong("anchor",customPivot.asLong());
+    }
+    public void selectGroup(int id,boolean select) {
+        if (select) selectedDisplayIds.add(id); else selectedDisplayIds.remove(id);
+        var group=groups.get(id);
+        if (group!=null) groups.forEach((key,g)->{
+            if (g.equals(group)) { if (select) selectedDisplayIds.add(key); else selectedDisplayIds.remove(key); }
+        });
+    }
+    public int aimedSwitch() {
+        var mc=Minecraft.getInstance();
+        if (isDisplayWorkshopActive() || toolMode!=ToolMode.NORMAL || mc.player==null || interactive.isEmpty()) return -1;
+        int result=-1;
+        double distance=Double.POSITIVE_INFINITY;
+        var eye=mc.player.getEyePosition();
+        var end=mc.player.pick(5,1,false).getLocation();
+        for (var entry:interactive.entrySet()) {
+            if (mc.level.getEntity(entry.getKey())==null) continue;
+            for (var box:entry.getValue()) {
+                var hit=box.clip(eye,end);
+                if (hit.isEmpty()) continue;
+                double t=eye.distanceToSqr(hit.get());
+                if (t<distance) { result=entry.getKey(); distance=t; }
+            }
+        }
+        return result;
+    }
     public boolean displayOrbitRotate = true; // true = orbit around group center; false = spin in-place
     public double displayMoveStep = 0.25;
     public float displayRotStep = 15.0f;
@@ -338,6 +370,18 @@ public final class ClientState {
 
     public record MissingBlockEntry(String blockId, int count, String replacement) {}
 
+    public final java.util.Map<Integer, java.util.UUID> groups = new java.util.LinkedHashMap<>();
+    public final java.util.Map<Integer,List<AABB>> interactive = new java.util.HashMap<>();
+    public void clearDisplays() {
+        groups.clear();
+        selectedDisplayIds.clear();
+        hoveredDisplayEntityId=-1;
+        customPivot=null;
+        pivot=0;
+        materials=List.of();
+        interactive.clear();
+        collisionDisplayIds.clear();
+    }
     public final Set<Integer> collisionDisplayIds = new java.util.HashSet<>();
     public final List<MissingBlockEntry> missingBlocks = new ArrayList<>();
     @Nullable public BlockPos nearestProjectionTarget = null;
@@ -360,12 +404,15 @@ public final class ClientState {
             entityTemplates = new ArrayList<>(pkt.templateNames);
         } else if (pkt.kind == S2CDisplayStatePacket.KIND_COLLISION_STATE) {
             for (int id : pkt.entityIds) {
-                if (pkt.isCut) {
+                if (pkt.solid) {
                     collisionDisplayIds.add(id);
                 } else {
                     collisionDisplayIds.remove(id);
                 }
-                com.worldsculpt.common.DisplayCollisionPhysics.invalidate(id);
+                if (pkt.group != null) groups.put(id,pkt.group); else groups.remove(id);
+                if (pkt.interactive) interactive.put(id,pkt.collision); else interactive.remove(id);
+                var level = Minecraft.getInstance().level;
+                if (level != null) com.worldsculpt.common.DisplayIndex.of(level).replace(id,pkt.solid?pkt.collision:List.of());
             }
         }
     }
@@ -478,7 +525,14 @@ public final class ClientState {
         }
     }
 
+    public List<S2CSelectionScanPacket.BlockCount> materials=List.of();
     public void applySelectionScan(S2CSelectionScanPacket pkt) {
+        if (pkt.blueprint) {
+            materials=pkt.entries;
+            if (Minecraft.getInstance().screen instanceof com.worldsculpt.client.gui.WorldSculptScreen s)
+                s.refreshMaterials();
+            return;
+        }
         this.scanTotalVolume = pkt.totalVolume;
         this.scanSampled = pkt.sampled;
         this.scannedBlocks = new ArrayList<>(pkt.entries);
@@ -513,6 +567,7 @@ public final class ClientState {
             return;
         }
         this.clipboardPreview = pkt;
+        if (pkt.kind==S2CPreviewDataPacket.KIND_REPAINT) { blueprintMeshDirty=true; return; }
         this.isMovePreview = (pkt.kind == S2CPreviewDataPacket.KIND_CLIPBOARD_MOVE);
         this.randomStampActive = false;
         this.pasteRotY = 0;

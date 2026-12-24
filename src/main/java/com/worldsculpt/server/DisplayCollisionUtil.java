@@ -19,13 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-/**
- * 100% vanilla-multiplayer-compatible collision box manager for Display entities.
- * Uses invisible minecraft:barrier blocks placed ONLY in air cells matching the entity's
- * transformed 3D OBB (position + translation + left_rotation + scale + right_rotation).
- * Linked barrier coordinates are stored on the entity's Forge persistent data so moving,
- * scaling, rotating, or deleting the entity automatically updates/cleans up its barriers!
- */
+/** Authoritative display snapshots and migration of legacy barrier blocks. */
 public final class DisplayCollisionUtil {
     public static final String TAG_COLLISION_ENABLED = "ws_collision";
     public static final String TAG_BARRIER_POSITIONS = "ws_barriers";
@@ -82,13 +76,39 @@ public final class DisplayCollisionUtil {
      */
     public static int syncBarriers(ServerLevel level, Display disp, List<SculptHistory.BlockChange> blockChanges) {
         clearBarriers(level, disp, blockChanges);
-        com.worldsculpt.common.DisplayCollisionPhysics.invalidate(disp.getId());
-        boolean enabled = hasCollision(disp);
+        return refresh(disp);
+    }
+
+    public static com.worldsculpt.network.S2CDisplayStatePacket snapshot(Display d) {
+        var pd = d.getPersistentData();
+        var boxes = hasCollision(d) || pd.getBoolean("ws_use") ? com.worldsculpt.common.DisplayCollisionPhysics.getWorldCollisionBoxes(d)
+                : List.<net.minecraft.world.phys.AABB>of();
+        var packet=com.worldsculpt.network.S2CDisplayStatePacket.snapshot(d.getId(), boxes,
+                pd.hasUUID("ws_group") ? pd.getUUID("ws_group") : null, pd.getBoolean("ws_use"));
+        packet.solid=hasCollision(d);
+        return packet;
+    }
+
+    static void register(Display d,com.worldsculpt.network.S2CDisplayStatePacket packet) {
+        var index=com.worldsculpt.common.DisplayIndex.of(d.level());
+        var data=d.getPersistentData();
+        index.link(d.getId(),packet.group,data.hasUUID("ws_pair")?data.getUUID("ws_pair"):null);
+        index.replace(d.getId(),packet.solid?packet.collision:List.of());
+    }
+
+    public static int refresh(Display d) {
+        var packet = snapshot(d);
+        register(d,packet);
         com.worldsculpt.network.SculptNetwork.CHANNEL.send(
-                net.minecraftforge.network.PacketDistributor.TRACKING_ENTITY.with(() -> disp),
-                com.worldsculpt.network.S2CDisplayStatePacket.collisionState(disp.getId(), enabled)
-        );
-        return enabled ? com.worldsculpt.common.DisplayCollisionPhysics.getWorldCollisionBoxes(disp).size() : 0;
+                net.minecraftforge.network.PacketDistributor.TRACKING_ENTITY.with(() -> d),packet);
+        return packet.solid?packet.collision.size():0;
+    }
+
+    public static void forget(Display d) {
+        com.worldsculpt.common.DisplayIndex.of(d.level()).replace(d.getId(),List.of());
+        com.worldsculpt.network.SculptNetwork.CHANNEL.send(
+                net.minecraftforge.network.PacketDistributor.TRACKING_ENTITY.with(() -> d),
+                com.worldsculpt.network.S2CDisplayStatePacket.snapshot(d.getId(),List.of(),null,false));
     }
 
     /**

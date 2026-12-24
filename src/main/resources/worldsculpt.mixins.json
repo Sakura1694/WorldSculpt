@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "compatibilityLevel": "JAVA_17",
+  "package": "com.worldsculpt.mixin",
+  "mixins": ["EntityCollisionMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

@@ -19,6 +19,7 @@ import java.util.function.Supplier;
  * - KIND_MAGIC_SELECTION:    exact exposed voxels of Magic Select for real-shape 3D highlight!
  */
 public final class S2CPreviewDataPacket {
+    public static final int KIND_REPAINT = 4;
     public static final int KIND_CLIPBOARD_PASTE    = 0;
     public static final int KIND_CLIPBOARD_MOVE     = 1;
     public static final int KIND_SELECTION_SNAPSHOT = 2;

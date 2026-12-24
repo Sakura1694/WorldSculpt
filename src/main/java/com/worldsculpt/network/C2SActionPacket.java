@@ -85,7 +85,8 @@ public final class C2SActionPacket {
         ENTITY_TEMPLATE_OP,    // save / list / load / delete .wsent display-entity group templates
         UNDO_TO_INDEX,         // jump undo back N steps from visual history panel
         CLEAN_ILLEGAL_BLOCKS,  // clean or physically settle floating snow / illegal attached blocks / liquids in selection
-        REMAP_MISSING_BLOCKS   // remap unsupported/missing cross-version blocks in active clipboard or projection
+        REMAP_MISSING_BLOCKS,   // remap unsupported/missing cross-version blocks in active clipboard or projection
+        REPAINT_BLUEPRINT
     }
 
     public final ActionType action;

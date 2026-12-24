@@ -11,13 +11,13 @@ import net.minecraftforge.network.simple.SimpleChannel;
 import java.util.Optional;
 
 public final class SculptNetwork {
-    private static final String PROTOCOL_VERSION = "4";
+    private static final String PROTOCOL_VERSION = "5";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(WorldSculptMod.MODID, "main"),
             () -> PROTOCOL_VERSION,
-            NetworkRegistry.acceptMissingOr(PROTOCOL_VERSION::equals),
-            NetworkRegistry.acceptMissingOr(PROTOCOL_VERSION::equals)
+            PROTOCOL_VERSION::equals,
+            PROTOCOL_VERSION::equals
     );
 
     private static int packetId = 0;

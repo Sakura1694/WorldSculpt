@@ -269,6 +269,7 @@ public final class ServerSculptEngine {
                 case GRADIENT_FILL_APPLY -> handleGradientFillApply(player, level, session, d);
                 case UNDO_TO_INDEX -> handleUndoToIndex(player, d.getInt("steps"));
                 case CLEAN_ILLEGAL_BLOCKS -> handleCleanIllegalBlocks(player, level, session, d);
+                case REPAINT_BLUEPRINT -> repaint(player,session,d);
                 case REMAP_MISSING_BLOCKS -> handleRemapMissingBlocks(player, session, d);
                 default -> {}
             }
@@ -453,7 +454,7 @@ public final class ServerSculptEngine {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static BlockState copyMatchingProperties(BlockState source, BlockState target) {
+    static BlockState copyMatchingProperties(BlockState source, BlockState target) {
         BlockState out = target;
         // First pass: exact same Property instance (facing, half, axis, shape, waterlogged, etc.)
         for (Property prop : source.getProperties()) {
@@ -957,6 +958,36 @@ public final class ServerSculptEngine {
                 : "";
         syncState(player, "已同步蓝图投影「" + session.clipboardName + "」（" + cb.sizeX + "×" + cb.sizeY + "×" + cb.sizeZ
                 + "，非空气 " + cb.getNonAirCount() + " 格，传输 " + Math.max(1, bytes / 1024) + " KB）" + missWarn, false);
+    }
+
+    private static void repaint(ServerPlayer player,PlayerSession session,CompoundTag d) throws Exception {
+        var cb=session.clipboard;
+        if (cb==null || LargeEditScheduler.hasActiveTask(player.getUUID())) {
+            syncState(player,"请先加载蓝图，并等待当前任务完成",true); return;
+        }
+        if (!d.getBoolean("scan")) {
+            if (d.getBoolean("undo")) {
+                if (!cb.undoRepaint()) { syncState(player,"没有可撤销的换材",true); return; }
+            } else {
+                CompoundTag pairs=d.getCompound("pairs");
+                if (pairs.size()>256) throw new IllegalArgumentException("一次最多替换 256 种画材");
+                Map<String,BlockState> mapping=new HashMap<>();
+                for (String key:pairs.getAllKeys()) {
+                    String spec=pairs.getString(key);
+                    var state=BlockStateParser.parseForBlock(net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(),spec,false).blockState();
+                    if (state.isAir()) throw new IllegalArgumentException("换材目标不可为空气");
+                    mapping.put(key,state);
+                }
+                if (!cb.repaint(mapping)) { syncState(player,"未找到可替换的不同材质",true); return; }
+            }
+            SculptNetwork.sendToPlayer(player,cb.buildPreviewPacket(S2CPreviewDataPacket.KIND_REPAINT));
+            if (d.getBoolean("project") && session.clipboardName.equals(d.getString("projectionName"))) S2CProjectionSyncPacket.sendClipboard(player,session.clipboardName,cb,true);
+            syncState(player,d.getBoolean("undo")?"已撤销换材":"已替换蓝图画材，原文件未修改",false);
+        }
+        var list=cb.counts().entrySet().stream().map(e->new S2CSelectionScanPacket.BlockCount(e.getKey(),e.getValue())).toList();
+        var reply=new S2CSelectionScanPacket(cb.getVolume(),false,list);
+        reply.blueprint=true;
+        SculptNetwork.sendToPlayer(player,reply);
     }
 
     private static void handleRemapMissingBlocks(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
@@ -2026,6 +2057,7 @@ public final class ServerSculptEngine {
 
     private static void handleBrushApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
         BlockPos centerPos = BlockPos.of(d.getLong("pos"));
+        if (LargeEditScheduler.hasActiveTask(player.getUUID())) return;
         int brushType = d.getInt("type");
         if (brushType == 13) {
             handleBiomeBrushApply(player, level, centerPos, d);
@@ -2033,7 +2065,7 @@ public final class ServerSculptEngine {
         }
         int radius = Math.max(1, Math.min(24, d.getInt("radius")));
         int maskMode = d.getInt("mask");
-        int strength = Math.max(1, Math.min(8, d.contains("strength") ? d.getInt("strength") : 2));
+        int strength = Math.max(1, Math.min(brushType==11 ? 10 : 8, d.contains("strength") ? d.getInt("strength") : 2));
         String patternStr = d.getString("pattern");
         boolean maskSteep = d.getBoolean("maskSteep");
         boolean maskSurface = d.getBoolean("maskSurface");
@@ -2051,6 +2083,7 @@ public final class ServerSculptEngine {
         SculptHistory.EditBatch batch = newBatch(player, level);
         BlockState air = Blocks.AIR.defaultBlockState();
 
+        var brush = new com.worldsculpt.common.BrushShape(d.getInt("shape"),centerPos.getX(),centerPos.getZ(),radius);
         switch (brushType) {
             case 0 -> { // Sphere
                 SculptPattern pat = SculptPattern.parse(patternStr);
@@ -2058,7 +2091,7 @@ public final class ServerSculptEngine {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dy = -radius; dy <= radius; dy++) {
                         for (int dz = -radius; dz <= radius; dz++) {
-                            if (dx * dx + dy * dy + dz * dz > rSq) continue;
+                            if (brush.mode()==0 ? dx * dx + dy * dy + dz * dz > rSq : !brush.contains(dx,dy,dz)) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
                                 batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
@@ -2073,7 +2106,7 @@ public final class ServerSculptEngine {
                 int h = Math.max(1, radius / 2 + 1);
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        if (dx * dx + dz * dz > rSq) continue;
+                        if (brush.mode()==0 ? dx * dx + dz * dz > rSq : !brush.contains(dx,0,dz)) continue;
                         for (int dy = 0; dy < h; dy++) {
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
@@ -2087,7 +2120,7 @@ public final class ServerSculptEngine {
                 applyGaussianSmooth(batch, level,
                         centerPos.getX() - radius, centerPos.getY() - radius, centerPos.getZ() - radius,
                         centerPos.getX() + radius, centerPos.getY() + radius, centerPos.getZ() + radius,
-                        Math.max(1, strength), maskMode, maskTerrainOnly, centerPos.getX(), centerPos.getZ(), radius);
+                        Math.max(1, strength), maskMode, maskTerrainOnly, centerPos.getX(), centerPos.getZ(), radius,brush);
             }
             case 3, 4 -> { // Raise / Lower
                 boolean raise = (brushType == 3);
@@ -2095,7 +2128,7 @@ public final class ServerSculptEngine {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
                         double distSq = dx * dx + dz * dz;
-                        if (distSq > radius * radius) continue;
+                        if (!brush.contains(dx,0,dz)) continue;
                         double falloff = Math.exp(-distSq / (2.0 * sigma * sigma));
                         int delta = (int) Math.round(falloff * strength * 1.4);
                         if (delta <= 0) continue;
@@ -2126,7 +2159,7 @@ public final class ServerSculptEngine {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dy = -radius; dy <= radius; dy++) {
                         for (int dz = -radius; dz <= radius; dz++) {
-                            if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                            if (!brush.contains(dx,dy,dz)) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) continue;
                             BlockState st = level.getBlockState(p);
@@ -2152,7 +2185,7 @@ public final class ServerSculptEngine {
                 int targetY = centerPos.getY();
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        if (dx * dx + dz * dz > radius * radius) continue;
+                        if (!brush.contains(dx,0,dz)) continue;
                         int wx = centerPos.getX() + dx;
                         int wz = centerPos.getZ() + dz;
                         int topY = findLocalSurfaceY(level, wx, targetY, wz, radius + 12);
@@ -2179,11 +2212,19 @@ public final class ServerSculptEngine {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dy = -radius; dy <= radius; dy++) {
                         for (int dz = -radius; dz <= radius; dz++) {
-                            if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                            if (!brush.contains(dx,dy,dz)) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (level.getBlockState(p).isAir()) continue;
                             if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) continue;
-                            if (isWithinAirDepth(level, p, depth)) targets.add(p);
+                            int overlay=d.getInt("overlay");
+                            if (overlay==0) {
+                                if (isWithinAirDepth(level, p, depth)) targets.add(p);
+                            } else {
+                                var above=level.getBlockState(p.above());
+                                if (level.getBlockState(p).isFaceSturdy(level,p,Direction.UP)
+                                        && (above.isAir() || (overlay==2 && above.canBeReplaced() && above.getFluidState().isEmpty())))
+                                    targets.add(p.above());
+                            }
                         }
                     }
                 }
@@ -2196,7 +2237,7 @@ public final class ServerSculptEngine {
                 int minSlope = Math.max(1, strength);
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        if (dx * dx + dz * dz > radius * radius) continue;
+                        if (!brush.contains(dx,0,dz)) continue;
                         int wx = centerPos.getX() + dx;
                         int wz = centerPos.getZ() + dz;
                         int yC = findLocalSurfaceY(level, wx, centerPos.getY(), wz, radius + 8);
@@ -2229,7 +2270,7 @@ public final class ServerSculptEngine {
                         for (int dz = -radius; dz <= radius; dz++) {
                             double dist = Math.sqrt(dx * dx + dy * dy + dz * dz) / Math.max(1.0, radius);
                             double noise = valueNoise3D((centerPos.getX() + dx) * 0.35, (centerPos.getY() + dy) * 0.35, (centerPos.getZ() + dz) * 0.35, seed);
-                            if (dist + (noise - 0.5) * 0.55 <= 0.88) {
+                            if (brush.mode()==0 ? dist + (noise - 0.5) * 0.55 <= 0.88 : brush.contains(dx,dy,dz)) {
                                 BlockPos p = centerPos.offset(dx, dy, dz);
                                 if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
                                     batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
@@ -2241,42 +2282,50 @@ public final class ServerSculptEngine {
             }
             case 10 -> { // Flood Fill
                 SculptPattern pat = SculptPattern.parse(patternStr);
-                BlockPos start = centerPos.above();
-                if (!level.getBlockState(start).isAir()) start = centerPos;
-                int maxDist = Math.max(8, radius * 3);
-                Queue<BlockPos> q = new ArrayDeque<>();
-                Set<BlockPos> visited = new HashSet<>();
-                q.add(start);
-                visited.add(start);
-                while (!q.isEmpty() && visited.size() < 4096) {
-                    BlockPos cur = q.poll();
-                    if (allowBrushMask(level, cur, maskMode)) batch.setBlock(cur, pat.sample(rnd));
-                    for (Direction dir : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
-                        BlockPos nb = cur.relative(dir);
-                        if (visited.contains(nb)) continue;
-                        if (Math.abs(nb.getX() - start.getX()) > maxDist || Math.abs(nb.getZ() - start.getZ()) > maxDist) continue;
-                        if (level.getBlockState(nb).isAir()) {
-                            visited.add(nb);
-                            q.add(nb);
-                        }
-                    }
-                }
+                int face=d.getInt("face");
+                if (face<0 || face>=6) return;
+                BlockPos start=centerPos.relative(Direction.from3DDataValue(face));
+                int depth=Math.max(1,Math.min(64,d.getInt("depth")));
+                if (player.distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(start))>74*74) return;
+                LargeEditScheduler.enqueueFlood(player,level,batch,start,radius,depth,p -> {
+                    BlockState cur=level.getBlockState(p);
+                    if (cur.hasBlockEntity() || !allowBrushMask(level,p,maskMode)) return false;
+                    if (!cur.getFluidState().isEmpty()) return d.getBoolean("liquids") && cur.is(Blocks.WATER);
+                    return cur.isAir() || cur.canBeReplaced();
+                }, p -> batch.setBlock(p,pat.sample(rnd)));
+                return;
             }
             case 11 -> { // Surface Scatter
                 SculptPattern pat = SculptPattern.parse(patternStr);
-                double chance = Math.min(0.85, 0.08 * strength);
+                double chance = com.worldsculpt.common.BrushShape.density(strength);
+                int spacing=Math.max(0,Math.min(6,d.getInt("spacing")));
+                var candidates=new ArrayList<BlockPos>();
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        if (dx * dx + dz * dz > radius * radius) continue;
+                        if (!brush.contains(dx,0,dz)) continue;
                         if (rnd.nextDouble() > chance) continue;
                         int wx = centerPos.getX() + dx;
                         int wz = centerPos.getZ() + dz;
                         int topY = findLocalSurfaceY(level, wx, centerPos.getY(), wz, radius + 6);
                         if (topY == Integer.MIN_VALUE) continue;
                         BlockPos above = new BlockPos(wx, topY + 1, wz);
-                        if (level.getBlockState(above).isAir() && allowBrushMask(level, above, maskMode)) {
-                            batch.setBlock(above, pat.sample(rnd));
-                        }
+                        if (level.getBlockState(above).isAir()
+                                && allowBrushMaskV2(level,above.below(),maskMode==1?0:maskMode,
+                                    maskSteep,maskSurface,maskTerrainOnly,targetBlock)) candidates.add(above);
+                    }
+                }
+                // Random order prevents the minimum spacing from producing rows.
+                java.util.Collections.shuffle(candidates,rnd);
+                Set<Long> occupied=new HashSet<>();
+                for (var pos:candidates) {
+                    if (occupied.contains(net.minecraft.world.level.ChunkPos.asLong(pos.getX(),pos.getZ()))
+                            || nearPaint(level,pos,pat,spacing)) continue;
+                    var state=pat.sample(rnd);
+                    if (illegalMode==0 && !state.canSurvive(level,pos)) continue;
+                    if (batch.setBlock(pos,state)) {
+                        for (int x=1-spacing;x<spacing;x++) for (int z=1-spacing;z<spacing;z++)
+                            if (x*x+z*z<spacing*spacing)
+                                occupied.add(net.minecraft.world.level.ChunkPos.asLong(pos.getX()+x,pos.getZ()+z));
                     }
                 }
             }
@@ -2285,9 +2334,6 @@ public final class ServerSculptEngine {
 
         String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点"};
         String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
-        if (maskTerrainOnly) {
-            // Also enforce terrain-only guard for brushes that didn't call allowBrushMaskV2 directly (already checked in Smooth)
-        }
         int cleanedOrSettled = applyBrushIllegalPostProcess(level, batch, illegalMode);
         int affected = batch.commit(player, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
         String extra = cleanedOrSettled > 0
@@ -2301,6 +2347,17 @@ public final class ServerSculptEngine {
      * or within a 3D sphere (ideal for underground Lush Caves / Deep Dark without affecting the surface).
      * Fully undoable via SculptHistory and refreshes client chunk biome colors immediately!
      */
+    private static boolean nearPaint(ServerLevel level, BlockPos pos, SculptPattern pattern, int spacing) {
+        if (spacing<=0) return false;
+        var check=new BlockPos.MutableBlockPos();
+        for (int i=1-spacing;i<spacing;i++) for (int j=1-spacing;j<spacing;j++) {
+            if (i*i+j*j>=spacing*spacing) continue;
+            for (int y=-spacing;y<=spacing;y++)
+                if (pattern.contains(level.getBlockState(check.setWithOffset(pos,i,y,j)).getBlock())) return true;
+        }
+        return false;
+    }
+
     private static void handleBiomeBrushApply(ServerPlayer player, ServerLevel level, BlockPos centerPos, CompoundTag d) {
         String biomeId = d.getString("biome");
         if (biomeId == null || biomeId.isEmpty()) biomeId = "minecraft:plains";
@@ -2328,6 +2385,7 @@ public final class ServerSculptEngine {
         int qMaxY = is3D ? QuartPos.fromBlock(Math.min(level.getMaxBuildHeight() - 1, cy + radius))
                 : QuartPos.fromBlock(level.getMaxBuildHeight() - 1);
 
+        var footprint=new com.worldsculpt.common.BrushShape(d.getInt("shape"),cx,cz,radius+2);
         double rEffSq = (radius + 2.0) * (radius + 2.0);
         SculptHistory.EditBatch batch = newBatch(player, level);
         int changed = 0;
@@ -2336,11 +2394,11 @@ public final class ServerSculptEngine {
             for (int qz = qMinZ; qz <= qMaxZ; qz++) {
                 double dz = (QuartPos.toBlock(qz) + 2.0) - cz;
                 double horizSq = dx * dx + dz * dz;
-                if (horizSq > rEffSq) continue;
+                if (footprint.mode()==0 ? horizSq>rEffSq : !footprint.contains((int)dx,0,(int)dz)) continue;
                 for (int qy = qMinY; qy <= qMaxY; qy++) {
                     if (is3D) {
                         double dy = (QuartPos.toBlock(qy) + 2.0) - cy;
-                        if (horizSq + dy * dy > rEffSq) continue;
+                        if (footprint.mode()==0 ? horizSq+dy*dy>rEffSq : !footprint.contains((int)dx,(int)dy,(int)dz)) continue;
                     }
                     if (batch.setBiomeAtQuart(qx, qy, qz, targetBiome)) {
                         changed++;
@@ -2717,13 +2775,13 @@ public final class ServerSculptEngine {
     private static void applyGaussianSmooth(SculptHistory.EditBatch batch, ServerLevel level,
                                             int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                                             int iterations, int maskMode, int circleCx, int circleCz, int circleRadius) {
-        applyGaussianSmooth(batch, level, minX, minY, minZ, maxX, maxY, maxZ, iterations, maskMode, false, circleCx, circleCz, circleRadius);
+        applyGaussianSmooth(batch, level, minX, minY, minZ, maxX, maxY, maxZ, iterations, maskMode, false, circleCx, circleCz, circleRadius,null);
     }
 
     private static void applyGaussianSmooth(SculptHistory.EditBatch batch, ServerLevel level,
                                             int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                                             int iterations, int maskMode, boolean maskTerrainOnly,
-                                            int circleCx, int circleCz, int circleRadius) {
+                                            int circleCx, int circleCz, int circleRadius, com.worldsculpt.common.BrushShape brush) {
         int w = maxX - minX + 1;
         int l = maxZ - minZ + 1;
         if (w <= 0 || l <= 0 || (long) w * l > 200_000L) return;
@@ -2809,7 +2867,7 @@ public final class ServerSculptEngine {
                 int wz = minZ + iz;
                 if (circleRadius > 0) {
                     int dx = wx - circleCx, dz = wz - circleCz;
-                    if (dx * dx + dz * dz > circleRadius * circleRadius) continue;
+                    if (brush!=null ? !brush.contains(dx,0,dz) : dx * dx + dz * dz > circleRadius * circleRadius) continue;
                 }
                 int idx = ix * l + iz;
                 int oldY = origH[idx];

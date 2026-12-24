@@ -32,6 +32,11 @@ public final class SculptPattern {
         this.totalWeight = Math.max(1e-6, sum);
     }
 
+    boolean contains(Block block) {
+        for (Entry e : entries) if (e.state().getBlock() == block) return true;
+        return false;
+    }
+
     public BlockState sample(Random random) {
         if (entries.size() == 1) return entries.get(0).state();
         double r = random.nextDouble() * totalWeight;

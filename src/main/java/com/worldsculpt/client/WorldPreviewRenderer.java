@@ -90,7 +90,7 @@ public final class WorldPreviewRenderer {
                 || state.lightOverlayEnabled
                 || state.biomeOverlayEnabled
                 || state.nearestProjectionTarget != null
-                || (displayActive && (state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
+                || (displayActive && (!state.collisionDisplayIds.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
 
@@ -147,6 +147,11 @@ public final class WorldPreviewRenderer {
 
         // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
         if (displayActive) {
+            var wire = buffers.getBuffer(net.minecraft.client.renderer.RenderType.lines());
+            for (var shape : com.worldsculpt.common.DisplayIndex.of(mc.level).append(List.of(), mc.player.getBoundingBox().inflate(96))) {
+                var b = shape.bounds();
+                if (frustum.isVisible(b)) drawWireBox(poseStack,wire,b.minX,b.minY,b.minZ,b.maxX,b.maxY,b.maxZ,.45f,1f,1f,.65f);
+            }
             renderDisplayEntityVisuals(poseStack, buffers, mc, state, overlayBoxes);
         }
 
@@ -650,7 +655,7 @@ public final class WorldPreviewRenderer {
 
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
 
-        if (state.brushType == ClientState.BRUSH_BIOME) {
+        if (state.brushType == ClientState.BRUSH_BIOME && PaletteStorage.get().shape==0) {
             drawWireBox(ps, lines, center.getX() - 0.01, center.getY() - 0.01, center.getZ() - 0.01,
                     center.getX() + 1.01, center.getY() + 1.01, center.getZ() + 1.01, 0.35f, 1.0f, 0.78f, 0.95f);
             if (state.biomeBrush3D) {
@@ -714,6 +719,26 @@ public final class WorldPreviewRenderer {
         drawWireBox(ps, lines, center.getX() - 0.01, center.getY() - 0.01, center.getZ() - 0.01,
                 center.getX() + 1.01, center.getY() + 1.01, center.getZ() + 1.01, 1f, 1f, 1f, 0.9f);
 
+        var prefs=PaletteStorage.get();
+        if (state.brushType==10) {
+            var start=center.relative(hit.getDirection());
+            drawHorizontalEllipse(ps,lines,start.getX()+.5,start.getY()+1,start.getZ()+.5,r,r,48,cr,cg,cb,.9f);
+            drawHorizontalEllipse(ps,lines,start.getX()+.5,start.getY()+1-prefs.floodDepth,start.getZ()+.5,r,r,48,cr,cg,cb,.4f);
+            return;
+        }
+        if (prefs.shape!=0) {
+            int size=state.brushRadius;
+            var brush=new com.worldsculpt.common.BrushShape(prefs.shape,center.getX(),center.getZ(),size);
+            for(int i=-size;i<=size;i++) for(int j=-size;j<=size;j++) {
+                if (!brush.contains(i,0,j)) continue;
+                double x=cx+i-.5,z=cz+j-.5;
+                if (!brush.contains(i-1,0,j)) drawLine(ps,lines,x,cy,z,x,cy,z+1,cr,cg,cb,.95f);
+                if (!brush.contains(i+1,0,j)) drawLine(ps,lines,x+1,cy,z,x+1,cy,z+1,cr,cg,cb,.95f);
+                if (!brush.contains(i,0,j-1)) drawLine(ps,lines,x,cy,z,x+1,cy,z,cr,cg,cb,.95f);
+                if (!brush.contains(i,0,j+1)) drawLine(ps,lines,x,cy,z+1,x+1,cy,z+1,cr,cg,cb,.95f);
+            }
+            return;
+        }
         if (state.brushType == 1 || state.brushType == 3 || state.brushType == 4 || state.brushType == 6 || state.brushType == 11) {
             drawHorizontalEllipse(ps, lines, cx, cy, cz, r, r, 36, cr, cg, cb, 0.92f);
             drawHorizontalEllipse(ps, lines, cx, cy + 1.0, cz, r * 0.5, r * 0.5, 24, cr, cg, cb, 0.45f);
@@ -724,79 +749,65 @@ public final class WorldPreviewRenderer {
         }
     }
 
-    /**
-     * Renders crisp 3D biome boundary lines along 4x4 QuartPos seams within ±32 blocks of the player (v2.2.0).
-     * Samples only 17x17 = 289 cells per frame for near-zero CPU/GPU overhead and full shader compatibility.
-     */
+    private record Seam(int x,int y,int z,int dx,int dy,int dz) {}
+    private static final List<Seam> seams=new ArrayList<>();
+    private static final java.util.Map<BlockPos,net.minecraft.world.level.biome.Biome> samples=new java.util.HashMap<>();
+    private static BlockPos lastQuart;
+    private static int lastRadius;
+    private static long refreshAt;
+
+    public static void invalidateBiomes() {
+        samples.clear();
+        seams.clear();
+        lastQuart=null;
+    }
+
     private static void renderBiomeBoundaries(PoseStack ps, MultiBufferSource.BufferSource buffers,
                                               Minecraft mc, List<OverlayBox> overlayBoxes) {
-        if (mc.player == null || mc.level == null) return;
-        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
-        int pqx = mc.player.blockPosition().getX() >> 2;
-        int pqz = mc.player.blockPosition().getZ() >> 2;
-        int playerY = mc.player.blockPosition().getY();
-        int minY = mc.level.getMinBuildHeight();
-        int qRadius = 12; // ±48 blocks
-        int size = qRadius * 2 + 2;
-
-        net.minecraft.world.level.biome.Biome[][] grid = new net.minecraft.world.level.biome.Biome[size][size];
-        int[][] surfY = new int[size][size];
-        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-
-        for (int ix = 0; ix < size; ix++) {
-            int wx = ((pqx - qRadius + ix) << 2) + 2;
-            for (int iz = 0; iz < size; iz++) {
-                int wz = ((pqz - qRadius + iz) << 2) + 2;
-                // WORLD_SURFACE is synced to ClientLevel (unlike MOTION_BLOCKING_NO_LEAVES which returns minBuildHeight!)
-                int topY = mc.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, wx, wz);
-                if (topY <= minY + 1) topY = playerY;
-                boolean underground = playerY < topY - 10;
-                int sampleY = underground ? playerY : Math.max(minY, topY - 1);
-                surfY[ix][iz] = underground ? playerY : topY;
-                mpos.set(wx, sampleY, wz);
-                grid[ix][iz] = mc.level.getBiome(mpos).value();
+        var level=mc.level;
+        var center=mc.player.blockPosition();
+        var q=new BlockPos(center.getX()>>2,center.getY()>>2,center.getZ()>>2);
+        int r=Math.max(8,Math.min(24,PaletteStorage.get().biomeRadius/4));
+        long now=level.getGameTime();
+        if (now>=refreshAt) { invalidateBiomes(); refreshAt=now+40; }
+        if (!q.equals(lastQuart) || r!=lastRadius) {
+            lastQuart=q;
+            lastRadius=r;
+            samples.keySet().removeIf(p -> Math.abs(p.getX()-q.getX())>r+1 ||
+                    Math.abs(p.getZ()-q.getZ())>r+1 || Math.abs(p.getY()-q.getY())>5);
+            seams.clear();
+            for (int x=-r;x<=r;x++) for(int z=-r;z<=r;z++) {
+                if (!level.hasChunk((q.getX()+x)>>2,(q.getZ()+z)>>2)) continue;
+                for (int y=-4;y<=4;y++) {
+                    var p=q.offset(x,y,z);
+                    if (level.isOutsideBuildHeight(p.getY()*4)) continue;
+                    samples.computeIfAbsent(p,k->level.getNoiseBiome(k.getX(),k.getY(),k.getZ()).value());
+                }
+            }
+            for(int x=-r;x<r;x++) for(int z=-r;z<r;z++) {
+                int runX=0,runZ=0;
+                for(int y=-4;y<=4;y++) {
+                    var p=q.offset(x,y,z);
+                    var here=samples.get(p);
+                    int a=p.getX()*4,b=p.getY()*4,c=p.getZ()*4;
+                    boolean east=y<4 && here!=null && samples.getOrDefault(p.east(),here)!=here;
+                    boolean south=y<4 && here!=null && samples.getOrDefault(p.south(),here)!=here;
+                    if (east) runX+=4;
+                    else if (runX>0) { seams.add(new Seam(a+4,b-runX,c,0,runX,4)); runX=0; }
+                    if (south) runZ+=4;
+                    else if (runZ>0) { seams.add(new Seam(a,b-runZ,c+4,4,runZ,0)); runZ=0; }
+                    if (y<4 && here!=null && samples.getOrDefault(p.above(),here)!=here)
+                        seams.add(new Seam(a,b+4,c,4,0,4));
+                }
             }
         }
-
-        for (int ix = 0; ix < size - 1; ix++) {
-            int xStart = (pqx - qRadius + ix) << 2;
-            int xEdge = xStart + 4;
-            for (int iz = 0; iz < size - 1; iz++) {
-                int zStart = (pqz - qRadius + iz) << 2;
-                int zEdge = zStart + 4;
-                net.minecraft.world.level.biome.Biome b = grid[ix][iz];
-                if (b == null) continue;
-
-                // East seam (between ix and ix+1, along zStart..zEdge at x = xEdge)
-                net.minecraft.world.level.biome.Biome bEast = grid[ix + 1][iz];
-                if (bEast != null && bEast != b) {
-                    double y0 = Math.max(surfY[ix][iz], surfY[ix + 1][iz]) + 0.08;
-                    double yMid = y0 + 3.0;
-                    double y1 = y0 + 6.0;
-                    drawLine(ps, lines, xEdge, y0, zStart, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.98f);
-                    drawLine(ps, lines, xEdge, yMid, zStart, xEdge, yMid, zEdge, 0.22f, 0.90f, 1.0f, 0.72f);
-                    drawLine(ps, lines, xEdge, y1, zStart, xEdge, y1, zEdge, 0.20f, 0.80f, 1.0f, 0.55f);
-                    drawLine(ps, lines, xEdge, y0, zStart, xEdge, y1, zStart, 0.25f, 1.0f, 0.78f, 0.65f);
-                    drawLine(ps, lines, xEdge, y0, zEdge, xEdge, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
-                    overlayBoxes.add(new OverlayBox(xEdge - 0.02f, (float) y0, zStart, xEdge + 0.02f, (float) y1, zEdge,
-                            0.20f, 0.95f, 0.82f, 0.14f));
-                }
-
-                // South seam (between iz and iz+1, along xStart..xEdge at z = zEdge)
-                net.minecraft.world.level.biome.Biome bSouth = grid[ix][iz + 1];
-                if (bSouth != null && bSouth != b) {
-                    double y0 = Math.max(surfY[ix][iz], surfY[ix][iz + 1]) + 0.08;
-                    double yMid = y0 + 3.0;
-                    double y1 = y0 + 6.0;
-                    drawLine(ps, lines, xStart, y0, zEdge, xEdge, y0, zEdge, 0.25f, 1.0f, 0.78f, 0.98f);
-                    drawLine(ps, lines, xStart, yMid, zEdge, xEdge, yMid, zEdge, 0.22f, 0.90f, 1.0f, 0.72f);
-                    drawLine(ps, lines, xStart, y1, zEdge, xEdge, y1, zEdge, 0.20f, 0.80f, 1.0f, 0.55f);
-                    drawLine(ps, lines, xStart, y0, zEdge, xStart, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
-                    drawLine(ps, lines, xEdge, y0, zEdge, xEdge, y1, zEdge, 0.25f, 1.0f, 0.78f, 0.65f);
-                    overlayBoxes.add(new OverlayBox(xStart, (float) y0, zEdge - 0.02f, xEdge, (float) y1, zEdge + 0.02f,
-                            0.20f, 0.95f, 0.82f, 0.14f));
-                }
-            }
+        var lines=buffers.getBuffer(RenderType.lines());
+        for (var f:seams) {
+            boolean flat=f.dy==0;
+            float red=flat?1f:.16f, green=flat?.74f:1f, blue=flat?.23f:.84f;
+            drawWireBox(ps,lines,f.x,f.y,f.z,f.x+f.dx,f.y+f.dy,f.z+f.dz,red,green,blue,.65f);
+            overlayBoxes.add(new OverlayBox(f.x-.008f,f.y-.008f,f.z-.008f,
+                    f.x+f.dx+.008f,f.y+f.dy+.008f,f.z+f.dz+.008f,red,green,blue,.085f));
         }
     }
 

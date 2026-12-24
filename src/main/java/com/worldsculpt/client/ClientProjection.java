@@ -360,7 +360,7 @@ public final class ClientProjection {
             incomingTransferId = -1;
             try {
                 DecodedData decoded = decodePayload(full.toByteArray());
-                applyDecoded(decoded);
+                applyDecoded(decoded,(transferId & 0x40000000)!=0);
             } catch (Exception e) {
                 ClientState.get().showToast("蓝图投影解压失败: " + e.getMessage(), true);
             }
@@ -440,7 +440,7 @@ public final class ClientProjection {
         }
     }
 
-    private void applyDecoded(DecodedData d) {
+    private void applyDecoded(DecodedData d, boolean repaint) {
         this.name = d.name();
         this.sizeX = d.sizeX();
         this.sizeY = d.sizeY();
@@ -451,11 +451,10 @@ public final class ClientProjection {
         this.totalNonAir = d.nonAirCount();
         this.outerShellMask = null;
         this.active = true;
-        this.visible = true;
+        if (!repaint) this.visible = true;
         this.cachedTransformKey = -1;
         this.focusBlockId = "";
-        this.gridCellX = 0;
-        this.gridCellZ = 0;
+        if (!repaint) { this.gridCellX=0; this.gridCellZ=0; }
         this.layerY = Math.max(0, Math.min(sizeY - 1, layerY));
 
         // Precompute detail classification & registry IDs once per palette entry (O(paletteSize))
@@ -469,6 +468,12 @@ public final class ClientProjection {
         }
 
         ClientState cs = ClientState.get();
+        if (repaint) {
+            rebuildTransformedPalette(); chunkedVbo.clearAll(); markDirty();
+            if (Minecraft.getInstance().screen instanceof com.worldsculpt.client.gui.MaterialListScreen s)
+                s.refreshAfterRepaint();
+            return;
+        }
         if (pendingSharedApply != null && pendingSharedApply.fileName.equals(name)) {
             S2CSharedProjectionPacket sh = pendingSharedApply;
             pendingSharedApply = null;

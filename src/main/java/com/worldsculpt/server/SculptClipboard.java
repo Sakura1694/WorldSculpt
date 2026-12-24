@@ -230,8 +230,61 @@ public final class SculptClipboard {
      * Remaps one missing block ID (or "*" for all missing IDs) to {@code replacement} (or AIR when null).
      * Returns total cells updated.
      */
+    private List<BlockState> priorPalette;
+    private Map<BlockPos, CompoundTag> removedNbt;
+
+    public Map<String,Long> counts() {
+        long[] n=new long[palette.size()];
+        for (int i=0;i<getVolume();i++) n[getRawPaletteIndex(i)]++;
+        Map<String,Long> totals=new java.util.TreeMap<>();
+        for (int i=1;i<n.length;i++) if (n[i]>0 && !palette.get(i).isAir())
+            totals.merge(id(palette.get(i)),n[i],Long::sum);
+        return totals;
+    }
+
+    private static String id(BlockState s) {
+        return net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(s.getBlock()).toString();
+    }
+
+    // Stable palette indices allow simultaneous A->B / B->A swaps and a compact undo.
+    boolean repaint(Map<String,BlockState> mapping) {
+        var next=new ArrayList<>(palette);
+        for (int i=1;i<palette.size();i++) {
+            var old=palette.get(i);
+            var target=mapping.get(id(old));
+            if (target!=null && !target.isAir() && !old.isAir())
+                next.set(i,ServerSculptEngine.copyMatchingProperties(old,target));
+        }
+        if (next.equals(palette)) return false;
+        priorPalette=new ArrayList<>(palette);
+        removedNbt=new HashMap<>();
+        blockEntities.entrySet().removeIf(e->{
+            var p=e.getKey();
+            int i=getRawPaletteIndex(index(p.getX(),p.getY(),p.getZ()));
+            if (next.get(i).getBlock()==palette.get(i).getBlock()) return false;
+            removedNbt.put(p,e.getValue());
+            return true;
+        });
+        replacePalette(next);
+        return true;
+    }
+
+    private void replacePalette(List<BlockState> next) {
+        palette.clear(); palette.addAll(next); paletteLookup.clear();
+        for (int i=0;i<palette.size();i++) paletteLookup.putIfAbsent(palette.get(i),i);
+    }
+
+    boolean undoRepaint() {
+        if (priorPalette==null) return false;
+        replacePalette(priorPalette);
+        blockEntities.putAll(removedNbt);
+        priorPalette=null; removedNbt=null;
+        return true;
+    }
+
     public int remapMissingBlock(String targetMissingId, @Nullable BlockState replacement, @Nullable String replacementSpec) {
         if (missingBlockPositions.isEmpty()) return 0;
+        priorPalette=null; removedNbt=null;
         BlockState targetState = replacement != null ? replacement : Blocks.AIR.defaultBlockState();
         String repStr = (replacement != null && !targetState.isAir() && replacementSpec != null) ? replacementSpec : "";
         int updated = 0;

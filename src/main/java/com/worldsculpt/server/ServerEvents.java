@@ -106,10 +106,31 @@ public final class ServerEvents {
     }
 
     @SubscribeEvent
+    public void join(net.minecraftforge.event.entity.EntityJoinLevelEvent e) {
+        if (!e.getLevel().isClientSide && e.getEntity() instanceof net.minecraft.world.entity.Display d)
+            DisplayCollisionUtil.register(d,DisplayCollisionUtil.snapshot(d));
+    }
+
+    @SubscribeEvent
+    public void leave(net.minecraftforge.event.entity.EntityLeaveLevelEvent e) {
+        if (e.getEntity() instanceof net.minecraft.world.entity.Display d) {
+            var index=com.worldsculpt.common.DisplayIndex.of(e.getLevel());
+            index.link(d.getId(),null,null);
+            index.replace(d.getId(),java.util.List.of());
+        }
+    }
+
+    @SubscribeEvent
+    public void unload(net.minecraftforge.event.level.LevelEvent.Unload e) {
+        if (e.getLevel() instanceof net.minecraft.world.level.Level level)
+            com.worldsculpt.common.DisplayIndex.unload(level);
+    }
+
+    @SubscribeEvent
     public void onStartTracking(net.minecraftforge.event.entity.player.PlayerEvent.StartTracking event) {
         if (!(event.getEntity() instanceof ServerPlayer sp)) return;
-        if (event.getTarget() instanceof net.minecraft.world.entity.Display disp && DisplayCollisionUtil.hasCollision(disp)) {
-            com.worldsculpt.network.SculptNetwork.sendToPlayer(sp, com.worldsculpt.network.S2CDisplayStatePacket.collisionState(disp.getId(), true));
+        if (event.getTarget() instanceof net.minecraft.world.entity.Display disp) {
+            com.worldsculpt.network.SculptNetwork.sendToPlayer(sp, DisplayCollisionUtil.snapshot(disp));
         }
     }
 
@@ -117,12 +138,6 @@ public final class ServerEvents {
     public void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (!(event.player instanceof ServerPlayer sp)) return;
-
-        // Plan B: Dual-side exact sub-block collision for Display Entities (runs for ALL players)
-        com.worldsculpt.common.DisplayCollisionPhysics.resolvePlayerCollision(sp, id -> {
-            net.minecraft.world.entity.Entity e = sp.level().getEntity(id);
-            return e instanceof net.minecraft.world.entity.Display d && DisplayCollisionUtil.hasCollision(d);
-        });
 
         BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
         if (caps == null) return;

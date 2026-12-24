@@ -114,6 +114,7 @@ public final class EntityTemplateCodec {
         double cos = Math.cos(rad), sin = Math.sin(rad);
         float scale = Math.max(0.1f, Math.min(8.0f, uniformScale));
 
+        var groups=new java.util.HashMap<java.util.UUID,java.util.UUID>();
         List<Display> spawned = new ArrayList<>(list.size());
         for (int i = 0; i < list.size(); i++) {
             CompoundTag entry = list.getCompound(i);
@@ -127,6 +128,7 @@ public final class EntityTemplateCodec {
             CompoundTag entityNbt = entry.getCompound("Entity").copy();
             entityNbt.remove("UUID");
 
+            DisplayStudio.remapIds(entityNbt,groups);
             // Scale transformation matrix if uniformScale != 1
             if (Math.abs(scale - 1.0f) > 1e-3f && entityNbt.contains("transformation", Tag.TAG_COMPOUND)) {
                 CompoundTag tr = entityNbt.getCompound("transformation");
