@@ -22,6 +22,8 @@ public final class BuilderCapabilities {
     public boolean forcePlace = false;       // 7. 强制放置
     public boolean replaceMode = false;      // 8. 替换模式
     public boolean bulldozer = false;        // 9. 推土机
+    public boolean bulldozerSameBlockOnly = false; // 推土机仅拆同材质
+    public boolean fluidInteract = false;    // 10. 流体交互（单格破坏/放置水与岩浆）
     public float flightSpeedMult = 1.0f;     // 0.5 .. 4.0
 
     // Symmetry & Array manual building
@@ -29,6 +31,7 @@ public final class BuilderCapabilities {
     // 0=X镜像, 1=Z镜像, 2=XZ四象限, 3=Y镜像(上下倒影), 4=3D旋转对称(N折任意轴), 5=线性阵列
     public int symmetryMode = 0;
     public BlockPos symmetryOrigin = BlockPos.ZERO;
+    public boolean symmetryHalfOffset = false; // false=方块中心(奇数宽), true=方块接缝(偶数宽)
 
     // Mode 4: Arbitrary-axis 3D N-fold rotational symmetry
     public int rotSymCount = 4;              // 2..16 fold
@@ -55,11 +58,14 @@ public final class BuilderCapabilities {
         t.putBoolean("forcePlace", forcePlace);
         t.putBoolean("replaceMode", replaceMode);
         t.putBoolean("bulldozer", bulldozer);
+        t.putBoolean("bdSameOnly", bulldozerSameBlockOnly);
+        t.putBoolean("fluidInt", fluidInteract);
         t.putFloat("flySpd", flightSpeedMult);
 
         t.putBoolean("symOn", symmetryEnabled);
         t.putInt("symMode", symmetryMode);
         t.putLong("symOrig", symmetryOrigin.asLong());
+        t.putBoolean("symHalf", symmetryHalfOffset);
         t.putInt("rotSymCnt", rotSymCount);
         t.putInt("rotSymAxis", rotSymAxisPreset);
         t.putFloat("rotSymPitch", rotSymPitch);
@@ -83,11 +89,14 @@ public final class BuilderCapabilities {
         forcePlace = t.getBoolean("forcePlace");
         replaceMode = t.getBoolean("replaceMode");
         bulldozer = t.getBoolean("bulldozer");
+        bulldozerSameBlockOnly = t.getBoolean("bdSameOnly");
+        fluidInteract = t.getBoolean("fluidInt");
         flightSpeedMult = Math.max(0.5f, Math.min(4.0f, t.contains("flySpd") ? t.getFloat("flySpd") : 1.0f));
 
         symmetryEnabled = t.getBoolean("symOn");
         symmetryMode = Math.max(0, Math.min(5, t.getInt("symMode")));
         symmetryOrigin = BlockPos.of(t.getLong("symOrig"));
+        symmetryHalfOffset = t.getBoolean("symHalf");
         rotSymCount = Math.max(2, Math.min(16, t.contains("rotSymCnt") ? t.getInt("rotSymCnt") : 4));
         rotSymAxisPreset = Math.max(0, Math.min(4, t.contains("rotSymAxis") ? t.getInt("rotSymAxis") : 0));
         rotSymPitch = Math.max(-90.0f, Math.min(90.0f, t.contains("rotSymPitch") ? t.getFloat("rotSymPitch") : 90.0f));
@@ -126,30 +135,37 @@ public final class BuilderCapabilities {
 
     /**
      * Computes all mirrored/rotated/arrayed companion positions for a single placed/broken block.
+     * Supports both odd-width block-center axis (symmetryHalfOffset=false) and even-width seam axis (symmetryHalfOffset=true).
      */
     public List<SymmetryTarget> computeSymmetryTargets(BlockPos placed) {
         List<SymmetryTarget> list = new ArrayList<>();
         if (!symmetryEnabled) return list;
-        int dx = placed.getX() - symmetryOrigin.getX();
-        int dy = placed.getY() - symmetryOrigin.getY();
-        int dz = placed.getZ() - symmetryOrigin.getZ();
+        int ox = symmetryOrigin.getX();
+        int oy = symmetryOrigin.getY();
+        int oz = symmetryOrigin.getZ();
+        int dx = placed.getX() - ox;
+        int dy = placed.getY() - oy;
+        int dz = placed.getZ() - oz;
+        int mx = symmetryHalfOffset ? (2 * ox - 1 - placed.getX()) : (ox - dx);
+        int my = symmetryHalfOffset ? (2 * oy - 1 - placed.getY()) : (oy - dy);
+        int mz = symmetryHalfOffset ? (2 * oz - 1 - placed.getZ()) : (oz - dz);
 
         switch (symmetryMode) {
-            case 0 -> { // Mirror X across origin.x
-                BlockPos mp = new BlockPos(symmetryOrigin.getX() - dx, placed.getY(), placed.getZ());
+            case 0 -> { // Mirror X
+                BlockPos mp = new BlockPos(mx, placed.getY(), placed.getZ());
                 if (!mp.equals(placed)) list.add(new SymmetryTarget(mp, 0, true, false, false));
             }
-            case 1 -> { // Mirror Z across origin.z
-                BlockPos mp = new BlockPos(placed.getX(), placed.getY(), symmetryOrigin.getZ() - dz);
+            case 1 -> { // Mirror Z
+                BlockPos mp = new BlockPos(placed.getX(), placed.getY(), mz);
                 if (!mp.equals(placed)) list.add(new SymmetryTarget(mp, 0, false, true, false));
             }
             case 2 -> { // 4-quadrant X+Z mirror
-                addIfUnique(list, placed, new BlockPos(symmetryOrigin.getX() - dx, placed.getY(), placed.getZ()), 0, true, false, false);
-                addIfUnique(list, placed, new BlockPos(placed.getX(), placed.getY(), symmetryOrigin.getZ() - dz), 0, false, true, false);
-                addIfUnique(list, placed, new BlockPos(symmetryOrigin.getX() - dx, placed.getY(), symmetryOrigin.getZ() - dz), 0, true, true, false);
+                addIfUnique(list, placed, new BlockPos(mx, placed.getY(), placed.getZ()), 0, true, false, false);
+                addIfUnique(list, placed, new BlockPos(placed.getX(), placed.getY(), mz), 0, false, true, false);
+                addIfUnique(list, placed, new BlockPos(mx, placed.getY(), mz), 0, true, true, false);
             }
-            case 3 -> { // Mirror Y across origin.y (vertical reflection)
-                BlockPos mp = new BlockPos(placed.getX(), symmetryOrigin.getY() - dy, placed.getZ());
+            case 3 -> { // Mirror Y (vertical reflection)
+                BlockPos mp = new BlockPos(placed.getX(), my, placed.getZ());
                 if (!mp.equals(placed)) list.add(new SymmetryTarget(mp, 0, false, false, true));
             }
             case 4 -> { // 3D arbitrary-axis N-fold rotational symmetry
@@ -159,13 +175,24 @@ public final class BuilderCapabilities {
                 for (int k = 1; k < n; k++) {
                     double angleRad = (Math.PI * 2.0 * k) / n;
                     Quaternionf q = new Quaternionf().fromAxisAngleRad(axis, (float) angleRad);
-                    Vector3f v = new Vector3f(dx, dy, dz);
-                    q.transform(v);
-                    BlockPos rp = new BlockPos(
-                            symmetryOrigin.getX() + Math.round(v.x),
-                            symmetryOrigin.getY() + Math.round(v.y),
-                            symmetryOrigin.getZ() + Math.round(v.z)
-                    );
+                    BlockPos rp;
+                    if (symmetryHalfOffset) {
+                        Vector3f v = new Vector3f(dx + 0.5f, dy + 0.5f, dz + 0.5f);
+                        q.transform(v);
+                        rp = new BlockPos(
+                                ox + (int) Math.floor(v.x),
+                                oy + (int) Math.floor(v.y),
+                                oz + (int) Math.floor(v.z)
+                        );
+                    } else {
+                        Vector3f v = new Vector3f(dx, dy, dz);
+                        q.transform(v);
+                        rp = new BlockPos(
+                                ox + Math.round(v.x),
+                                oy + Math.round(v.y),
+                                oz + Math.round(v.z)
+                        );
+                    }
                     int rotYSteps = isVerticalY ? Math.floorMod((int) Math.round((angleRad * 2.0) / Math.PI), 4) : 0;
                     addIfUnique(list, placed, rp, rotYSteps, false, false, false);
                 }

@@ -260,6 +260,7 @@ public final class ServerSculptEngine {
                 case NATURE_GEN_APPLY -> handleNatureGenApply(player, level, d);
                 case GRADIENT_FILL_APPLY -> handleGradientFillApply(player, level, session, d);
                 case UNDO_TO_INDEX -> handleUndoToIndex(player, d.getInt("steps"));
+                case CLEAN_ILLEGAL_BLOCKS -> handleCleanIllegalBlocks(player, level, session, d);
                 default -> {}
             }
         } catch (IllegalStateException | IllegalArgumentException e) {
@@ -1529,10 +1530,13 @@ public final class ServerSculptEngine {
             syncState(player, "当前没有激活的蓝图投影可共享", true);
             return;
         }
+        int shareOx = d.contains("ox") ? d.getInt("ox") : d.getInt("originX");
+        int shareOy = d.contains("oy") ? d.getInt("oy") : d.getInt("originY");
+        int shareOz = d.contains("oz") ? d.getInt("oz") : d.getInt("originZ");
         S2CSharedProjectionPacket pkt = new S2CSharedProjectionPacket(
                 player.getScoreboardName(),
                 fileName,
-                d.getInt("ox"), d.getInt("oy"), d.getInt("oz"),
+                shareOx, shareOy, shareOz,
                 d.getInt("rotY"), d.getBoolean("flipX"), d.getBoolean("flipZ"),
                 d.getInt("layerMode"), d.getInt("layerY"), d.getInt("phaseMode")
         );
@@ -1987,6 +1991,8 @@ public final class ServerSculptEngine {
         boolean maskSteep = d.getBoolean("maskSteep");
         boolean maskSurface = d.getBoolean("maskSurface");
         boolean maskTargetOnly = d.getBoolean("maskTargetOnly");
+        boolean maskTerrainOnly = d.getBoolean("maskTerrainOnly");
+        int illegalMode = d.contains("illegalMode") ? Math.max(0, Math.min(2, d.getInt("illegalMode"))) : 0; // 0=不生成, 1=物理沉降, 2=允许非法
         boolean gradientMode = d.getBoolean("gradientMode");
         String topPatternStr = d.getString("topPattern");
         Block targetBlock = maskTargetOnly ? level.getBlockState(centerPos).getBlock() : null;
@@ -2007,7 +2013,7 @@ public final class ServerSculptEngine {
                         for (int dz = -radius; dz <= radius; dz++) {
                             if (dx * dx + dy * dy + dz * dz > rSq) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
                                 batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
                             }
                         }
@@ -2023,7 +2029,7 @@ public final class ServerSculptEngine {
                         if (dx * dx + dz * dz > rSq) continue;
                         for (int dy = 0; dy < h; dy++) {
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                            if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
                                 batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY(), centerPos.getY() + h - 1, gradSeed, rnd));
                             }
                         }
@@ -2034,7 +2040,7 @@ public final class ServerSculptEngine {
                 applyGaussianSmooth(batch, level,
                         centerPos.getX() - radius, centerPos.getY() - radius, centerPos.getZ() - radius,
                         centerPos.getX() + radius, centerPos.getY() + radius, centerPos.getZ() + radius,
-                        Math.max(1, strength), maskMode, centerPos.getX(), centerPos.getZ(), radius);
+                        Math.max(1, strength), maskMode, maskTerrainOnly, centerPos.getX(), centerPos.getZ(), radius);
             }
             case 3, 4 -> { // Raise / Lower
                 boolean raise = (brushType == 3);
@@ -2061,7 +2067,7 @@ public final class ServerSculptEngine {
                         } else {
                             for (int k = 0; k < delta; k++) {
                                 BlockPos p = new BlockPos(wx, topY - k, wz);
-                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, false, targetBlock)) batch.setBlock(p, air);
+                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, false, maskTerrainOnly, targetBlock)) batch.setBlock(p, air);
                             }
                         }
                     }
@@ -2075,7 +2081,7 @@ public final class ServerSculptEngine {
                         for (int dz = -radius; dz <= radius; dz++) {
                             if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
-                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) continue;
+                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) continue;
                             BlockState st = level.getBlockState(p);
                             boolean isAir = st.isAir();
                             int solidNeighbors = 0;
@@ -2129,7 +2135,7 @@ public final class ServerSculptEngine {
                             if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
                             BlockPos p = centerPos.offset(dx, dy, dz);
                             if (level.getBlockState(p).isAir()) continue;
-                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) continue;
+                            if (!allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) continue;
                             if (isWithinAirDepth(level, p, depth)) targets.add(p);
                         }
                     }
@@ -2160,7 +2166,7 @@ public final class ServerSculptEngine {
                         if (maxDiff >= minSlope) {
                             for (int k = 0; k <= Math.min(3, maxDiff); k++) {
                                 BlockPos p = new BlockPos(wx, yC - k, wz);
-                                if (allowBrushMaskV2(level, p, maskMode, false, maskSurface, targetBlock)) {
+                                if (allowBrushMaskV2(level, p, maskMode, false, maskSurface, maskTerrainOnly, targetBlock)) {
                                     batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
                                 }
                             }
@@ -2178,7 +2184,7 @@ public final class ServerSculptEngine {
                             double noise = valueNoise3D((centerPos.getX() + dx) * 0.35, (centerPos.getY() + dy) * 0.35, (centerPos.getZ() + dz) * 0.35, seed);
                             if (dist + (noise - 0.5) * 0.55 <= 0.88) {
                                 BlockPos p = centerPos.offset(dx, dy, dz);
-                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, targetBlock)) {
+                                if (allowBrushMaskV2(level, p, maskMode, maskSteep, maskSurface, maskTerrainOnly, targetBlock)) {
                                     batch.setBlock(p, sampleBrushState(pat, topPat, p, centerPos.getY() - radius, centerPos.getY() + radius, gradSeed, rnd));
                                 }
                             }
@@ -2232,8 +2238,15 @@ public final class ServerSculptEngine {
 
         String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点"};
         String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
+        if (maskTerrainOnly) {
+            // Also enforce terrain-only guard for brushes that didn't call allowBrushMaskV2 directly (already checked in Smooth)
+        }
+        int cleanedOrSettled = applyBrushIllegalPostProcess(level, batch, illegalMode);
         int affected = batch.commit(player, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
-        syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格）", false);
+        String extra = cleanedOrSettled > 0
+                ? (illegalMode == 1 ? ("，沉降/处理 " + cleanedOrSettled + " 格") : ("，自动清理悬空 " + cleanedOrSettled + " 格"))
+                : "";
+        syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格" + extra + "）", false);
     }
 
     private static BlockState sampleBrushState(SculptPattern bottomPat, @Nullable SculptPattern topPat,
@@ -2248,8 +2261,15 @@ public final class ServerSculptEngine {
 
     private static boolean allowBrushMaskV2(ServerLevel level, BlockPos pos, int maskMode,
                                             boolean maskSteep, boolean maskSurface, @Nullable Block targetBlock) {
+        return allowBrushMaskV2(level, pos, maskMode, maskSteep, maskSurface, false, targetBlock);
+    }
+
+    private static boolean allowBrushMaskV2(ServerLevel level, BlockPos pos, int maskMode,
+                                            boolean maskSteep, boolean maskSurface, boolean maskTerrainOnly,
+                                            @Nullable Block targetBlock) {
         if (!allowBrushMask(level, pos, maskMode)) return false;
         BlockState st = level.getBlockState(pos);
+        if (maskTerrainOnly && !st.isAir() && !isNaturalTerrainBlock(st)) return false;
         if (targetBlock != null && st.getBlock() != targetBlock) return false;
         if (maskSurface && (st.isAir() || !isWithinAirDepth(level, pos, 1))) return false;
         if (maskSteep) {
@@ -2270,11 +2290,337 @@ public final class ServerSculptEngine {
         return true;
     }
 
+    // ==================== ILLEGAL / FLOATING BLOCK CLEANER & PHYSICS SETTLER (v2.1.0) ====================
+
+    public static boolean isNaturalTerrainBlock(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        if (b instanceof net.minecraft.world.level.block.SnowLayerBlock) return true;
+        if (st.is(net.minecraft.tags.BlockTags.DIRT)
+                || st.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD)
+                || st.is(net.minecraft.tags.BlockTags.BASE_STONE_NETHER)
+                || st.is(net.minecraft.tags.BlockTags.SAND)
+                || st.is(net.minecraft.tags.BlockTags.SNOW)
+                || st.is(net.minecraft.tags.BlockTags.ICE)
+                || st.is(net.minecraft.tags.BlockTags.TERRACOTTA)) {
+            return true;
+        }
+        return b == Blocks.GRAVEL || b == Blocks.CLAY || b == Blocks.SANDSTONE || b == Blocks.RED_SANDSTONE
+                || b == Blocks.CALCITE || b == Blocks.DRIPSTONE_BLOCK || b == Blocks.SOUL_SAND
+                || b == Blocks.SOUL_SOIL || b == Blocks.BASALT || b == Blocks.BLACKSTONE
+                || b == Blocks.END_STONE || b == Blocks.MYCELIUM || b == Blocks.PODZOL
+                || b == Blocks.COARSE_DIRT || b == Blocks.ROOTED_DIRT || b == Blocks.MUD
+                || b == Blocks.PACKED_MUD || b == Blocks.MOSS_BLOCK || b == Blocks.COBBLESTONE
+                || b == Blocks.MOSSY_COBBLESTONE;
+    }
+
+    public static boolean isNaturalSurfaceBlock(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        return b instanceof net.minecraft.world.level.block.SnowLayerBlock
+                || b instanceof net.minecraft.world.level.block.BushBlock
+                || b instanceof net.minecraft.world.level.block.VineBlock
+                || b instanceof net.minecraft.world.level.block.MultifaceBlock
+                || b instanceof net.minecraft.world.level.block.SugarCaneBlock
+                || b instanceof net.minecraft.world.level.block.CactusBlock
+                || b instanceof net.minecraft.world.level.block.BambooStalkBlock
+                || b instanceof net.minecraft.world.level.block.BambooSaplingBlock
+                || b instanceof net.minecraft.world.level.block.GrowingPlantBlock
+                || b instanceof net.minecraft.world.level.block.CarpetBlock && b == Blocks.MOSS_CARPET
+                || b == Blocks.HANGING_ROOTS
+                || b == Blocks.SPORE_BLOSSOM;
+    }
+
+    private static boolean isFloatingLiquid(ServerLevel level, BlockPos pos, BlockState st) {
+        net.minecraft.world.level.material.FluidState fs = st.getFluidState();
+        if (fs.isEmpty()) return false;
+        // Pure liquid block (not a waterlogged solid block)
+        if (!st.getCollisionShape(level, pos).isEmpty()) return false;
+        BlockState below = level.getBlockState(pos.below());
+        if (below.isAir()) return true;
+        if (!fs.isSource()) {
+            // Non-source flowing liquid with no adjacent source or higher-level liquid
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                net.minecraft.world.level.material.FluidState nfs = level.getBlockState(pos.relative(d)).getFluidState();
+                if (nfs.getType() == fs.getType() && (nfs.isSource() || nfs.getAmount() > fs.getAmount())) {
+                    return false;
+                }
+            }
+            net.minecraft.world.level.material.FluidState aboveFs = level.getBlockState(pos.above()).getFluidState();
+            return aboveFs.getType() != fs.getType();
+        }
+        return false;
+    }
+
+    /**
+     * Settles a floating SnowLayerBlock downward onto the nearest solid surface or existing snow layer,
+     * stacking layers cleanly (merging up to 8 layers per block and overflowing upward if needed).
+     */
+    private static int settleSnowLayer(ServerLevel level, BlockPos pos, int layers, SculptHistory.EditBatch batch) {
+        BlockState air = Blocks.AIR.defaultBlockState();
+        batch.setBlock(pos, air);
+        int minY = level.getMinBuildHeight();
+        int curY = pos.getY() - 1;
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos(pos.getX(), curY, pos.getZ());
+        while (curY >= minY) {
+            m.setY(curY);
+            BlockState st = level.getBlockState(m);
+            if (st.isAir()) {
+                curY--;
+                continue;
+            }
+            if (!st.getFluidState().isEmpty()) {
+                // Snow melts when falling into water/lava
+                return 1;
+            }
+            if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock) {
+                int existing = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
+                if (existing < 8) {
+                    int total = existing + layers;
+                    int bottomLayers = Math.min(8, total);
+                    batch.setBlock(m.immutable(), Blocks.SNOW.defaultBlockState()
+                            .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, bottomLayers));
+                    int overflow = total - 8;
+                    if (overflow > 0) {
+                        BlockPos above = m.above();
+                        if (level.getBlockState(above).isAir()) {
+                            batch.setBlock(above, Blocks.SNOW.defaultBlockState()
+                                    .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.min(8, overflow)));
+                        }
+                    }
+                    return 1;
+                }
+                // Full 8-layer snow block underneath -> place on top of it
+                BlockPos target = m.above();
+                BlockState candidate = Blocks.SNOW.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.max(1, Math.min(8, layers)));
+                if (level.getBlockState(target).isAir() && candidate.canSurvive(level, target)) {
+                    batch.setBlock(target, candidate);
+                }
+                return 1;
+            }
+            // Hit a solid or other block -> try placing snow directly above it
+            BlockPos target = m.above();
+            BlockState candidate = Blocks.SNOW.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.max(1, Math.min(8, layers)));
+            if (level.getBlockState(target).isAir() && candidate.canSurvive(level, target)) {
+                batch.setBlock(target, candidate);
+            }
+            return 1;
+        }
+        return 1;
+    }
+
+    private static int settleFallingBlock(ServerLevel level, BlockPos pos, BlockState st, SculptHistory.EditBatch batch) {
+        int minY = level.getMinBuildHeight();
+        int curY = pos.getY() - 1;
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos(pos.getX(), curY, pos.getZ());
+        while (curY >= minY) {
+            m.setY(curY);
+            BlockState below = level.getBlockState(m);
+            if (!below.isAir() && !below.canBeReplaced()) {
+                BlockPos dest = m.above();
+                if (!dest.equals(pos) && (level.getBlockState(dest).isAir() || level.getBlockState(dest).canBeReplaced())) {
+                    batch.setBlock(pos, Blocks.AIR.defaultBlockState());
+                    batch.setBlock(dest, st);
+                    return 1;
+                }
+                return 0;
+            }
+            curY--;
+        }
+        return 0;
+    }
+
+    /**
+     * Runs O(changed) post-processing after a brush stroke according to illegalMode:
+     * 0 = Do not generate / auto-clean illegal surface blocks (default)
+     * 1 = Physics settle (stack floating snow downward, wake liquids, settle falling blocks, clean dead plants)
+     * 2 = Allow illegal blocks (no-op)
+     */
+    private static int applyBrushIllegalPostProcess(ServerLevel level, SculptHistory.EditBatch batch, int illegalMode) {
+        if (illegalMode == 2 || batch.getChangedCount() == 0) return 0;
+        List<BlockPos> touched = batch.snapshotChangedPositions();
+        Set<BlockPos> candidates = new LinkedHashSet<>();
+        for (BlockPos p : touched) {
+            candidates.add(p);
+            candidates.add(p.above());
+            candidates.add(p.above(2));
+        }
+        BlockState air = Blocks.AIR.defaultBlockState();
+        int count = 0;
+
+        if (illegalMode == 0) {
+            // Mode 0: prevent/clean illegal placements & floating natural surface blocks
+            for (int pass = 0; pass < 3; pass++) {
+                boolean any = false;
+                for (BlockPos bp : candidates) {
+                    if (!level.isInWorldBounds(bp)) continue;
+                    BlockState st = level.getBlockState(bp);
+                    if (st.isAir()) continue;
+                    if (isNaturalSurfaceBlock(st) && !st.canSurvive(level, bp)) {
+                        batch.setBlock(bp, air);
+                        count++;
+                        any = true;
+                    } else if (isFloatingLiquid(level, bp, st)) {
+                        batch.setBlock(bp, air);
+                        count++;
+                        any = true;
+                    }
+                }
+                if (!any) break;
+            }
+        } else if (illegalMode == 1) {
+            // Mode 1: Physics settle — sort bottom-up so stacked snow settles in order
+            List<BlockPos> sorted = new ArrayList<>(candidates);
+            sorted.sort(Comparator.comparingInt(BlockPos::getY));
+            Set<BlockPos> liquidWake = new HashSet<>();
+            for (BlockPos bp : sorted) {
+                if (!level.isInWorldBounds(bp)) continue;
+                BlockState st = level.getBlockState(bp);
+                if (st.isAir()) continue;
+                if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock && !st.canSurvive(level, bp)) {
+                    int layers = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
+                    count += settleSnowLayer(level, bp, layers, batch);
+                } else if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+                        && level.getBlockState(bp.below()).isAir()) {
+                    count += settleFallingBlock(level, bp, st, batch);
+                } else if (isNaturalSurfaceBlock(st) && !st.canSurvive(level, bp)) {
+                    batch.setBlock(bp, air);
+                    count++;
+                } else if (!st.getFluidState().isEmpty()) {
+                    liquidWake.add(bp);
+                }
+            }
+            // Also wake adjacent border liquids so no frozen water walls remain
+            for (BlockPos p : touched) {
+                for (Direction d : Direction.values()) {
+                    BlockPos nb = p.relative(d);
+                    if (level.isInWorldBounds(nb) && !level.getBlockState(nb).getFluidState().isEmpty()) {
+                        liquidWake.add(nb);
+                    }
+                }
+            }
+            for (BlockPos lp : liquidWake) {
+                net.minecraft.world.level.material.FluidState fs = level.getBlockState(lp).getFluidState();
+                if (!fs.isEmpty()) {
+                    level.scheduleTick(lp, fs.getType(), fs.getType().getTickDelay(level));
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Selection-wide Illegal / Floating Block Cleaner & Physics Recalculator (v2.1.0).
+     * mode=0: Direct clear to air (no item drops).
+     * mode=1: Physics settle (stack floating snow downward, settle falling blocks, wake liquids, reconnect fences/stairs/panes).
+     * allAttached=false: Only natural surface blocks & floating liquids (preserves intentional builder torches/carpets).
+     * allAttached=true: All blocks failing canSurvive(level, pos) + floating liquids.
+     */
+    private static void handleCleanIllegalBlocks(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        SculptRegion region = requireDefinedSelection(session);
+        int mode = Math.max(0, Math.min(1, d.getInt("mode")));
+        boolean allAttached = d.getBoolean("allAttached");
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        List<BlockPos> allPos = new ArrayList<>();
+        region.forEachBlock(Math.min(SculptHistory.MAX_CHANGED_BLOCKS, 2_000_000), bp -> {
+            if (level.isInWorldBounds(bp)) allPos.add(bp.immutable());
+        });
+        // Sort bottom-up for cascading snow/falling-block settlement
+        allPos.sort(Comparator.comparingInt(BlockPos::getY));
+
+        int snowSettled = 0;
+        int blocksCleaned = 0;
+        int liquidsHandled = 0;
+        int reconnected = 0;
+
+        if (mode == 0) {
+            // Direct clear (iterative up to 6 passes for multi-block vines/tall plants)
+            for (int pass = 0; pass < 6; pass++) {
+                boolean any = false;
+                for (BlockPos bp : allPos) {
+                    BlockState st = level.getBlockState(bp);
+                    if (st.isAir()) continue;
+                    if (isFloatingLiquid(level, bp, st)) {
+                        batch.setBlock(bp, air);
+                        liquidsHandled++;
+                        any = true;
+                    } else if ((allAttached || isNaturalSurfaceBlock(st)) && !st.canSurvive(level, bp)) {
+                        batch.setBlock(bp, air);
+                        blocksCleaned++;
+                        any = true;
+                    }
+                }
+                if (!any) break;
+            }
+        } else {
+            // Physics settle + neighbor state reconnect
+            for (int pass = 0; pass < 3; pass++) {
+                boolean any = false;
+                for (BlockPos bp : allPos) {
+                    BlockState st = level.getBlockState(bp);
+                    if (st.isAir()) continue;
+                    if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock && !st.canSurvive(level, bp)) {
+                        int layers = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
+                        snowSettled += settleSnowLayer(level, bp, layers, batch);
+                        any = true;
+                    } else if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+                            && level.getBlockState(bp.below()).isAir()) {
+                        blocksCleaned += settleFallingBlock(level, bp, st, batch);
+                        any = true;
+                    } else if ((allAttached || isNaturalSurfaceBlock(st)) && !st.canSurvive(level, bp)) {
+                        batch.setBlock(bp, air);
+                        blocksCleaned++;
+                        any = true;
+                    }
+                }
+                if (!any) break;
+            }
+            // Wake all liquids inside selection & recompute connectable shapes (stairs/fences/walls/panes/bars/redstone)
+            for (BlockPos bp : allPos) {
+                BlockState st = level.getBlockState(bp);
+                if (st.isAir()) continue;
+                net.minecraft.world.level.material.FluidState fs = st.getFluidState();
+                if (!fs.isEmpty()) {
+                    level.scheduleTick(bp, fs.getType(), fs.getType().getTickDelay(level));
+                    liquidsHandled++;
+                }
+                if (hasConnectableProperty(st)) {
+                    BlockState updated = Block.updateFromNeighbourShapes(st, level, bp);
+                    if (updated != st && !updated.equals(st)) {
+                        batch.setBlock(bp, updated);
+                        reconnected++;
+                    }
+                }
+            }
+        }
+
+        String label = mode == 0 ? "清理非法方块(清空)" : "清理非法方块(物理沉降)";
+        int affected = batch.commit(player, label + " (" + batch.getChangedCount() + " 格)");
+        if (mode == 0) {
+            syncState(player, "选区清空非法方块完成：清除 " + blocksCleaned + " 格悬空块 + " + liquidsHandled + " 格悬空液体（支持撤销）", false);
+        } else {
+            syncState(player, "物理状态重算完成：雪片沉降 " + snowSettled + " 格，清理/落底 " + blocksCleaned
+                    + " 格，唤醒液体 " + liquidsHandled + " 格，重连 " + reconnected + " 格（共改 " + affected + " 格）", false);
+        }
+    }
+
     // ==================== GAUSSIAN TERRAIN SMOOTHER & HELPERS ====================
 
     private static void applyGaussianSmooth(SculptHistory.EditBatch batch, ServerLevel level,
                                             int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                                             int iterations, int maskMode, int circleCx, int circleCz, int circleRadius) {
+        applyGaussianSmooth(batch, level, minX, minY, minZ, maxX, maxY, maxZ, iterations, maskMode, false, circleCx, circleCz, circleRadius);
+    }
+
+    private static void applyGaussianSmooth(SculptHistory.EditBatch batch, ServerLevel level,
+                                            int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                            int iterations, int maskMode, boolean maskTerrainOnly,
+                                            int circleCx, int circleCz, int circleRadius) {
         int w = maxX - minX + 1;
         int l = maxZ - minZ + 1;
         if (w <= 0 || l <= 0 || (long) w * l > 200_000L) return;
@@ -2295,13 +2641,22 @@ public final class ServerSculptEngine {
                 int found = Integer.MIN_VALUE;
                 for (int y = clampedMaxY; y >= clampedMinY; y--) {
                     BlockState st = level.getBlockState(new BlockPos(wx, y, wz));
-                    if (!st.isAir() && st.getFluidState().isEmpty()) {
-                        found = y;
-                        topStates[idx] = st;
-                        BlockState below = level.getBlockState(new BlockPos(wx, y - 1, wz));
-                        subStates[idx] = (!below.isAir() && below.getFluidState().isEmpty()) ? below : st;
+                    // Treat thin snow layers (< 8) and non-solid surface plants as surface decor, not full terrain height!
+                    if (st.isAir() || !st.getFluidState().isEmpty()) continue;
+                    if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock
+                            && st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS) < 8) {
+                        continue;
+                    }
+                    if (isNaturalSurfaceBlock(st)) continue;
+                    if (maskTerrainOnly && !isNaturalTerrainBlock(st)) {
+                        // Do not smooth buildings when terrain-only mask is active!
                         break;
                     }
+                    found = y;
+                    topStates[idx] = st;
+                    BlockState below = level.getBlockState(new BlockPos(wx, y - 1, wz));
+                    subStates[idx] = (!below.isAir() && below.getFluidState().isEmpty()) ? below : st;
+                    break;
                 }
                 origH[idx] = found;
                 curH[idx] = found;

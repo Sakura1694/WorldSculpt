@@ -154,6 +154,11 @@ public final class ClientProjection {
     public int chainFillRadius = 8;    // 1 .. 32
     public boolean chainFill3D = true; // true = 26-neighbor 3D; false = same-layer 8-neighbor
 
+    // v2.1.0 Projection Anchor Mode (0..5), Position Lock (for Shift+Scroll nudge), and Real-Surface-First Raytrace
+    public int anchorMode = 0;            // 0=底心, 1=中心, 2=顶心, 3=点1, 4=底角, 5=站位
+    public boolean positionLocked = false; // false=🔓可微调(Shift+滚轮), true=🔒已锁定
+    public boolean snapToRealSurface = true; // true=贴实景优先(自动穿虚影), false=虚影优先
+
     // Pending restore / shared teammate projection
     @Nullable public PaletteStorage.SavedProjectionAnchor pendingRestore = null;
     @Nullable public S2CSharedProjectionPacket sharedIncoming = null;
@@ -255,7 +260,16 @@ public final class ClientProjection {
         a.layerY = layerY;
         a.phaseMode = phaseMode;
         a.renderRadius = renderRadius;
-        PaletteStorage.get().lastProjection = a;
+        a.anchorMode = anchorMode;
+        PaletteStorage.StorageData cfg = PaletteStorage.get();
+        cfg.lastProjection = a;
+        if (cfg.projectionBookmarks == null) cfg.projectionBookmarks = new java.util.LinkedHashMap<>();
+        cfg.projectionBookmarks.remove(name);
+        cfg.projectionBookmarks.put(name, a);
+        while (cfg.projectionBookmarks.size() > 10) {
+            String oldest = cfg.projectionBookmarks.keySet().iterator().next();
+            cfg.projectionBookmarks.remove(oldest);
+        }
         PaletteStorage.save();
     }
 
@@ -472,38 +486,52 @@ public final class ClientProjection {
         } else if (pendingRestore != null && pendingRestore.fileName.equals(name)) {
             PaletteStorage.SavedProjectionAnchor saved = pendingRestore;
             pendingRestore = null;
-            this.originX = saved.originX;
-            this.originY = saved.originY;
-            this.originZ = saved.originZ;
-            this.rotY = Math.floorMod(saved.rotY, 4);
-            this.flipX = saved.flipX;
-            this.flipZ = saved.flipZ;
-            this.layerMode = saved.layerMode;
-            this.layerY = Math.max(0, Math.min(sizeY - 1, saved.layerY));
-            this.phaseMode = saved.phaseMode;
-            this.renderRadius = saved.renderRadius;
-            this.positioningMode = false;
-            cs.showToast("已自动恢复上次投影「" + name + "」（" + originX + "," + originY + "," + originZ + "）", false);
+            applySavedAnchor(saved);
+            cs.showToast("已恢复投影书签「" + name + "」（" + originX + "," + originY + "," + originZ + "）", false);
         } else {
-            this.rotY = Math.floorMod(cs.pasteRotY, 4);
-            this.flipX = cs.pasteFlipX;
-            this.flipZ = cs.pasteFlipZ;
-            Minecraft mc = Minecraft.getInstance();
-            if (cs.pasteLocked && cs.lockedPasteTarget != null) {
-                setOriginFromTargetCenter(cs.lockedPasteTarget.offset(cs.pasteOffset));
-                this.positioningMode = false;
-                cs.showToast("蓝图投影「" + name + "」已锁定在目标位置（" + sizeX + "×" + sizeY + "×" + sizeZ + "）", false);
-            } else if (mc.player != null) {
-                BlockHitResult hit = ClientState.raytraceBlock(48.0);
-                BlockPos anchor = hit != null ? hit.getBlockPos().above() : mc.player.blockPosition();
-                setOriginFromTargetCenter(anchor);
-                this.positioningMode = true;
-                cs.showToast("蓝图投影「" + name + "」就绪：移动准星选址，右键锚定（←/→旋转，Shift+滚轮调高）", false);
+            PaletteStorage.SavedProjectionAnchor bm = PaletteStorage.get().projectionBookmarks != null
+                    ? PaletteStorage.get().projectionBookmarks.get(name) : null;
+            if (bm != null && !cs.pasteLocked) {
+                applySavedAnchor(bm);
+                cs.showToast("已自动回到「" + name + "」上次锚点（" + originX + "," + originY + "," + originZ + "，点「重定位」可改位置）", false);
+            } else {
+                this.rotY = Math.floorMod(cs.pasteRotY, 4);
+                this.flipX = cs.pasteFlipX;
+                this.flipZ = cs.pasteFlipZ;
+                this.anchorMode = Math.floorMod(cs.pasteAnchorMode, 6);
+                Minecraft mc = Minecraft.getInstance();
+                if (cs.pasteLocked && cs.lockedPasteTarget != null) {
+                    setOriginFromTargetCenter(cs.lockedPasteTarget.offset(cs.pasteOffset));
+                    this.positioningMode = false;
+                    cs.showToast("蓝图投影「" + name + "」已锁定在目标位置（" + sizeX + "×" + sizeY + "×" + sizeZ + "）", false);
+                } else if (mc.player != null) {
+                    BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                    BlockPos anchor = (this.anchorMode == 5 || hit == null)
+                            ? mc.player.blockPosition() : hit.getBlockPos().above();
+                    setOriginFromTargetCenter(anchor);
+                    this.positioningMode = true;
+                    cs.showToast("蓝图投影「" + name + "」就绪：移动准星选址，右键锚定（←/→旋转，Shift+滚轮沿视角推拉）", false);
+                }
             }
         }
         rebuildTransformedPalette();
         chunkedVbo.clearAll();
         if (!positioningMode) saveAnchorToConfig();
+    }
+
+    private void applySavedAnchor(PaletteStorage.SavedProjectionAnchor saved) {
+        this.originX = saved.originX;
+        this.originY = saved.originY;
+        this.originZ = saved.originZ;
+        this.rotY = Math.floorMod(saved.rotY, 4);
+        this.flipX = saved.flipX;
+        this.flipZ = saved.flipZ;
+        this.layerMode = saved.layerMode;
+        this.layerY = Math.max(0, Math.min(sizeY - 1, saved.layerY));
+        this.phaseMode = saved.phaseMode;
+        this.renderRadius = saved.renderRadius;
+        this.anchorMode = Math.floorMod(saved.anchorMode, 6);
+        this.positioningMode = false;
     }
 
     private static boolean classifyDetailBlock(BlockState st) {
@@ -635,12 +663,45 @@ public final class ClientProjection {
         return blocksShort != null ? (blocksShort[idx] & 0xFFFF) : 0;
     }
 
+    public BlockPos computeAnchorTransformedOffset() {
+        int lx, ly, lz;
+        switch (Math.floorMod(anchorMode, 6)) {
+            case 1 -> { lx = sizeX / 2; ly = sizeY / 2; lz = sizeZ / 2; } // 中心
+            case 2 -> { lx = sizeX / 2; ly = Math.max(0, sizeY - 1); lz = sizeZ / 2; } // 顶心
+            case 3, 4 -> { lx = 0; ly = 0; lz = 0; } // 点1 / 底角
+            default -> { lx = sizeX / 2; ly = 0; lz = sizeZ / 2; } // 0=底心, 5=站位
+        }
+        BlockPos off = TransformUtil.apply(lx, ly, lz, rotY, flipX, flipZ);
+        if (Math.floorMod(anchorMode, 6) == 4) {
+            // Bottom-min corner in transformed space
+            BlockPos c0 = TransformUtil.apply(0, 0, 0, rotY, flipX, flipZ);
+            BlockPos c1 = TransformUtil.apply(Math.max(0, sizeX - 1), 0, Math.max(0, sizeZ - 1), rotY, flipX, flipZ);
+            return new BlockPos(Math.min(c0.getX(), c1.getX()), 0, Math.min(c0.getZ(), c1.getZ()));
+        }
+        return off;
+    }
+
     public void setOriginFromTargetCenter(BlockPos targetPos) {
-        BlockPos tCenter = TransformUtil.apply(sizeX / 2, 0, sizeZ / 2, rotY, flipX, flipZ);
-        this.originX = targetPos.getX() - tCenter.getX();
-        this.originY = targetPos.getY() - tCenter.getY();
-        this.originZ = targetPos.getZ() - tCenter.getZ();
+        BlockPos tOff = computeAnchorTransformedOffset();
+        this.originX = targetPos.getX() - tOff.getX();
+        this.originY = targetPos.getY() - tOff.getY();
+        this.originZ = targetPos.getZ() - tOff.getZ();
         markDirty();
+    }
+
+    public void setOriginExact(int x, int y, int z) {
+        if (this.originX == x && this.originY == y && this.originZ == z) return;
+        this.originX = x;
+        this.originY = y;
+        this.originZ = z;
+        markDirty();
+        saveAnchorToConfig();
+    }
+
+    public void setOriginToPlayerFeet(BlockPos feetPos) {
+        setOriginFromTargetCenter(feetPos);
+        this.positioningMode = false;
+        saveAnchorToConfig();
     }
 
     public void moveOrigin(int dx, int dy, int dz) {
@@ -1003,11 +1064,14 @@ public final class ClientProjection {
 
         if (positioningMode) {
             BlockHitResult hit = ClientState.raytraceBlock(48.0);
-            BlockPos aim = hit != null ? hit.getBlockPos().above() : mc.player.blockPosition();
-            BlockPos tCenter = TransformUtil.apply(sizeX / 2, 0, sizeZ / 2, rotY, flipX, flipZ);
-            int nx = aim.getX() - tCenter.getX();
-            int ny = aim.getY() - tCenter.getY() + ClientState.get().pasteOffset.getY();
-            int nz = aim.getZ() - tCenter.getZ();
+            BlockPos aim = (anchorMode == 5 || hit == null)
+                    ? mc.player.blockPosition()
+                    : hit.getBlockPos().above();
+            BlockPos off = ClientState.get().pasteOffset;
+            BlockPos tOff = computeAnchorTransformedOffset();
+            int nx = aim.getX() - tOff.getX() + off.getX();
+            int ny = aim.getY() - tOff.getY() + off.getY();
+            int nz = aim.getZ() - tOff.getZ() + off.getZ();
             if (nx != originX || ny != originY || nz != originZ) {
                 originX = nx;
                 originY = ny;
@@ -1029,6 +1093,36 @@ public final class ClientProjection {
     @Nullable
     private HoverInfo raytraceProjection(Minecraft mc, double reach) {
         if (mc.player == null || mc.level == null) return null;
+
+        // v2.1.0 Snap-to-Real-Surface mode: pass through front floating ghosts to target the exact real block face
+        // the player is aiming at (prevents multi-layer front ghosts from blocking back-wall placement!)
+        if (snapToRealSurface) {
+            BlockHitResult realHit = ClientState.raytraceBlock(reach);
+            if (realHit != null) {
+                BlockPos hitPos = realHit.getBlockPos();
+                BlockState hitActual = mc.level.getBlockState(hitPos);
+                // 1) Check if the aimed real block itself is wrong/misoriented in the projection
+                BlockState hitExpected = getExpectedStateFiltered(hitPos.getX(), hitPos.getY(), hitPos.getZ());
+                if (hitExpected != null && !hitExpected.isAir() && !hitActual.equals(hitExpected)) {
+                    int st = (hitActual.getBlock() == hitExpected.getBlock()) ? STATUS_WRONG_STATE : STATUS_WRONG_BLOCK;
+                    return new HoverInfo(hitPos.immutable(), hitExpected, hitActual, st);
+                }
+                // 2) Check the adjacent placement cell directly touching the aimed real face!
+                BlockPos adj = hitPos.relative(realHit.getDirection());
+                BlockState adjExpected = getExpectedStateFiltered(adj.getX(), adj.getY(), adj.getZ());
+                if (adjExpected != null && !adjExpected.isAir()) {
+                    BlockState adjActual = mc.level.getBlockState(adj);
+                    if (adjActual.isAir() || adjActual.canBeReplaced()) {
+                        return new HoverInfo(adj.immutable(), adjExpected, adjActual, STATUS_MISSING);
+                    } else if (!adjActual.equals(adjExpected)) {
+                        int st = (adjActual.getBlock() == adjExpected.getBlock()) ? STATUS_WRONG_STATE : STATUS_WRONG_BLOCK;
+                        return new HoverInfo(adj.immutable(), adjExpected, adjActual, st);
+                    }
+                }
+            }
+        }
+
+        // Fallback (or ghost-first mode): march along look ray to hit nearest missing/wrong projection block
         Vec3 eye = mc.player.getEyePosition(1.0f);
         Vec3 look = mc.player.getViewVector(1.0f);
 

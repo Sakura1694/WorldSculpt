@@ -267,8 +267,16 @@ public final class ClientState {
     public boolean toastIsError = false;
     public long toastExpireMs = 0L;
 
+    // v2.1.0 Primary Placement Preview, Brush Illegal-Block Mode, Terrain Mask & Selection Illegal Cleaner
+    public boolean placePreviewEnabled = false;
+    public int brushIllegalMode = 0;           // 0=不生成(默认), 1=物理沉降, 2=允许非法
+    public boolean brushMaskTerrainOnly = false;
+    public int cleanIllegalMode = 0;           // 0=直接清空, 1=物理沉降与重连
+    public boolean cleanIllegalAllAttached = false; // false=仅自然地表与液体, true=全部非法方块
+
     private ClientState() {
         activePattern.add(new PaletteStorage.WeightedBlock("minecraft:stone_bricks", 100));
+        this.placePreviewEnabled = PaletteStorage.get().placePreviewEnabled;
     }
 
     public static ClientState get() {
@@ -602,6 +610,37 @@ public final class ClientState {
         Vec3 end = eye.add(look.scale(maxDist));
         BlockHitResult hit = mc.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player));
         return hit.getType() == HitResult.Type.BLOCK ? hit : null;
+    }
+
+    public static BlockHitResult raytraceBlockWithFluids(double maxDist) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null) return null;
+        Vec3 eye = mc.player.getEyePosition(1.0f);
+        Vec3 look = mc.player.getViewVector(1.0f);
+        Vec3 end = eye.add(look.scale(maxDist));
+        BlockHitResult hit = mc.level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.ANY, mc.player));
+        return hit.getType() == HitResult.Type.BLOCK ? hit : null;
+    }
+
+    /**
+     * Resolves the real directional BlockState a held BlockItem would place given player view + BlockHitResult
+     * (stairs facing/half, slab top/bottom, log axis, trapdoor, etc.).
+     */
+    @Nullable
+    public static net.minecraft.world.level.block.state.BlockState resolvePlacementState(
+            Minecraft mc, net.minecraft.world.item.ItemStack held, BlockHitResult hit) {
+        if (mc == null || mc.player == null || held == null || held.isEmpty()
+                || !(held.getItem() instanceof net.minecraft.world.item.BlockItem bi)) {
+            return null;
+        }
+        try {
+            net.minecraft.world.item.context.BlockPlaceContext ctx =
+                    new net.minecraft.world.item.context.BlockPlaceContext(
+                            mc.player, net.minecraft.world.InteractionHand.MAIN_HAND, held, hit);
+            net.minecraft.world.level.block.state.BlockState placed = bi.getBlock().getStateForPlacement(ctx);
+            if (placed != null) return placed;
+        } catch (Throwable ignored) {}
+        return bi.getBlock().defaultBlockState();
     }
 
     /**

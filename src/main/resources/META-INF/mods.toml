@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="worldsculpt"
-version="2.0.1"
+version="2.1.0"
 displayName="WorldSculpt (塑界工坊)"
 displayTest="IGNORE_ALL_VERSION"
 description='''

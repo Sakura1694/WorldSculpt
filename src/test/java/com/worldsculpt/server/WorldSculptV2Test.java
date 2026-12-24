@@ -14,10 +14,13 @@ import java.util.List;
  */
 public final class WorldSculptV2Test {
     public static void main(String[] args) {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
         testHumanizePocketPagesErrors();
         testSplineGeneration();
         testNatureGeneration();
-        System.out.println("ALL WorldSculpt v2.0.0 UNIT TESTS PASSED (3/3)!");
+        testSeamSymmetryAndClassifiers();
+        System.out.println("ALL WorldSculpt v2.1.0 UNIT TESTS PASSED (4/4)!");
     }
 
     private static void testHumanizePocketPagesErrors() {
@@ -71,6 +74,49 @@ public final class WorldSculptV2Test {
             System.out.println("[PASS] NatureGenUtil type=" + type + ": total=" + a.size()
                     + " (trunk=" + trunks + ", leaves=" + leaves + ")");
         }
+    }
+
+    private static void testSeamSymmetryAndClassifiers() {
+        com.worldsculpt.common.BuilderCapabilities caps = new com.worldsculpt.common.BuilderCapabilities();
+        caps.symmetryEnabled = true;
+        caps.symmetryOrigin = new BlockPos(0, 64, 0);
+        caps.symmetryHalfOffset = true;
+
+        // X-mirror across seam x=0: block at (0, 64, 0) mirrors to (-1, 64, 0)
+        caps.symmetryMode = 0;
+        List<com.worldsculpt.common.BuilderCapabilities.SymmetryTarget> xMir = caps.computeSymmetryTargets(new BlockPos(0, 64, 0));
+        assertTrue(xMir.size() == 1 && xMir.get(0).pos().equals(new BlockPos(-1, 64, 0)),
+                "Even-width X seam mirror expected (-1,64,0), got " + xMir);
+
+        // 4-fold Y rotation around seam (0,64,0): block at (0,64,0) produces 3 companions forming 2x2 square
+        caps.symmetryMode = 4;
+        caps.rotSymCount = 4;
+        caps.rotSymAxisPreset = 0;
+        List<com.worldsculpt.common.BuilderCapabilities.SymmetryTarget> rot4 = caps.computeSymmetryTargets(new BlockPos(0, 64, 0));
+        assertTrue(rot4.size() == 3, "Even-width 4-fold seam rotation expected 3 companions, got " + rot4);
+        assertTrue(rot4.stream().anyMatch(t -> t.pos().equals(new BlockPos(-1, 64, 0)))
+                && rot4.stream().anyMatch(t -> t.pos().equals(new BlockPos(-1, 64, -1)))
+                && rot4.stream().anyMatch(t -> t.pos().equals(new BlockPos(0, 64, -1))),
+                "Even-width 4-fold seam rotation positions mismatch: " + rot4);
+
+        // NBT roundtrip of new v2.1.0 capability flags
+        caps.fluidInteract = true;
+        caps.bulldozerSameBlockOnly = true;
+        com.worldsculpt.common.BuilderCapabilities copy = new com.worldsculpt.common.BuilderCapabilities();
+        copy.readFromTag(caps.toTag());
+        assertTrue(copy.symmetryHalfOffset && copy.fluidInteract && copy.bulldozerSameBlockOnly,
+                "BuilderCapabilities v2.1.0 NBT roundtrip failed");
+
+        // Natural surface vs building block classification
+        assertTrue(ServerSculptEngine.isNaturalSurfaceBlock(net.minecraft.world.level.block.Blocks.SNOW.defaultBlockState()),
+                "SnowLayerBlock must be natural surface");
+        assertTrue(!ServerSculptEngine.isNaturalSurfaceBlock(net.minecraft.world.level.block.Blocks.TORCH.defaultBlockState()),
+                "Torch must NOT be natural surface (preserved by default)");
+        assertTrue(ServerSculptEngine.isNaturalTerrainBlock(net.minecraft.world.level.block.Blocks.SNOW.defaultBlockState())
+                && ServerSculptEngine.isNaturalTerrainBlock(net.minecraft.world.level.block.Blocks.GRAVEL.defaultBlockState())
+                && !ServerSculptEngine.isNaturalTerrainBlock(net.minecraft.world.level.block.Blocks.OAK_PLANKS.defaultBlockState()),
+                "Terrain block classifier mismatch");
+        System.out.println("[PASS] v2.1.0 Seam Symmetry (X-mirror + 4-fold 2x2) & Terrain/Surface Classifiers");
     }
 
     private static void assertTrue(boolean cond, String msg) {

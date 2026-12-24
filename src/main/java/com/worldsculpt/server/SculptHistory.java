@@ -625,6 +625,14 @@ public final class SculptHistory {
             return count;
         }
 
+        public List<BlockPos> snapshotChangedPositions() {
+            List<BlockPos> out = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                out.add(BlockPos.of(posArr[i]));
+            }
+            return out;
+        }
+
         public void addEntityChange(EntityChange ec) {
             if (ec != null) entityChanges.add(ec);
         }

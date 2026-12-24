@@ -84,6 +84,8 @@ public final class WorldPreviewRenderer {
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
+                || state.placePreviewEnabled
+                || state.caps.fluidInteract
                 || state.lightOverlayEnabled
                 || (displayActive && (state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
@@ -126,9 +128,13 @@ public final class WorldPreviewRenderer {
             renderBrushPreview(poseStack, buffers, state, overlayBoxes);
         }
 
-        // 5. Symmetry Building 3D visual plane / arbitrary axis guide + live placement preview
+        // 5. Symmetry Building 3D visual plane / arbitrary axis guide + unified live placement / fluid preview
         if (state.caps.symmetryEnabled) {
             renderSymmetryGuide(poseStack, buffers, mc, state, overlayBoxes);
+        }
+        if (state.toolMode == ClientState.ToolMode.NORMAL
+                && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract)) {
+            renderNormalBuildPreviews(poseStack, buffers, mc, state, overlayBoxes);
         }
 
         // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
@@ -662,11 +668,16 @@ public final class WorldPreviewRenderer {
     private static void renderSymmetryGuide(PoseStack ps, MultiBufferSource.BufferSource buffers,
                                             Minecraft mc, ClientState state, List<OverlayBox> overlayBoxes) {
         BlockPos o = state.caps.symmetryOrigin;
-        double ox = o.getX() + 0.5, oy = o.getY() + 0.5, oz = o.getZ() + 0.5;
+        double halfShift = state.caps.symmetryHalfOffset ? 0.0 : 0.5;
+        double ox = o.getX() + halfShift, oy = o.getY() + halfShift, oz = o.getZ() + halfShift;
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
         float span = 12.0f;
 
-        drawAnchorCube(ps, lines, o);
+        if (state.caps.symmetryHalfOffset) {
+            drawWireBox(ps, lines, ox - 0.18, oy - 0.18, oz - 0.18, ox + 0.18, oy + 0.18, oz + 0.18, 1.0f, 0.88f, 0.22f, 0.95f);
+        } else {
+            drawAnchorCube(ps, lines, o);
+        }
         int mode = state.caps.symmetryMode;
 
         if (mode == 0 || mode == 2) {
@@ -728,38 +739,86 @@ public final class WorldPreviewRenderer {
                 drawWireBox(ps, lines, tx - 0.5, ty - 0.5, tz - 0.5, tx + 0.5, ty + 0.5, tz + 0.5, 0.4f, 1.0f, 0.6f, 0.85f);
             }
         }
+    }
 
-        // Real-time Symmetry Block Placement Preview when aiming in NORMAL mode!
-        if (state.toolMode == ClientState.ToolMode.NORMAL && mc.player != null) {
-            double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
-            BlockHitResult hit = ClientState.raytraceBlock(reach);
-            if (hit != null) {
-                ItemStack held = mc.player.getMainHandItem();
-                boolean holdingBlock = !held.isEmpty() && held.getItem() instanceof BlockItem;
-                BlockPos basePos = (holdingBlock && !state.caps.replaceMode)
-                        ? hit.getBlockPos().relative(hit.getDirection())
-                        : hit.getBlockPos();
-                List<BuilderCapabilities.SymmetryTarget> targets = state.caps.computeSymmetryTargets(basePos);
-                if (!targets.isEmpty()) {
-                    BlockState heldState = holdingBlock ? ((BlockItem) held.getItem()).getBlock().defaultBlockState() : null;
-                    BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
-                    VertexConsumer texVc = heldState != null ? buffers.getBuffer(Sheets.translucentCullBlockSheet()) : null;
-                    RandomSource rand = RandomSource.create(42L);
-                    if (heldState != null) RenderSystem.enableBlend();
+    /**
+     * Unified v2.1.0 Normal-mode preview:
+     * 1. Fluid Interact highlight box when aiming at water/lava.
+     * 2. Real directional BlockState via getStateForPlacement (stairs/slabs/logs/trapdoors match actual placement!).
+     * 3. Supports normal aim, ReplaceMode, Fluid Interact, AND Angel Place in empty air (even on the very first block!).
+     * 4. Renders primary block ghost (warm gold wireframe) when placePreviewEnabled is ON + all symmetry copies (cyan wireframe).
+     */
+    private static void renderNormalBuildPreviews(PoseStack ps, MultiBufferSource.BufferSource buffers,
+                                                  Minecraft mc, ClientState state, List<OverlayBox> overlayBoxes) {
+        if (mc.player == null || mc.level == null) return;
+        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
+        double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
 
-                    for (BuilderCapabilities.SymmetryTarget t : targets) {
-                        BlockPos tp = t.pos();
-                        drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
-                                tp.getX() + 1.004, tp.getY() + 1.004, tp.getZ() + 1.004,
-                                holdingBlock ? 0.35f : 1.0f, holdingBlock ? 0.96f : 0.45f, holdingBlock ? 1.0f : 0.35f, 0.90f);
-                        if (heldState != null && texVc != null) {
-                            BlockState symSt = TransformUtil.transformBlockState(heldState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
-                            renderSingleGhostBlock(ps, texVc, dispatcher, mc, symSt, tp, rand, 0.50f);
-                        } else {
-                            overlayBoxes.add(new OverlayBox(tp.getX(), tp.getY(), tp.getZ(),
-                                    tp.getX() + 1, tp.getY() + 1, tp.getZ() + 1, 1.0f, 0.40f, 0.35f, 0.18f));
-                        }
-                    }
+        BlockHitResult fluidHit = state.caps.fluidInteract ? ClientState.raytraceBlockWithFluids(reach) : null;
+        boolean aimedFluid = fluidHit != null && !mc.level.getBlockState(fluidHit.getBlockPos()).getFluidState().isEmpty();
+        if (aimedFluid) {
+            BlockPos fp = fluidHit.getBlockPos();
+            drawWireBox(ps, lines, fp.getX() - 0.005, fp.getY() - 0.005, fp.getZ() - 0.005,
+                    fp.getX() + 1.005, fp.getY() + 1.005, fp.getZ() + 1.005,
+                    0.22f, 0.76f, 1.0f, 0.95f);
+            overlayBoxes.add(new OverlayBox(fp.getX(), fp.getY(), fp.getZ(),
+                    fp.getX() + 1, fp.getY() + 1, fp.getZ() + 1, 0.15f, 0.65f, 1.0f, 0.18f));
+        }
+
+        if (!state.caps.symmetryEnabled && !state.placePreviewEnabled) return;
+
+        ItemStack held = mc.player.getMainHandItem();
+        boolean holdingBlock = !held.isEmpty() && held.getItem() instanceof BlockItem;
+        BlockHitResult solidHit = ClientState.raytraceBlock(reach);
+
+        BlockPos basePos = null;
+        BlockHitResult placeHit = null;
+        if (solidHit != null && !aimedFluid) {
+            basePos = (holdingBlock && !state.caps.replaceMode)
+                    ? solidHit.getBlockPos().relative(solidHit.getDirection())
+                    : solidHit.getBlockPos();
+            placeHit = solidHit;
+        } else if (aimedFluid) {
+            basePos = fluidHit.getBlockPos();
+            placeHit = fluidHit;
+        } else if (state.caps.angelPlacement && holdingBlock) {
+            Vec3 air = mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(4.0));
+            basePos = BlockPos.containing(air);
+            Direction face = Direction.orderedByNearest(mc.player)[0].getOpposite();
+            placeHit = new BlockHitResult(Vec3.atCenterOf(basePos), face, basePos.relative(face.getOpposite()), false);
+        }
+
+        if (basePos == null) return;
+
+        BlockState heldState = (holdingBlock && placeHit != null)
+                ? ClientState.resolvePlacementState(mc, held, placeHit) : null;
+        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
+        VertexConsumer texVc = heldState != null ? buffers.getBuffer(Sheets.translucentCullBlockSheet()) : null;
+        RandomSource rand = RandomSource.create(42L);
+        if (heldState != null) RenderSystem.enableBlend();
+
+        // Primary block placement preview (opt-in toggle, warm gold wireframe)
+        if (state.placePreviewEnabled && holdingBlock && heldState != null && texVc != null) {
+            drawWireBox(ps, lines, basePos.getX() - 0.005, basePos.getY() - 0.005, basePos.getZ() - 0.005,
+                    basePos.getX() + 1.005, basePos.getY() + 1.005, basePos.getZ() + 1.005,
+                    1.0f, 0.86f, 0.28f, 0.92f);
+            renderSingleGhostBlock(ps, texVc, dispatcher, mc, heldState, basePos, rand, 0.55f);
+        }
+
+        // Symmetry companion previews (real directional state transformed per symmetry target!)
+        if (state.caps.symmetryEnabled) {
+            List<BuilderCapabilities.SymmetryTarget> targets = state.caps.computeSymmetryTargets(basePos);
+            for (BuilderCapabilities.SymmetryTarget t : targets) {
+                BlockPos tp = t.pos();
+                drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
+                        tp.getX() + 1.004, tp.getY() + 1.004, tp.getZ() + 1.004,
+                        holdingBlock ? 0.35f : 1.0f, holdingBlock ? 0.96f : 0.45f, holdingBlock ? 1.0f : 0.35f, 0.90f);
+                if (heldState != null && texVc != null) {
+                    BlockState symSt = TransformUtil.transformBlockState(heldState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
+                    renderSingleGhostBlock(ps, texVc, dispatcher, mc, symSt, tp, rand, 0.50f);
+                } else {
+                    overlayBoxes.add(new OverlayBox(tp.getX(), tp.getY(), tp.getZ(),
+                            tp.getX() + 1, tp.getY() + 1, tp.getZ() + 1, 1.0f, 0.40f, 0.35f, 0.18f));
                 }
             }
         }

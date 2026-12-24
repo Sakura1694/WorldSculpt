@@ -122,6 +122,27 @@ public class WorldSculptScreen extends Screen {
         box.setHint(Component.literal(clipped));
     }
 
+    private String confirmLargeOpKey = "";
+    private long confirmLargeOpUntilMs = 0L;
+
+    /**
+     * Guards huge selection edits (> 500,000 blocks) with a lightweight 3-second double-click confirmation.
+     * Small operations (< 500k blocks) execute immediately with zero interruption.
+     */
+    private boolean checkLargeOpConfirm(String opKey, String label, ClientState state) {
+        if (!state.hasSelection || state.selVolume <= 500_000L) return true;
+        long now = System.currentTimeMillis();
+        if (opKey.equals(confirmLargeOpKey) && now <= confirmLargeOpUntilMs) {
+            confirmLargeOpKey = "";
+            confirmLargeOpUntilMs = 0L;
+            return true;
+        }
+        confirmLargeOpKey = opKey;
+        confirmLargeOpUntilMs = now + 3000L;
+        state.showToast("⚠ 选区较大（" + state.selVolume + " 格），请在 3 秒内再次点击「" + label + "」确认执行", true);
+        return false;
+    }
+
     public WorldSculptScreen() {
         super(Component.literal("塑界工坊 WorldSculpt"));
         this.activeTab = Math.max(0, Math.min(6, ClientState.get().lastTab));
@@ -314,47 +335,60 @@ public class WorldSculptScreen extends Screen {
     private void buildLeftCapabilityRail(ClientState s) {
         int rx = left + 4;
         int ry = top + 28;
+        int step = 21;
         String noclipK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_NOCLIP);
         String repK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_REPLACE);
         String attrK = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
 
-        addRailToggle(rx, ry + 0 * 25, "穿块", s.caps.noClip,
+        addRailToggle(rx, ry, "穿块", s.caps.noClip,
                 "穿块飞行 (No Clip): 创造飞行时直接穿过方块" + (noclipK.isEmpty() ? "" : " [" + noclipK + "]"), () -> {
             s.caps.noClip = !s.caps.noClip; s.pushCapabilitiesToServer(s.caps.noClip ? "开启穿块飞行" : "关闭穿块飞行");
         });
-        addRailToggle(rx, ry + 1 * 25, "凌空", s.caps.angelPlacement,
+        addRailToggle(rx, ry + step, "凌空", s.caps.angelPlacement,
                 "凌空放置 (Angel): 准星对空气也能在半空放置方块", () -> {
             s.caps.angelPlacement = !s.caps.angelPlacement; s.pushCapabilitiesToServer(s.caps.angelPlacement ? "开启凌空放置" : "关闭凌空放置");
         });
-        addRailToggle(rx, ry + 2 * 25, "速放", s.caps.fastPlace,
+        addRailToggle(rx, ry + 2 * step, "速放", s.caps.fastPlace,
                 "快速放置 (Fast Place): 取消右键连放冷却", () -> {
             s.caps.fastPlace = !s.caps.fastPlace; s.pushCapabilitiesToServer(s.caps.fastPlace ? "开启快速放置" : "关闭快速放置");
         });
-        addRailToggle(rx, ry + 3 * 25, "长手", s.caps.infiniteReach,
+        addRailToggle(rx, ry + 3 * step, "长手", s.caps.infiniteReach,
                 "无限手长 (Infinite Reach): 远距离放置与破坏 (" + s.caps.reachDistance + "格)", () -> {
             s.caps.infiniteReach = !s.caps.infiniteReach; s.pushCapabilitiesToServer(s.caps.infiniteReach ? "开启无限手长" : "关闭无限手长");
         });
-        addRailToggle(rx, ry + 4 * 25, "微调", s.caps.tinker,
+        addRailToggle(rx, ry + 4 * step, "微调", s.caps.tinker,
                 "方块微调 (Tinker): 右键直接循环方块朝向/半砖/连接属性", () -> {
             s.caps.tinker = !s.caps.tinker; s.pushCapabilitiesToServer(s.caps.tinker ? "开启方块微调" : "关闭方块微调");
         });
-        addRailToggle(rx, ry + 5 * 25, "禁更", s.caps.noUpdates,
+        addRailToggle(rx, ry + 5 * step, "禁更", s.caps.noUpdates,
                 "禁止更新 (No Updates): 放置/破坏不触发水、沙子、红石与栅栏联动", () -> {
             s.caps.noUpdates = !s.caps.noUpdates; s.pushCapabilitiesToServer(s.caps.noUpdates ? "开启禁止方块更新" : "关闭禁止方块更新");
         });
-        addRailToggle(rx, ry + 6 * 25, "强放", s.caps.forcePlace,
+        addRailToggle(rx, ry + 6 * step, "强放", s.caps.forcePlace,
                 "强制放置 (Force Place): 无视依附限制强行放置方块", () -> {
             s.caps.forcePlace = !s.caps.forcePlace; s.pushCapabilitiesToServer(s.caps.forcePlace ? "开启强制放置" : "关闭强制放置");
         });
-        addRailToggle(rx, ry + 7 * 25, "替换", s.caps.replaceMode,
+        addRailToggle(rx, ry + 7 * step, "替换", s.caps.replaceMode,
                 "替换模式 (Replace Mode): 右键方块直接替换材质并继承朝向" + (repK.isEmpty() ? "" : " [" + repK + "]"), () -> {
             s.caps.replaceMode = !s.caps.replaceMode; s.pushCapabilitiesToServer(s.caps.replaceMode ? "开启替换模式" : "关闭替换模式");
         });
-        addRailToggle(rx, ry + 8 * 25, "推土", s.caps.bulldozer,
-                "推土机 (Bulldozer): 按住左键蓄力后高速连拆前方方块", () -> {
+        addRailToggle(rx, ry + 8 * step, "推土", s.caps.bulldozer,
+                "推土机 (Bulldozer): 按住左键蓄力后高速连拆前方方块（可在建造页开启仅拆同材）", () -> {
             s.caps.bulldozer = !s.caps.bulldozer; s.pushCapabilitiesToServer(s.caps.bulldozer ? "开启推土机" : "关闭推土机");
         });
-        addRailToggle(rx, ry + 9 * 25 + 3, "属性", false,
+        addRailToggle(rx, ry + 9 * step, "流体", s.caps.fluidInteract,
+                "流体交互（默认关闭）: 开启后左键直接敲碎单格水/岩浆（支持对称与撤销），右键可直接贴水面放块", () -> {
+            s.caps.fluidInteract = !s.caps.fluidInteract;
+            s.pushCapabilitiesToServer(s.caps.fluidInteract ? "开启流体交互（左键破坏单格水/岩浆）" : "关闭流体交互");
+        });
+        addRailToggle(rx, ry + 10 * step, "预览", s.placePreviewEnabled,
+                "主位放置预览（默认关闭）: 开启后常规/凌空/替换模式均实时预览主手落位方块的真实朝向", () -> {
+            s.placePreviewEnabled = !s.placePreviewEnabled;
+            PaletteStorage.get().placePreviewEnabled = s.placePreviewEnabled;
+            PaletteStorage.save();
+            s.showToast(s.placePreviewEnabled ? "已开启主位放置方块预览（暖金线框）" : "已关闭主位放置方块预览", false);
+        });
+        addRailToggle(rx, ry + 11 * step + 1, "属性", false,
                 "编辑方块属性（支持单格或选区批量修改）" + (attrK.isEmpty() ? "" : " [" + attrK + "]"), () -> {
             BlockHitResult hit = ClientState.raytraceBlock(32.0);
             if (hit != null || s.hasSelection) {
@@ -371,8 +405,8 @@ public class WorldSculptScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal(txt), b -> {
             onClick.run();
             rebuildWidgetsForTab();
-        }).bounds(x, y, 30, 22).build());
-        railButtons.add(new RailButtonInfo(x, y, 30, 22, tooltip));
+        }).bounds(x, y, 30, 19).build());
+        railButtons.add(new RailButtonInfo(x, y, 30, 19, tooltip));
     }
 
     // ==================== TAB 0: MULTI-SHAPE SELECTION & REGION OPS ====================
@@ -480,43 +514,45 @@ public class WorldSculptScreen extends Screen {
 
         // Fill | Clear | Walls | Hollow Faces
         addRenderableWidget(Button.builder(Component.literal("§a填充"), b -> {
+            if (!checkLargeOpConfirm("FILL", "填充", state)) return;
             SculptNetwork.sendToServer(C2SActionPacket.withPattern(C2SActionPacket.ActionType.FILL, state.buildPatternString()));
             onClose();
-        }).bounds(lx, rowY, 58, 18).build());
+        }).bounds(lx, rowY, 58, 17).build());
         addRenderableWidget(Button.builder(Component.literal("§c清空"), b -> {
+            if (!checkLargeOpConfirm("CLEAR", "清空", state)) return;
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.CLEAR));
             onClose();
-        }).bounds(lx + 61, rowY, 58, 18).build());
+        }).bounds(lx + 61, rowY, 58, 17).build());
         addRenderableWidget(Button.builder(Component.literal("四面墙"), b -> {
             SculptNetwork.sendToServer(C2SActionPacket.withPattern(C2SActionPacket.ActionType.WALLS, state.buildPatternString()));
             onClose();
-        }).bounds(lx + 122, rowY, 58, 18).build());
+        }).bounds(lx + 122, rowY, 58, 17).build());
         addRenderableWidget(Button.builder(Component.literal("空心壳"), b -> {
             SculptNetwork.sendToServer(C2SActionPacket.withPattern(C2SActionPacket.ActionType.FACES, state.buildPatternString()));
             onClose();
-        }).bounds(lx + 183, rowY, 57, 18).build());
+        }).bounds(lx + 183, rowY, 57, 17).build());
 
         // Frame | Regen | Smooth with customizable iteration count input!
-        rowY += 21;
+        rowY += 19;
         addRenderableWidget(Button.builder(Component.literal("§b棱边框架"), b -> {
             SculptNetwork.sendToServer(C2SActionPacket.withPattern(C2SActionPacket.ActionType.FRAME, state.buildPatternString()));
             onClose();
-        }).bounds(lx, rowY, 64, 18).build());
+        }).bounds(lx, rowY, 64, 17).build());
         addRenderableWidget(Button.builder(Component.literal("§e重生成(Regen)"), b -> {
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REGEN));
             onClose();
-        }).bounds(lx + 67, rowY, 86, 18).build());
-        addCompactNumberBox(lx + 156, rowY + 1, 28, 16, state.smoothIterations, 1, 20, v -> state.smoothIterations = v);
+        }).bounds(lx + 67, rowY, 86, 17).build());
+        addCompactNumberBox(lx + 156, rowY, 28, 16, state.smoothIterations, 1, 20, v -> state.smoothIterations = v);
         addRenderableWidget(Button.builder(Component.literal("次平滑"), b -> {
             CompoundTag t = new CompoundTag(); t.putInt("iter", state.smoothIterations);
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SMOOTH, t));
             onClose();
-        }).bounds(lx + 186, rowY, 54, 18).build());
+        }).bounds(lx + 186, rowY, 54, 17).build());
 
-        // Stack: Direct numeric EditBox + 3D Preview Stack (removed -/+ and removed 立即堆叠 per user request!)
-        rowY += 21;
-        addRenderableWidget(Button.builder(Component.literal("§7堆叠次数:"), b -> {}).bounds(lx, rowY, 56, 17).build()).active = false;
-        addCompactNumberBox(lx + 58, rowY + 1, 38, 16, state.stackCount, 1, 64, v -> {
+        // Stack: Direct numeric EditBox + 3D Preview Stack
+        rowY += 19;
+        addRenderableWidget(Button.builder(Component.literal("§7堆叠次数:"), b -> {}).bounds(lx, rowY, 56, 16).build()).active = false;
+        addCompactNumberBox(lx + 58, rowY, 38, 16, state.stackCount, 1, 64, v -> {
             state.stackCount = v;
             state.markLiveDirty();
         });
@@ -526,20 +562,20 @@ public class WorldSculptScreen extends Screen {
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_SEL_SNAPSHOT));
             state.showToast("进入堆叠 3D 预览（右键确认 / Shift+滚轮改次数）", false);
             onClose();
-        }).bounds(lx + 100, rowY, 140, 18).build());
+        }).bounds(lx + 100, rowY, 140, 17).build());
 
         // Searchable Biome Picker + Apply Biome + Batch Edit Block Attributes
-        rowY += 21;
+        rowY += 19;
         String biomeLabel = getBiomeDisplayName(state.selectedBiome);
         String shortBiome = font.plainSubstrByWidth(biomeLabel, 78);
         addRenderableWidget(Button.builder(Component.literal("群系:" + shortBiome), b ->
                 Minecraft.getInstance().setScreen(new BiomePickerScreen(this)))
-                .bounds(lx, rowY, 114, 18).build());
+                .bounds(lx, rowY, 114, 17).build());
         addRenderableWidget(Button.builder(Component.literal("设群系"), b -> {
             CompoundTag t = new CompoundTag(); t.putString("biome", state.selectedBiome);
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.SET_BIOME, t));
             onClose();
-        }).bounds(lx + 117, rowY, 50, 18).build());
+        }).bounds(lx + 117, rowY, 50, 17).build());
         addRenderableWidget(Button.builder(Component.literal("§b批量改属性"), b -> {
             if (!state.hasSelection) {
                 state.showToast("请先框选区域再批量改属性", true);
@@ -547,10 +583,35 @@ public class WorldSculptScreen extends Screen {
             }
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
             Minecraft.getInstance().setScreen(new BlockAttributeScreen(null, true));
-        }).bounds(lx + 170, rowY, 70, 18).build());
+        }).bounds(lx + 170, rowY, 70, 17).build());
+
+        // v2.1.0 Selection Illegal / Floating Block Cleaner (Direct Clear vs Physics Settle & Reconnect)
+        rowY += 19;
+        addTipBtn(lx, rowY, 82, 16, "§e清理非法方块",
+                "对选区执行悬空积雪/草花/静止液体清理或物理沉降（支持一键撤销）", b -> {
+            if (!state.hasSelection) {
+                state.showToast("请先框选区域再清理非法方块", true);
+                return;
+            }
+            CompoundTag t = new CompoundTag();
+            t.putInt("mode", state.cleanIllegalMode);
+            t.putBoolean("allAttached", state.cleanIllegalAllAttached);
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.CLEAN_ILLEGAL_BLOCKS, t));
+            onClose();
+        });
+        addTipBtn(lx + 84, rowY, 82, 16, state.cleanIllegalMode == 0 ? "§f方式:清空" : "§b方式:物理沉降",
+                "切换清理方式：\n• 清空：悬空块与悬空液体直接变空气\n• 物理沉降：悬空积雪落底叠层、液体唤醒流动、沙砾落底并重连围栏/楼梯/玻璃板", b -> {
+            state.cleanIllegalMode = (state.cleanIllegalMode + 1) % 2;
+            rebuildWidgetsForTab();
+        });
+        addTipBtn(lx + 168, rowY, 72, 16, state.cleanIllegalAllAttached ? "§6范围:全部" : "§a范围:自然",
+                "切换作用范围：\n• 自然（默认）：仅处理积雪、草花、藤蔓与液体，保护人工装饰\n• 全部：包含火把、地毯、铁轨、告示牌等所有非法附着块", b -> {
+            state.cleanIllegalAllAttached = !state.cleanIllegalAllAttached;
+            rebuildWidgetsForTab();
+        });
 
         // 6-direction Expand / Contract / Shift (persisted adjustMode + direct step input!)
-        rowY += 22;
+        rowY += 19;
         String[] modeLabels = {"扩张", "收缩", "平移"};
         for (int i = 0; i < 3; i++) {
             final int m = i;
@@ -641,6 +702,7 @@ public class WorldSculptScreen extends Screen {
             t.putString("from", fromMask);
             t.putString("to", state.buildPatternString());
             t.putBoolean("preserveStates", state.replacePreserveStates);
+            if (!checkLargeOpConfirm("REPLACE", "执行替换", state)) return;
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REPLACE, t));
             onClose();
         }).bounds(lx, ly + 204, 240, 20).build());
@@ -774,40 +836,46 @@ public class WorldSculptScreen extends Screen {
         } else {
             // Sub-tab 1: Blueprint Projection 2.0 (Chunked GPU VBO, 4 Phases, 3 Zones, Same-Material Chain Fill, Stock & Share)
             int py = ly + 21;
-            // Row 1: Core actions
-            addTipBtn(lx, py, 50, 16, "§a投影当前",
-                    "将剪贴板当前蓝图设为持久 3D 投影（支持超大建筑零卡顿完整显示）", b -> {
+            // Row 1: Core actions + Position Lock toggle
+            addTipBtn(lx, py, 45, 16, "§a投影",
+                    "将剪贴板当前蓝图设为持久 3D 投影（自动回到该蓝图上次书签锚点，支持超大建筑零卡顿完整显示）", b -> {
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REQUEST_PROJECTION));
                 onClose();
             });
-            addTipBtn(lx + 52, py, 44, 16, proj.positioningMode ? "§e定位中" : "§e重定位",
-                    "重新移动投影在世界中的锚定位置（关闭面板后右键锁定并自动记住位置）", b -> {
-                if (!proj.active) { state.showToast("请先点「投影当前」或在蓝图库点「投」", true); return; }
+            addTipBtn(lx + 47, py, 38, 16, proj.positioningMode ? "§e定位中" : "§e重定",
+                    "重新移动投影在世界中的锚定位置（关闭面板后右键锁定并自动保存书签）", b -> {
+                if (!proj.active) { state.showToast("请先点「投影」或在蓝图库点「投」", true); return; }
                 proj.positioningMode = !proj.positioningMode;
                 proj.visible = true;
                 proj.markDirty();
                 if (proj.positioningMode) {
-                    state.showToast("移动准星选择投影位置，右键锚定（←/→旋转，Shift+滚轮调高）", false);
+                    state.showToast("移动准星选择投影位置，右键锚定（←/→旋转，Shift+滚轮沿视角推拉）", false);
                     onClose();
                 } else {
                     proj.saveAnchorToConfig();
                     rebuildWidgetsForTab();
                 }
             });
-            addTipBtn(lx + 98, py, 34, 16, proj.visible ? "§b显✓" : "§7隐藏",
+            addTipBtn(lx + 87, py, 29, 16, proj.visible ? "§b显✓" : "§7隐",
                     "临时显示或隐藏蓝图投影（不清除位置与进度）", b -> {
                 proj.visible = !proj.visible; proj.markDirty(); rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 134, py, 36, 16, "§e材料",
-                    "打开材料清单：查看缺料统计、PocketPages 全分页背包库存，\n并可一键「聚焦」单一材质高亮显示！", b -> {
+            addTipBtn(lx + 118, py, 31, 16, "§e材料",
+                    "打开材料清单：查看缺料统计、PocketPages 全分页可用/锁定库存，并可一键聚焦单一材质！", b -> {
                 if (!proj.active) { state.showToast("请先开启一个蓝图投影", true); return; }
                 Minecraft.getInstance().setScreen(new MaterialListScreen(this));
             });
             String loanLbl = proj.loanTotalDebt > 0 ? ("§6贷" + proj.loanTotalDebt) : "§6贷款";
-            addTipBtn(lx + 172, py, 38, 16, loanLbl,
+            addTipBtn(lx + 151, py, 34, 16, loanLbl,
                     "查看蓝图投影贷款欠款明细、一键还款（兼容 PocketPages 全分页背包）及 OP 额度设置", b ->
                     Minecraft.getInstance().setScreen(new LoanLedgerScreen(this)));
-            addTipBtn(lx + 212, py, 28, 16, "§c清",
+            addTipBtn(lx + 187, py, 29, 16, proj.positionLocked ? "§c🔒锁" : "§a🔓调",
+                    "投影位置锁：\n• 🔓可微调：定完位后可用 Shift+滚轮 沿当前面朝 6 方向推拉 1 格\n• 🔒已锁定：施工时锁死位置，蹲着滚轮切快捷栏绝不误挪！", b -> {
+                proj.positionLocked = !proj.positionLocked;
+                state.showToast(proj.positionLocked ? "已锁定投影位置（防误碰）" : "已解锁投影微调（Shift+滚轮沿视角推拉 1 格）", false);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 218, py, 22, 16, "§c清",
                     "彻底关闭并清除当前世界中的蓝图投影", b -> {
                 proj.resetAll();
                 state.showToast("已清除蓝图投影", false);
@@ -938,14 +1006,14 @@ public class WorldSculptScreen extends Screen {
                 proj.showExtraBlocks = !proj.showExtraBlocks; proj.markDirty(); rebuildWidgetsForTab();
             });
 
-            // Row 5: Position & Rotation / Mirror
+            // Row 5: Position (Click=1, Shift+Click=10) & Rotation / Mirror
             int r5y = py + 77;
-            addTipBtn(lx, r5y, 22, 16, "X-", "投影向西 (-X) 移动 1 格", b -> { proj.moveOrigin(-1, 0, 0); rebuildWidgetsForTab(); });
-            addTipBtn(lx + 23, r5y, 22, 16, "X+", "投影向东 (+X) 移动 1 格", b -> { proj.moveOrigin(1, 0, 0); rebuildWidgetsForTab(); });
-            addTipBtn(lx + 47, r5y, 22, 16, "Y-", "投影向下 (-Y) 移动 1 格", b -> { proj.moveOrigin(0, -1, 0); rebuildWidgetsForTab(); });
-            addTipBtn(lx + 70, r5y, 22, 16, "Y+", "投影向上 (+Y) 移动 1 格", b -> { proj.moveOrigin(0, 1, 0); rebuildWidgetsForTab(); });
-            addTipBtn(lx + 94, r5y, 22, 16, "Z-", "投影向北 (-Z) 移动 1 格", b -> { proj.moveOrigin(0, 0, -1); rebuildWidgetsForTab(); });
-            addTipBtn(lx + 117, r5y, 22, 16, "Z+", "投影向南 (+Z) 移动 1 格", b -> { proj.moveOrigin(0, 0, 1); rebuildWidgetsForTab(); });
+            addTipBtn(lx, r5y, 22, 16, "X-", "投影向西 (-X) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(Screen.hasShiftDown() ? -10 : -1, 0, 0); rebuildWidgetsForTab(); });
+            addTipBtn(lx + 23, r5y, 22, 16, "X+", "投影向东 (+X) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(Screen.hasShiftDown() ? 10 : 1, 0, 0); rebuildWidgetsForTab(); });
+            addTipBtn(lx + 47, r5y, 22, 16, "Y-", "投影向下 (-Y) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(0, Screen.hasShiftDown() ? -10 : -1, 0); rebuildWidgetsForTab(); });
+            addTipBtn(lx + 70, r5y, 22, 16, "Y+", "投影向上 (+Y) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(0, Screen.hasShiftDown() ? 10 : 1, 0); rebuildWidgetsForTab(); });
+            addTipBtn(lx + 94, r5y, 22, 16, "Z-", "投影向北 (-Z) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(0, 0, Screen.hasShiftDown() ? -10 : -1); rebuildWidgetsForTab(); });
+            addTipBtn(lx + 117, r5y, 22, 16, "Z+", "投影向南 (+Z) 移动 1 格（按住 Shift 点击移动 10 格）", b -> { proj.moveOrigin(0, 0, Screen.hasShiftDown() ? 10 : 1); rebuildWidgetsForTab(); });
             addTipBtn(lx + 142, r5y, 36, 16, "转" + (proj.rotY * 90) + "°", "顺时针旋转投影 90°", b -> { proj.rotateCW(); rebuildWidgetsForTab(); });
             addTipBtn(lx + 180, r5y, 29, 16, proj.flipX ? "§bX镜" : "X镜", "沿 X 轴镜像翻转投影", b -> { proj.toggleFlipX(); rebuildWidgetsForTab(); });
             addTipBtn(lx + 211, r5y, 29, 16, proj.flipZ ? "§bZ镜" : "Z镜", "沿 Z 轴镜像翻转投影", b -> { proj.toggleFlipZ(); rebuildWidgetsForTab(); });
@@ -978,13 +1046,13 @@ public class WorldSculptScreen extends Screen {
                 onClose();
             });
             addTipBtn(lx + 148, r6y, 46, 16, "§e共享队友",
-                    "将当前投影的名称、精确坐标、旋转与镜像广播给同维度的在线队友，\n队友一键接收即可完全对齐一起合建！", b -> {
+                    "将当前投影的名称、精确坐标、旋转与镜像推送给同队伍队友（未组队时仅限周围 64 格）！", b -> {
                 if (!proj.active) { state.showToast("请先开启并锚定一个蓝图投影", true); return; }
                 CompoundTag t = new CompoundTag();
                 t.putString("file", proj.name);
-                t.putInt("originX", proj.originX);
-                t.putInt("originY", proj.originY);
-                t.putInt("originZ", proj.originZ);
+                t.putInt("ox", proj.originX);
+                t.putInt("oy", proj.originY);
+                t.putInt("oz", proj.originZ);
                 t.putInt("rotY", proj.rotY);
                 t.putBoolean("flipX", proj.flipX);
                 t.putBoolean("flipZ", proj.flipZ);
@@ -1001,8 +1069,41 @@ public class WorldSculptScreen extends Screen {
                 });
             } else {
                 addTipBtn(lx + 196, r6y, 44, 16, "§7待接收",
-                        "当有同维度队友点击「共享队友」时，这里会亮起绿色一键接收按钮", b -> {}).active = false;
+                        "当有队友点击「共享队友」时，这里会亮起绿色一键接收按钮", b -> {}).active = false;
             }
+
+            // Row 7 (v2.1.0): Exact Origin (X, Y, Z) inputs + Drop-to-Feet + 6-Mode Anchor + Snap-to-Real-Surface
+            int r7y = py + 115;
+            addCompactNumberBox(lx, r7y, 42, 16, proj.originX, -30000000, 30000000, v -> {
+                if (proj.active) proj.setOriginExact(v, proj.originY, proj.originZ);
+            });
+            addCompactNumberBox(lx + 43, r7y, 34, 16, proj.originY, -2048, 2048, v -> {
+                if (proj.active) proj.setOriginExact(proj.originX, v, proj.originZ);
+            });
+            addCompactNumberBox(lx + 78, r7y, 42, 16, proj.originZ, -30000000, 30000000, v -> {
+                if (proj.active) proj.setOriginExact(proj.originX, proj.originY, v);
+            });
+            addTipBtn(lx + 121, r7y, 38, 16, "§b落脚下",
+                    "一键将当前投影锚点直接移到你当前站立的脚下坐标并自动保存书签", b -> {
+                Minecraft mc = Minecraft.getInstance();
+                if (!proj.active || mc.player == null) { state.showToast("请先开启一个蓝图投影", true); return; }
+                proj.setOriginToPlayerFeet(mc.player.blockPosition());
+                state.showToast("已将投影锚点对齐到脚下 (" + proj.originX + "," + proj.originY + "," + proj.originZ + ")", false);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 160, r7y, 44, 16, "§e" + ClientState.getAnchorLabel(proj.anchorMode),
+                    "切换蓝图投影定位锚点（与普通蓝图相同的 6 种：底心 / 中心 / 顶心 / 点1 / 底角 / 站位）", b -> {
+                proj.anchorMode = (proj.anchorMode + 1) % 6;
+                proj.saveAnchorToConfig();
+                state.showToast("投影锚点已切换为: " + ClientState.getAnchorLabel(proj.anchorMode), false);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 205, r7y, 35, 16, proj.snapToRealSurface ? "§a贴实" : "§7虚影",
+                    "多层投影选点策略：\n• 贴实（默认）：自动穿透前方悬空虚影，优先选中紧贴准星所指真实方块面的投影格！\n• 虚影：由近到远命中第一个悬空虚影格", b -> {
+                proj.snapToRealSurface = !proj.snapToRealSurface;
+                state.showToast(proj.snapToRealSurface ? "已切换：贴实景优先（自动穿透前方虚影）" : "已切换：虚影优先（由近到远）", false);
+                rebuildWidgetsForTab();
+            });
         }
     }
 
@@ -1476,29 +1577,42 @@ public class WorldSculptScreen extends Screen {
         });
 
         if (bSub == 1) {
-            int my = ly + 22;
-            // Smart Brush Masks 2.0
-            addTipBtn(lx, my, 78, 17, state.brushMaskSteep ? "§a陡坡>45°✓" : "陡坡遮罩",
+            int my = ly + 21;
+            // Smart Brush Masks 2.0 + Terrain-Only Mask + Illegal-Block 3-Mode Selector (v2.1.0)
+            addTipBtn(lx, my, 78, 16, state.brushMaskSteep ? "§a陡坡>45°✓" : "陡坡遮罩",
                     "开启后笔刷只涂抹落差≥2格的陡峭崖壁，轻松画出草顶石壁自然山体！", b -> {
                 state.brushMaskSteep = !state.brushMaskSteep; rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 81, my, 78, 17, state.brushMaskSurface ? "§a仅表层✓" : "仅表层遮罩",
+            addTipBtn(lx + 81, my, 78, 16, state.brushMaskSurface ? "§a仅表层✓" : "仅表层遮罩",
                     "开启后笔刷只替换紧贴空气的表面 1 格方块，不破坏内部结构", b -> {
                 state.brushMaskSurface = !state.brushMaskSurface; rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 162, my, 78, 17, state.brushMaskTargetOnly ? "§a同材遮罩✓" : "仅替换同材",
+            addTipBtn(lx + 162, my, 78, 16, state.brushMaskTargetOnly ? "§a同材遮罩✓" : "仅替换同材",
                     "开启后笔刷只替换与准星中心同一种类的方块（精准换砖不误伤周边！）", b -> {
                 state.brushMaskTargetOnly = !state.brushMaskTargetOnly; rebuildWidgetsForTab();
             });
 
+            int my2 = my + 19;
+            addTipBtn(lx, my2, 78, 16, state.brushMaskTerrainOnly ? "§a仅地形✓" : "仅地形方块",
+                    "防误伤建筑遮罩：开启后笔刷（含平滑）只作用在土/草/石/雪/冰/沙等自然地形上，贴着房子刷山绝不伤屋顶墙角！", b -> {
+                state.brushMaskTerrainOnly = !state.brushMaskTerrainOnly; rebuildWidgetsForTab();
+            });
+            String[] illegalNames = {"§a不生成(默认)", "§b物理沉降叠雪", "§e允许非法"};
+            String illLbl = illegalNames[Math.floorMod(state.brushIllegalMode, 3)];
+            addTipBtn(lx + 81, my2, 159, 16, "非法处理: " + illLbl,
+                    "笔刷施工时的非法/悬空方块处理方式：\n• 不生成（默认）：自动清理上方失去支撑的悬空积雪、草花与悬空液体\n• 物理沉降叠雪：悬空积雪落底并与下方积雪自动叠加层数，唤醒液体流动，沙砾落底（均支持撤销）\n• 允许非法：不做任何拦截或清理，适合故意做悬空造景", b -> {
+                state.brushIllegalMode = (state.brushIllegalMode + 1) % 3;
+                rebuildWidgetsForTab();
+            });
+
             // Height Gradient Brush & Selection Gradient Fill
-            int gy = my + 24;
-            addTipBtn(lx, gy, 116, 17, state.brushGradientMode ? "§d笔刷渐变:开启✓" : "笔刷渐变:关闭",
+            int gy = my2 + 21;
+            addTipBtn(lx, gy, 116, 16, state.brushGradientMode ? "§d笔刷渐变:开启✓" : "笔刷渐变:关闭",
                     "开启后涂刷球体/圆柱/表面/岩石笔刷时，会从底部(右侧选块器材质)到顶部(下方顶部块)自然噪点渐变！", b -> {
                 state.brushGradientMode = !state.brushGradientMode; rebuildWidgetsForTab();
             });
             String topName = font.plainSubstrByWidth(ClientState.getBlockDisplayName(state.brushTopBlockId), 68);
-            addTipBtn(lx + 120, gy, 120, 17, "§e顶块:" + topName,
+            addTipBtn(lx + 120, gy, 120, 16, "§e顶块:" + topName,
                     "点击将「渐变顶部材质」设为右侧选块器当前选中的主方块", b -> {
                 if (!state.activePattern.isEmpty()) {
                     state.brushTopBlockId = state.activePattern.get(0).blockId;
@@ -1507,7 +1621,7 @@ public class WorldSculptScreen extends Screen {
                 rebuildWidgetsForTab();
             });
 
-            addTipBtn(lx, gy + 21, 240, 18, "§d★ 选区一键高度渐变填充 (右侧底 → 顶块)",
+            addTipBtn(lx, gy + 19, 240, 17, "§d★ 选区一键高度渐变填充 (右侧底 → 顶块)",
                     "对当前 Pos1~Pos2 选区执行自然 3D 噪点高度渐变填充：\n底部使用右侧混色板材质，随高度平滑过渡为「顶块」（例如深板岩→石头→积雪）！", b -> {
                 if (!state.hasSelection) {
                     state.showToast("请先框选区域再执行高度渐变填充", true);
@@ -1521,23 +1635,23 @@ public class WorldSculptScreen extends Screen {
             });
 
             // One-Click Flood Fill Water & Drain
-            int wy = gy + 48;
+            int wy = gy + 41;
             addNumericStepper(lx, wy, "注水/抽水半径", state.floodRadius, 4, 64, v -> state.floodRadius = v, 4);
-            addTipBtn(lx, wy + 21, 118, 18, "§b一键注水 (填平洼地)",
+            addTipBtn(lx, wy + 19, 118, 17, "§b一键注水 (填平洼地)",
                     "以准星对准处（或脚下）为水面高度，自动向下与水平扩散灌满水源，瞬间造湖泊/护城河！", b -> {
                 sendFloodFill(state, 0);
                 onClose();
             });
-            addTipBtn(lx + 122, wy + 21, 118, 18, "§e一键抽水 (清海带)",
+            addTipBtn(lx + 122, wy + 19, 118, 17, "§e一键抽水 (清海带)",
                     "清除半径内的全部水、海带、海草并解除含水方块的含水状态（支持完整撤销）！", b -> {
                 sendFloodFill(state, 1);
                 onClose();
             });
 
             // Mob-Spawn Light Level Overlay
-            int ly2 = wy + 48;
+            int ly2 = wy + 40;
             String lk = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_LIGHT_OVERLAY);
-            addTipBtn(lx, ly2, 240, 19,
+            addTipBtn(lx, ly2, 240, 18,
                     (state.lightOverlayEnabled ? "§a● 刷怪光照检测: 开启" : "§e刷怪光照检测 (红X/黄X)") + (lk.isEmpty() ? "" : " [" + lk + "]"),
                     "在周围 16 格可刷怪表面实时绘制：\n• 红 X：方块光照 = 0 且天空光照 = 0（全天刷怪！）\n• 黄 X：方块光照 = 0 但白天有阳光（夜晚刷怪！）\n大型城堡/地牢内饰插火把防刷怪神器！", b -> {
                 state.lightOverlayEnabled = !state.lightOverlayEnabled;
@@ -1661,23 +1775,31 @@ public class WorldSculptScreen extends Screen {
         }
 
         if (state.lastBuildSubTab == 0) {
-            int sy = ly + 23;
-            addRenderableWidget(Button.builder(Component.literal(state.caps.symmetryEnabled ? "§a对称建造: 开启" : "对称建造: 关闭"), b -> {
+            int sy = ly + 22;
+            addTipBtn(lx, sy, 82, 17, state.caps.symmetryEnabled ? "§a对称:开启" : "对称:关闭",
+                    "开启或关闭 3D 镜像/旋转对称建造", b -> {
                 state.caps.symmetryEnabled = !state.caps.symmetryEnabled;
                 state.pushCapabilitiesToServer(state.caps.symmetryEnabled ? "开启对称建造" : "关闭对称建造");
                 rebuildWidgetsForTab();
-            }).bounds(lx, sy, 114, 17).build());
+            });
 
             String axisK = SculptKeybinds.shortName(SculptKeybinds.SET_SYMMETRY_AXIS);
-            String axisLbl = "设对称轴" + (axisK.isEmpty() ? "(脚/准星)" : "[" + axisK + "]");
-            addRenderableWidget(Button.builder(Component.literal("§e" + axisLbl), b -> {
+            String axisLbl = "设轴" + (axisK.isEmpty() ? "(准星)" : "[" + axisK + "]");
+            addTipBtn(lx + 84, sy, 76, 17, "§e" + axisLbl,
+                    "将对称轴心设为当前准星指着的方块（没指到方块则设为脚下）", b -> {
                 BlockHitResult hit = ClientState.raytraceBlock(48.0);
                 Minecraft mc = Minecraft.getInstance();
                 state.caps.symmetryOrigin = hit != null ? hit.getBlockPos() : (mc.player != null ? mc.player.blockPosition() : BlockPos.ZERO);
                 state.caps.symmetryEnabled = true;
                 state.pushCapabilitiesToServer("对称轴已设为: " + state.caps.symmetryOrigin.toShortString());
                 rebuildWidgetsForTab();
-            }).bounds(lx + 118, sy, 122, 17).build());
+            });
+            addTipBtn(lx + 162, sy, 78, 17, state.caps.symmetryHalfOffset ? "§e轴:方块接缝" : "§b轴:方块中心",
+                    "切换奇数/偶数宽建筑对称轴心：\n• 方块中心（0.5）：适合 3/5/7 格奇数宽建筑\n• 方块接缝（0.0）：适合 2/4/6 格偶数宽大门、双柱与偶数旋转塔！", b -> {
+                state.caps.symmetryHalfOffset = !state.caps.symmetryHalfOffset;
+                state.pushCapabilitiesToServer(state.caps.symmetryHalfOffset ? "对称轴心：方块接缝（偶数宽建筑）" : "对称轴心：方块中心（奇数宽建筑）");
+                rebuildWidgetsForTab();
+            });
 
             addSubMenuBar(3, sy + 20, 36, 0, 0);
             String[] symModes = {"X镜像", "Z镜像", "XZ四象限", "Y上下镜", "3D旋转轴", "线性阵列"};
@@ -1755,7 +1877,13 @@ public class WorldSculptScreen extends Screen {
             }
 
             String ak = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
-            addRenderableWidget(Button.builder(Component.literal("§b编辑方块属性（单格/批量）" + (ak.isEmpty() ? "" : " [" + ak + "]")), b -> {
+            addTipBtn(lx, fy + 46, 108, 18, state.caps.bulldozerSameBlockOnly ? "§a推土:仅拆同材✓" : "推土:拆全部",
+                    "开启后按住推土机连拆时，只破坏与第一下敲到同种类的方块（拆脚手架绝不误伤建筑！）", b -> {
+                state.caps.bulldozerSameBlockOnly = !state.caps.bulldozerSameBlockOnly;
+                state.pushCapabilitiesToServer(state.caps.bulldozerSameBlockOnly ? "推土机过滤：仅拆同材质" : "推土机过滤：拆除全部");
+                rebuildWidgetsForTab();
+            });
+            addRenderableWidget(Button.builder(Component.literal("§b编辑方块属性" + (ak.isEmpty() ? "" : "[" + ak + "]")), b -> {
                 BlockHitResult hit = ClientState.raytraceBlock(32.0);
                 if (hit != null || state.hasSelection) {
                     if (state.hasSelection) SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
@@ -1763,7 +1891,7 @@ public class WorldSculptScreen extends Screen {
                 } else {
                     state.showToast("请先对准方块或框选区域", true);
                 }
-            }).bounds(lx, fy + 46, 240, 18).build());
+            }).bounds(lx + 112, fy + 46, 128, 18).build());
 
         } else if (state.lastBuildSubTab == 1) {
             // Display Entity Studio v2.0.1: Basic Edit + Array/Templates + Rich Text + Explicit Edit Mode Toggle
@@ -2394,7 +2522,7 @@ public class WorldSculptScreen extends Screen {
             }
         } else if (activeTab == 2 && state.lastBlueprintSubTab == 1) {
             ClientProjection proj = ClientProjection.get();
-            int sy = top + 194;
+            int sy = top + 214;
             int maxW = CENTER_W - 10;
             if (proj.active) {
                 String dimTag = " (" + proj.sizeX + "×" + proj.sizeY + "×" + proj.sizeZ + ")";
@@ -2410,22 +2538,24 @@ public class WorldSculptScreen extends Screen {
                 } else if (proj.zoneMode == ClientProjection.ZONE_GRID) {
                     s4 = "§e网格区: (" + (proj.gridCellX + 1) + "," + (proj.gridCellZ + 1) + ") 块大小" + proj.gridCellSize;
                 } else if (proj.sharedIncoming != null) {
-                    s4 = "§e收到队友 " + proj.sharedIncoming.senderName + " 共享投影，点右上「收队友!」";
+                    s4 = "§e收到队友 " + proj.sharedIncoming.senderName + " 共享投影，点上方「收队友!」";
                 } else {
-                    s4 = "§7中键吸取 | 红=错块 橙=朝向 紫=多余 | GPU分块加速中";
+                    s4 = proj.positionLocked
+                            ? "§7已锁位 | 选点:" + (proj.snapToRealSurface ? "贴实景优先" : "虚影优先") + " | 中键吸材"
+                            : "§7Shift+滚轮沿视角推拉1格 | 选点:" + (proj.snapToRealSurface ? "贴实景" : "虚影");
                 }
                 gg.drawString(font, font.plainSubstrByWidth(s1, maxW), centerX + 4, sy, 0xFFFFFFFF, false);
-                gg.drawString(font, font.plainSubstrByWidth(s2, maxW), centerX + 4, sy + 13, 0xFFB8CCE0, false);
-                gg.drawString(font, font.plainSubstrByWidth(s3, maxW), centerX + 4, sy + 26, 0xFFD0DCEB, false);
-                gg.drawString(font, font.plainSubstrByWidth(s4, maxW), centerX + 4, sy + 39, 0xFF8EA8C4, false);
+                gg.drawString(font, font.plainSubstrByWidth(s2, maxW), centerX + 4, sy + 11, 0xFFB8CCE0, false);
+                gg.drawString(font, font.plainSubstrByWidth(s3, maxW), centerX + 4, sy + 22, 0xFFD0DCEB, false);
+                gg.drawString(font, font.plainSubstrByWidth(s4, maxW), centerX + 4, sy + 33, 0xFF8EA8C4, false);
                 String s5 = proj.positioningMode
-                        ? "§e定位中: 关闭面板后右键锚定 | ←/→转 | Shift+滚轮调高"
+                        ? "§e定位中: 关闭面板后右键锚定 | ←/→转 | Shift+滚轮沿视角推拉"
                         : "§7连锁键 [" + SculptKeybinds.shortNameOr(SculptKeybinds.PROJECTION_LOAN_PLACE, "未绑") + "] 可长按连续/连锁补齐";
-                gg.drawString(font, font.plainSubstrByWidth(s5, maxW), centerX + 4, sy + 52, 0xFF7D97B4, false);
+                gg.drawString(font, font.plainSubstrByWidth(s5, maxW), centerX + 4, sy + 44, 0xFF7D97B4, false);
             } else {
-                gg.drawString(font, "§7当前未开启蓝图投影", centerX + 4, sy + 4, 0xFF9FB4CC, false);
-                gg.drawString(font, "§7① 在「粘贴与蓝图库」点蓝图右侧「§b投§7」直接投影", centerX + 4, sy + 18, 0xFF88A0B8, false);
-                gg.drawString(font, "§7② 或点上方「§b恢复上次§7」恢复重登前的投影位置", centerX + 4, sy + 32, 0xFF88A0B8, false);
+                gg.drawString(font, "§7当前未开启蓝图投影", centerX + 4, sy + 2, 0xFF9FB4CC, false);
+                gg.drawString(font, "§7① 在「粘贴与蓝图库」点蓝图右侧「§b投§7」自动回到上次书签", centerX + 4, sy + 15, 0xFF88A0B8, false);
+                gg.drawString(font, "§7② 或点上方「§b恢复上次§7」恢复重登前的投影位置", centerX + 4, sy + 28, 0xFF88A0B8, false);
                 if (proj.sharedIncoming != null) {
                     gg.drawString(font, "§a★ 队友 " + proj.sharedIncoming.senderName + " 分享了「"
                             + font.plainSubstrByWidth(proj.sharedIncoming.fileName, 70) + "」点上方接收!",

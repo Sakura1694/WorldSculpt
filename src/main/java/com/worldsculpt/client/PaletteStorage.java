@@ -54,6 +54,7 @@ public final class PaletteStorage {
         public int layerY;
         public int phaseMode;
         public int renderRadius;
+        public int anchorMode;
     }
 
     public static class StorageData {
@@ -67,13 +68,15 @@ public final class PaletteStorage {
         public float hudScale = 1.0f;
         public float hudAlpha = 0.74f;
 
-        // v2.0.0 UI opacity, Peek-Hide mode, Projection alpha/LOD & saved anchor
+        // v2.0.0+ UI opacity, Peek-Hide mode, Placement Preview, Projection alpha/LOD & multi-blueprint bookmarks
         public float uiAlpha = 0.92f;          // 0.25 .. 1.00 main GUI transparency
         public boolean peekToggleMode = false; // false = hold key to peek-hide; true = tap to toggle
+        public boolean placePreviewEnabled = false; // v2.1.0 primary block placement preview (default OFF)
         public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
         public boolean projectionFarLod = true;
         public int projectionNearTexRadius = 56;
         public SavedProjectionAnchor lastProjection = null;
+        public java.util.LinkedHashMap<String, SavedProjectionAnchor> projectionBookmarks = new java.util.LinkedHashMap<>();
 
         public List<String> recentBlocks = new ArrayList<>();
         public List<SavedPalette> savedPalettes = new ArrayList<>();
@@ -100,6 +103,7 @@ public final class PaletteStorage {
                 if (loaded != null) {
                     if (loaded.recentBlocks == null) loaded.recentBlocks = new ArrayList<>();
                     if (loaded.savedPalettes == null) loaded.savedPalettes = new ArrayList<>();
+                    if (loaded.projectionBookmarks == null) loaded.projectionBookmarks = new java.util.LinkedHashMap<>();
                     if (loaded.hudConfigVersion < 2) {
                         loaded.hudVisible = (loaded.hudPosition != 4);
                         loaded.hudUseCustomPos = false;

@@ -207,6 +207,11 @@ public final class ServerStandaloneHandler {
             case "angel_place", "force_place" -> {
                 BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
                 if (newState == null) return;
+                String exactState = tag.getString("exactState");
+                if (exactState != null && !exactState.isEmpty()) {
+                    BlockState parsed = parseBlockStateOrNull(exactState);
+                    if (parsed != null && parsed.getBlock() == newState.getBlock()) newState = parsed;
+                }
                 SculptHistory.setBlockRaw(level, pos, newState, null, flags);
                 changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
                 applySymmetrySet(level, caps, pos, newState, flags, changes);
@@ -214,11 +219,41 @@ public final class ServerStandaloneHandler {
             }
             case "bulldozer" -> {
                 if (current.isAir()) return;
+                String filterId = tag.getString("filterBlock");
+                if (caps.bulldozerSameBlockOnly && filterId != null && !filterId.isEmpty()) {
+                    ResourceLocation curKey = BuiltInRegistries.BLOCK.getKey(current.getBlock());
+                    if (curKey == null || !curKey.toString().equals(filterId)) return;
+                }
                 BlockState air = Blocks.AIR.defaultBlockState();
                 SculptHistory.setBlockRaw(level, pos, air, null, flags);
                 changes.add(new SculptHistory.BlockChange(pos, current, currentBe, air, null));
                 applySymmetrySet(level, caps, pos, air, flags, changes);
                 SculptHistory.pushManualChanges(player, level, "推土机拆除", changes);
+            }
+            case "break_fluid" -> {
+                if (current.getFluidState().isEmpty()) return;
+                BlockState nextState = current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                        && Boolean.TRUE.equals(current.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED))
+                        ? current.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false)
+                        : Blocks.AIR.defaultBlockState();
+                SculptHistory.setBlockRaw(level, pos, nextState, null, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, nextState, null));
+                applySymmetrySet(level, caps, pos, nextState, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "破坏流体", changes);
+            }
+            case "place_fluid" -> {
+                if (current.getFluidState().isEmpty()) return;
+                BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
+                if (newState == null) return;
+                String exactState = tag.getString("exactState");
+                if (exactState != null && !exactState.isEmpty()) {
+                    BlockState parsed = parseBlockStateOrNull(exactState);
+                    if (parsed != null) newState = parsed;
+                }
+                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
+                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                applySymmetrySet(level, caps, pos, newState, flags, changes);
+                SculptHistory.pushManualChanges(player, level, "流体位放置", changes);
             }
             default -> {}
         }

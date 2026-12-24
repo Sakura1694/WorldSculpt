@@ -83,7 +83,8 @@ public final class C2SActionPacket {
         BUILDER_CLICK_OP,      // Tinker / ReplaceMode / ForcePlace / AngelPlace / Bulldozer break
         DISPLAY_ENTITY_OP,     // spawn / move / scale / rotate / duplicate / snap / delete / setText / linearArray
         ENTITY_TEMPLATE_OP,    // save / list / load / delete .wsent display-entity group templates
-        UNDO_TO_INDEX          // jump undo back N steps from visual history panel
+        UNDO_TO_INDEX,         // jump undo back N steps from visual history panel
+        CLEAN_ILLEGAL_BLOCKS   // clean or physically settle floating snow / illegal attached blocks / liquids in selection
     }
 
     public final ActionType action;
