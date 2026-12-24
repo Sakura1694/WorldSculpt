@@ -40,6 +40,7 @@ public final class GhostMeshVbo {
         @Nullable VertexBuffer colorVbo;
         boolean hasTex;
         boolean hasColor;
+        int baseX, baseY, baseZ;
 
         void close() {
             if (texVbo != null) {
@@ -52,6 +53,9 @@ public final class GhostMeshVbo {
             }
             hasTex = false;
             hasColor = false;
+            baseX = 0;
+            baseY = 0;
+            baseZ = 0;
             sourceRef = null;
         }
     }
@@ -87,9 +91,12 @@ public final class GhostMeshVbo {
         }
         if (!slot.hasTex && !slot.hasColor) return;
 
+        int tx = offsetX + slot.baseX;
+        int ty = offsetY + slot.baseY;
+        int tz = offsetZ + slot.baseZ;
         ps.pushPose();
-        if (offsetX != 0 || offsetY != 0 || offsetZ != 0) {
-            ps.translate(offsetX, offsetY, offsetZ);
+        if (tx != 0 || ty != 0 || tz != 0) {
+            ps.translate(tx, ty, tz);
         }
         Matrix4f modelView = ps.last().pose();
 
@@ -143,8 +150,13 @@ public final class GhostMeshVbo {
     private static void rebuild(Entry slot, ClientState.GhostMesh mesh) {
         slot.close();
         slot.sourceRef = mesh;
+        if (mesh.minBound != null) {
+            slot.baseX = mesh.minBound.getX();
+            slot.baseY = mesh.minBound.getY();
+            slot.baseZ = mesh.minBound.getZ();
+        }
 
-        // 1. Real textured blocks with 6-way neighbor interior face culling
+        // 1. Real textured blocks with 6-way neighbor interior face culling (re-origin to local coords for vanilla cylinder fog!)
         if (mesh.detailLevel == S2CPreviewDataPacket.DETAIL_FULL_BLOCKS && !mesh.fullBlocks.isEmpty()) {
             Set<Long> solidSet = new HashSet<>(mesh.fullBlocks.size() * 2);
             for (ClientState.CachedGhostBlock gb : mesh.fullBlocks) {
@@ -162,7 +174,7 @@ public final class GhostMeshVbo {
                 int bx = gb.dx(), by = gb.dy(), bz = gb.dz();
                 boolean selfOpaque = gb.opaqueCube();
                 bakePs.pushPose();
-                bakePs.translate(bx, by, bz);
+                bakePs.translate(bx - slot.baseX, by - slot.baseY, bz - slot.baseZ);
                 PoseStack.Pose pose = bakePs.last();
                 for (ClientState.TintedQuad tq : gb.quads()) {
                     Direction face = tq.cullFace();
@@ -215,7 +227,7 @@ public final class GhostMeshVbo {
                 for (int d = 0; d < 6; d++) {
                     int[] off = DIR_OFFSETS[d];
                     if (occ.contains(packRel(x + off[0], y + off[1], z + off[2]))) continue;
-                    emitCulledFace(bb, x, y, z, d, r, g, b, 1.0f);
+                    emitCulledFace(bb, x - slot.baseX, y - slot.baseY, z - slot.baseZ, d, r, g, b, 1.0f);
                     anyFace = true;
                 }
             }

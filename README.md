@@ -1,6 +1,9 @@
-# WorldSculpt（塑界工坊）v2.2.1
+# WorldSculpt（塑界工坊）v2.2.2
 
 面向 **Minecraft 1.20.1 + Forge 47.3.0** 的纯原生独立 3D 可视化建筑与雕塑模组（零 WorldEdit 依赖，支持未装本 Mod 的原版联机客户端自由进服，完美兼容 Embeddium + Oculus + ComplementaryReimagined 光影）。
+
+## v2.2.2 关光影纯白雾效彻底修复
+- **根因彻底修复**：Minecraft 1.20.1 原版圆柱形雾效（`FogShape.CYLINDER`）在着色器中按 `distY = length((ModelViewMat * vec4(0, pos.y, 0, 1)).xyz)` 计算纵向雾距。之前 [`ChunkedProjectionVbo`](src/main/java/com/worldsculpt/client/ChunkedProjectionVbo.java) 与 [`GhostMeshVbo`](src/main/java/com/worldsculpt/client/GhostMeshVbo.java)（实时预览）使用绝对世界坐标烘焙 VBO、同时 `ModelViewMat` 携带 `-camPos`，一旦玩家离开世界原点 `(0, 0)` 超过视距，`-camX/-camZ` 在 `distY` 中无法抵消，导致原版关闭光影时误判距离为数千格并 100% 糊上天蓝色纯白雾（开光影时因光影包按真实视空间距离算雾所以正常）。现已全部改为 **区块局部坐标 `(0..15)` / 网格局部坐标烘焙 + 绘制时按区块原点平移 `ModelViewMat`**，无论开关光影、无论距离世界原点多远，纹理均清晰正常且彻底消除远坐标浮点抖动。
 
 ## v2.2.1 紧急渲染修复
 - **修复蓝图投影/预览真纹理变白蓝纯色块的问题**：将 [`ChunkedProjectionVbo`](src/main/java/com/worldsculpt/client/ChunkedProjectionVbo.java) 与 [`GhostMeshVbo`](src/main/java/com/worldsculpt/client/GhostMeshVbo.java) 的真纹理通道从受 `ChunkOffset`/Embeddium 影响的 `RenderType.translucent()` (`BLOCK`) 切换为显式绑定 `InventoryMenu.BLOCK_ATLAS` 与光照/覆层的 `Sheets.translucentCullBlockSheet()` (`NEW_ENTITY` + `EntityTranslucentCull`)，彻底恢复原版、Embeddium、Oculus 与光影下的清晰方块真纹理。
@@ -90,4 +93,4 @@ WorldSculpt 服务端通过 [`PocketPagesAdapter`](src/main/java/com/worldsculpt
 gradle clean build
 ```
 
-编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.1.jar`。
+编译产物位于 `build/libs/worldsculpt-1.20.1-2.2.2.jar`。

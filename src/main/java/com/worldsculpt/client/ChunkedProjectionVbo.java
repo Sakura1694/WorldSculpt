@@ -257,9 +257,10 @@ public final class ChunkedProjectionVbo {
         }
 
         float alpha = proj.positioningMode ? Math.min(0.55f, proj.projectionAlpha) : proj.projectionAlpha;
-        Matrix4f modelView = ps.last().pose();
+        Matrix4f baseModelView = ps.last().pose();
+        Matrix4f chunkModelView = new Matrix4f();
 
-        // Pass 1: Near Real-Textured VBOs (NEW_ENTITY + EntityTranslucentCull + explicit BLOCK_ATLAS — zero ChunkOffset bug, works on Vanilla/Embeddium/Oculus!)
+        // Pass 1: Near Real-Textured VBOs (NEW_ENTITY + EntityTranslucentCull + explicit BLOCK_ATLAS + chunk-local coords for vanilla cylinder fog!)
         if (!texDrawList.isEmpty()) {
             RenderType rt = Sheets.translucentCullBlockSheet();
             rt.setupRenderState();
@@ -275,8 +276,9 @@ public final class ChunkedProjectionVbo {
             ShaderInstance shader = RenderSystem.getShader();
             if (shader != null) {
                 for (ChunkRenderData c : texDrawList) {
+                    chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
                     c.texVbo.bind();
-                    c.texVbo.drawWithShader(modelView, projMat, shader);
+                    c.texVbo.drawWithShader(chunkModelView, projMat, shader);
                 }
                 VertexBuffer.unbind();
             }
@@ -300,8 +302,9 @@ public final class ChunkedProjectionVbo {
             ShaderInstance shader = RenderSystem.getShader();
             if (shader != null) {
                 for (ChunkRenderData c : shellDrawList) {
+                    chunkModelView.set(baseModelView).translate(c.cx << 4, c.cy << 4, c.cz << 4);
                     c.shellVbo.bind();
-                    c.shellVbo.drawWithShader(modelView, projMat, shader);
+                    c.shellVbo.drawWithShader(chunkModelView, projMat, shader);
                 }
                 VertexBuffer.unbind();
             }
@@ -462,7 +465,11 @@ public final class ChunkedProjectionVbo {
                         }
                     }
 
-                    // Emit culled shell faces
+                    int localX = wx - (chunk.cx << 4);
+                    int localY = wy - (chunk.cy << 4);
+                    int localZ = wz - (chunk.cz << 4);
+
+                    // Emit culled shell faces in chunk-local coordinates (0..15)
                     if (cullMask != 0x3F) {
                         int mapCol = getCachedMapColor(st, level, mpos.set(wx, wy, wz));
                         float r = (((mapCol >> 16) & 0xFF) / 255.0f) * 0.74f + 0.20f;
@@ -470,17 +477,17 @@ public final class ChunkedProjectionVbo {
                         float b = Math.min(1.0f, ((mapCol & 0xFF) / 255.0f) * 0.84f + 0.22f);
                         for (int d = 0; d < 6; d++) {
                             if ((cullMask & (1 << d)) != 0) continue;
-                            GhostMeshVbo.emitCulledFace(shellBb, wx, wy, wz, d, r, g, b, 1.0f);
+                            GhostMeshVbo.emitCulledFace(shellBb, localX, localY, localZ, d, r, g, b, 1.0f);
                             anyShellFace = true;
                         }
                     }
 
-                    // Emit culled real-textured quads into BLOCK VBO
+                    // Emit culled real-textured quads in chunk-local coordinates (0..15)
                     if (buildTex && texBb != null && bakePs != null && (!selfOpaque || cullMask != 0x3F)) {
                         List<FaceQuad> quads = getCachedQuads(dispatcher, st);
                         if (!quads.isEmpty()) {
                             bakePs.pushPose();
-                            bakePs.translate(wx, wy, wz);
+                            bakePs.translate(localX, localY, localZ);
                             PoseStack.Pose pose = bakePs.last();
                             for (FaceQuad fq : quads) {
                                 if (selfOpaque && fq.cullFace() != null) {
