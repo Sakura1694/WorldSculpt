@@ -1450,7 +1450,7 @@ public final class WorldPreviewRenderer {
             }
         }
 
-        // Symmetry companion previews (real directional state transformed + per-target legality check!)
+        // Symmetry companion previews (real directional state transformed + double-block + per-target legality check!)
         if (state.caps.symmetryEnabled) {
             boolean primaryInvalid = eval != null && !eval.valid() && !state.caps.forcePlace;
             List<BuilderCapabilities.SymmetryTarget> targets = state.caps.computeSymmetryTargets(basePos);
@@ -1461,13 +1461,48 @@ public final class WorldPreviewRenderer {
                     BlockState existing = mc.level.getBlockState(tp);
                     boolean occupied = !state.caps.forcePlace && !state.caps.replaceMode && !existing.isAir() && !existing.canBeReplaced();
                     if (occupied && !primaryInvalid) continue; // Plan B on symmetry targets too!
-                    boolean symInvalid = primaryInvalid || (!state.caps.forcePlace && (!mc.level.isInWorldBounds(tp) || !symSt.canSurvive(mc.level, tp)));
+
+                    // Compute symmetry companion second half for doors / tall plants / beds
+                    BlockPos symSecPos = null;
+                    BlockState symSecSt = null;
+                    if (symSt.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+                        symSecPos = tp.above();
+                        symSecSt = symSt.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF,
+                                net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+                    } else if (symSt.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                            && symSt.hasProperty(net.minecraft.world.level.block.BedBlock.PART)
+                            && symSt.hasProperty(net.minecraft.world.level.block.BedBlock.FACING)) {
+                        symSecPos = tp.relative(symSt.getValue(net.minecraft.world.level.block.BedBlock.FACING));
+                        symSecSt = symSt.setValue(net.minecraft.world.level.block.BedBlock.PART,
+                                net.minecraft.world.level.block.state.properties.BedPart.HEAD);
+                    }
+
+                    boolean symSecBlocked = false;
+                    if (!state.caps.forcePlace && symSecPos != null) {
+                        if (!mc.level.isInWorldBounds(symSecPos)) {
+                            symSecBlocked = true;
+                        } else {
+                            BlockState secEx = mc.level.getBlockState(symSecPos);
+                            if (!secEx.isAir() && !secEx.canBeReplaced()) symSecBlocked = true;
+                        }
+                    }
+
+                    boolean symInvalid = primaryInvalid || (!state.caps.forcePlace && (
+                            !mc.level.isInWorldBounds(tp) || !symSt.canSurvive(mc.level, tp) || symSecBlocked));
                     if (symInvalid) {
                         drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 1.0f, 0.28f, 0.28f, 0.92f);
                         invalidGhostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 1.0f, 0.42f, 0.42f));
+                        if (symSecPos != null && symSecSt != null) {
+                            drawShapeWireframe(ps, lines, mc, symSecSt, symSecPos, 0.004, 1.0f, 0.28f, 0.28f, 0.92f);
+                            invalidGhostDraws.add(new GhostMeshVbo.SingleGhostEntry(symSecPos, symSecSt, 1.0f, 0.42f, 0.42f));
+                        }
                     } else {
                         drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 0.35f, 0.96f, 1.0f, 0.90f);
                         ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 0.88f, 0.97f, 1.0f));
+                        if (symSecPos != null && symSecSt != null) {
+                            drawShapeWireframe(ps, lines, mc, symSecSt, symSecPos, 0.004, 0.35f, 0.96f, 1.0f, 0.90f);
+                            ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(symSecPos, symSecSt, 0.88f, 0.97f, 1.0f));
+                        }
                     }
                 } else {
                     drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
@@ -1517,12 +1552,15 @@ public final class WorldPreviewRenderer {
                                                  List<XrayLine> xrayLines) {
         if (mc.player == null || mc.level == null) return;
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
-        double reach = ClientState.getToolReach();
+        boolean survivalQuick = state.quickBuildMode != ClientState.QUICK_RULER && !mc.player.isCreative();
+        double reach = survivalQuick ? Math.min(64.0, ClientState.getToolReach()) : ClientState.getToolReach();
         BlockHitResult hit = ClientState.raytraceBlock(reach);
 
         // 1. 3D Ruler Laser (stays visible if rulerStart is set OR mode is QUICK_RULER!)
         if (state.quickBuildMode == ClientState.QUICK_RULER || state.rulerStart != null) {
-            BlockPos aim = hit != null ? hit.getBlockPos() : null;
+            BlockHitResult rulerHit = state.quickBuildMode == ClientState.QUICK_RULER
+                    ? ClientState.raytraceBlock(ClientState.getToolReach()) : hit;
+            BlockPos aim = rulerHit != null ? rulerHit.getBlockPos() : null;
             if (state.rulerStart != null) {
                 BlockPos a = state.rulerStart;
                 addXrayWireBox(xrayLines, a.getX() - 0.02, a.getY() - 0.02, a.getZ() - 0.02,
@@ -1557,9 +1595,9 @@ public final class WorldPreviewRenderer {
         // 2. Line / Plane / Builder's Wand Quick-Build Live Preview
         if (hit == null) return;
         BlockState previewState = resolveQuickBuildPreviewState(mc, state, hit);
-        List<BlockPos> targets;
+        List<BlockPos> rawTargets;
         if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
-            targets = com.worldsculpt.common.QuickBuildUtil.computeExtendWand(
+            rawTargets = com.worldsculpt.common.QuickBuildUtil.computeExtendWand(
                     mc.level, hit.getBlockPos(), hit.getDirection(), com.worldsculpt.common.QuickBuildUtil.MAX_EXTEND_WAND_BLOCKS);
         } else if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
             BlockPos end = hit.getBlockPos().relative(hit.getDirection());
@@ -1572,11 +1610,34 @@ public final class WorldPreviewRenderer {
                 }
                 return;
             }
-            targets = state.quickBuildMode == ClientState.QUICK_LINE
+            rawTargets = state.quickBuildMode == ClientState.QUICK_LINE
                     ? com.worldsculpt.common.QuickBuildUtil.computeLine(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_LINE_BLOCKS)
                     : com.worldsculpt.common.QuickBuildUtil.computePlane(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_PLANE_BLOCKS);
         } else {
             return;
+        }
+
+        List<BlockPos> targets;
+        if (survivalQuick) {
+            targets = new ArrayList<>(rawTargets.size());
+            Vec3 eye = mc.player.getEyePosition(1.0f);
+            double maxDistSq = 64.0 * 64.0;
+            for (BlockPos p : rawTargets) {
+                if (!mc.level.isInWorldBounds(p)) continue;
+                if (eye.distanceToSqr(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5) > maxDistSq) continue;
+                BlockState prev = mc.level.getBlockState(p);
+                if (!prev.isAir() && !prev.canBeReplaced()) continue;
+                if (previewState != null && !previewState.isAir()) {
+                    if (!previewState.canSurvive(mc.level, p)) continue;
+                    if (!previewState.getCollisionShape(mc.level, p).isEmpty()
+                            && !mc.level.isUnobstructed(previewState, p, net.minecraft.world.phys.shapes.CollisionContext.of(mc.player))) {
+                        continue;
+                    }
+                }
+                targets.add(p);
+            }
+        } else {
+            targets = rawTargets;
         }
 
         if (targets.isEmpty()) return;
@@ -1608,7 +1669,7 @@ public final class WorldPreviewRenderer {
     }
 
     private static BlockState resolveQuickBuildPreviewState(Minecraft mc, ClientState state, BlockHitResult hit) {
-        if (state.quickBuildUsePalette && !state.activePattern.isEmpty()) {
+        if (state.quickBuildUsePalette && !state.activePattern.isEmpty() && mc.player.isCreative()) {
             return ClientState.getBlockById(state.activePattern.get(0).blockId).defaultBlockState();
         }
         ItemStack held = mc.player.getMainHandItem();
@@ -1630,19 +1691,22 @@ public final class WorldPreviewRenderer {
                                                    Minecraft mc, ClientState state, List<XrayLine> xrayLines) {
         if (mc.level == null || !state.hasSelectedDisplays()) return;
         List<Display> sources = new ArrayList<>();
+        List<Vec3> centers = new ArrayList<>();
         double sx = 0, sy = 0, sz = 0;
         for (int id : state.selectedDisplayIds) {
             Entity e = mc.level.getEntity(id);
             if (e instanceof Display d && !d.isRemoved()) {
+                Vec3 c = com.worldsculpt.common.QuickBuildUtil.computeDisplayVisualCenter(d);
                 sources.add(d);
-                sx += d.getX(); sy += d.getY(); sz += d.getZ();
+                centers.add(c);
+                sx += c.x; sy += c.y; sz += c.z;
             }
         }
         if (sources.isEmpty()) return;
 
         Vec3 pivot;
         if (state.pivot == 1) {
-            pivot = sources.get(0).position();
+            pivot = centers.get(0);
         } else if (state.pivot == 2 && state.customPivot != null) {
             pivot = Vec3.atCenterOf(state.customPivot);
         } else {
@@ -1663,9 +1727,11 @@ public final class WorldPreviewRenderer {
         Display primary = sources.get(0);
         Vec3 prevTrace = null;
         for (int step = 0; step < count; step++) {
-            for (Display src : sources) {
+            for (int i = 0; i < sources.size(); i++) {
+                Display src = sources.get(i);
+                Vec3 srcCenter = centers.get(i);
                 var res = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
-                        src.position(), pivot, step, count,
+                        srcCenter, pivot, step, count,
                         state.displaySpiralAxis, state.displaySpiralTotalAngle,
                         state.displaySpiralRise, state.displaySpiralRadiusOffset,
                         state.displaySpiralFollowTangent, state.displaySpiralTwistEnabled,
@@ -1680,8 +1746,8 @@ public final class WorldPreviewRenderer {
                 }
                 if (step == 0 && Math.abs(state.displaySpiralRadiusOffset) < 1e-4f) continue;
 
-                // Draw rotated OBB wireframe around each copy's exact scale + composed quaternion!
-                AABB localBox = ClientState.getDisplayVisualAABB(src).move(-src.getX(), -src.getY(), -src.getZ());
+                // Draw rotated OBB wireframe around each copy's exact visual center!
+                AABB localBox = ClientState.getDisplayVisualAABB(src).move(-srcCenter.x, -srcCenter.y, -srcCenter.z);
                 drawRotatedXrayObb(xrayLines, res.position(), localBox, res.deltaRotation(),
                         step == 0 ? 1.0f : 0.35f, step == 0 ? 0.92f : 0.96f, step == 0 ? 0.25f : 1.0f, 0.86f);
             }

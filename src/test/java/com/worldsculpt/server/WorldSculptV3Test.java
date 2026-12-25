@@ -409,6 +409,14 @@ public final class WorldSculptV3Test {
         caps256.readFromTag(tag256);
         check(caps256.reachDistance == 256, "reach cap 256: " + caps256.reachDistance);
 
+        // v3.3.1: Spiral on-axis radial push (entity sitting on pivot with radOff > 0 expands outward cleanly)
+        var onAxis0 = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
+                new net.minecraft.world.phys.Vec3(5.5, 64.5, 5.5),
+                new net.minecraft.world.phys.Vec3(5.5, 64.5, 5.5),
+                0, 8, 0, 360f, 0.25f, 2.0f, true, false, 0f, 0);
+        check(Math.abs(onAxis0.position().distanceTo(new net.minecraft.world.phys.Vec3(5.5, 64.5, 5.5)) - 2.0) < 1e-4,
+                "spiral on-axis radOff push: " + onAxis0.position());
+
         System.out.println("WorldSculpt v3 tests passed");
     }
 }

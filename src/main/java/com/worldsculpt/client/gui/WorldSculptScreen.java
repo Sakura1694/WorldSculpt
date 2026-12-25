@@ -3643,9 +3643,11 @@ public class WorldSculptScreen extends Screen {
             gg.fill(centerX + 3, top + PANEL_H - 28, centerX + CENTER_W - 3, top + PANEL_H - 27, applyUiAlpha(0x3B5572, Math.max(0.35f, cfg.uiAlpha)));
             int selCnt = state.selectedDisplayIds.size();
             String s1 = selCnt > 0
-                    ? "§a母体: 已选 " + selCnt + " 个实体 §7→ 将生成 " + Math.min(256, selCnt * state.displaySpiralCount) + " 个并自动编组"
+                    ? "§a母体: 已选 " + selCnt + " 个实体 §7→ 生成 " + Math.min(256, selCnt * state.displaySpiralCount) + " 个并自动编组"
                     : "§e请先用选中键选好 1 个或多个展示实体作为螺旋母体";
-            String s2 = "§7开启 3D 预览可关闭面板环视效果 · 整组生成后支持同步微调与撤销";
+            String s2 = (selCnt == 1 && state.pivot != 2 && Math.abs(state.displaySpiralRadiusOffset) < 0.05f)
+                    ? "§e提示: 单实体想展开半径请调大「径偏」或切换「中心:准星心」"
+                    : "§7开启 3D 预览可关闭面板环视效果 · 整组生成后支持同步微调与撤销";
             gg.drawString(font, font.plainSubstrByWidth(s1, CENTER_W - 6), centerX + 3, top + PANEL_H - 25, 0xFFE0EEFF, false);
             gg.drawString(font, font.plainSubstrByWidth(s2, CENTER_W - 6), centerX + 3, top + PANEL_H - 15, 0xFF8EA4C0, false);
         }

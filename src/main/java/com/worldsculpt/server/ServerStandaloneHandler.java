@@ -418,6 +418,10 @@ public final class ServerStandaloneHandler {
             BlockState prev = level.getBlockState(p);
             if (!prev.isAir() && !prev.canBeReplaced()) continue;
             if (!placeState.canSurvive(level, p)) continue;
+            if (!placeState.getCollisionShape(level, p).isEmpty()
+                    && !level.isUnobstructed(placeState, p, net.minecraft.world.phys.shapes.CollisionContext.of(player))) {
+                continue;
+            }
             valid.add(p);
         }
         if (valid.isEmpty()) {
@@ -1093,32 +1097,56 @@ public final class ServerStandaloneHandler {
                 if ((long) displays.size() * spiralCount > 256) {
                     spiralCount = Math.max(2, 256 / Math.max(1, displays.size()));
                 }
-                Vec3 pivot = DisplayStudio.pivot(displays, tag);
+                List<Vec3> origCenters = new ArrayList<>(displays.size());
+                Vec3 centerSum = Vec3.ZERO;
+                for (Display src : displays) {
+                    Vec3 c = com.worldsculpt.common.QuickBuildUtil.computeDisplayVisualCenter(src);
+                    origCenters.add(c);
+                    centerSum = centerSum.add(c);
+                }
+                Vec3 pivot;
+                int pivMode = tag.getInt("pivot");
+                if (pivMode == 1) {
+                    pivot = origCenters.get(0);
+                } else if (pivMode == 2 && tag.contains("anchor")) {
+                    pivot = Vec3.atCenterOf(BlockPos.of(tag.getLong("anchor")));
+                } else {
+                    pivot = centerSum.scale(1.0 / displays.size());
+                }
+
                 UUID newGroup = UUID.randomUUID();
                 List<Integer> allIds = new ArrayList<>(displays.size() * spiralCount);
+                List<Vec3> step0Centers = new ArrayList<>(displays.size());
 
                 // Bind original sources into the new spiral group (and apply step-0 radial offset if set)
-                for (Display src : displays) {
+                for (int i = 0; i < displays.size(); i++) {
+                    Display src = displays.get(i);
+                    Vec3 srcCenter = origCenters.get(i);
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(src);
                     src.getPersistentData().putUUID("ws_group", newGroup);
+                    Vec3 c0 = srcCenter;
                     if (Math.abs(radOff) > 1e-4f) {
                         var s0 = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
-                                src.position(), pivot, 0, spiralCount, axis, totalAngle, rise, radOff,
+                                srcCenter, pivot, 0, spiralCount, axis, totalAngle, rise, radOff,
                                 followTan, twistOn, twistDeg, twistAxis);
-                        src.teleportTo(s0.position().x, s0.position().y, s0.position().z);
+                        c0 = s0.position();
+                        Vec3 newOrigin = c0.subtract(com.worldsculpt.common.QuickBuildUtil.computeDisplayCenterOffset(src, null));
+                        src.teleportTo(newOrigin.x, newOrigin.y, newOrigin.z);
                     }
+                    step0Centers.add(c0);
                     DisplayCollisionUtil.syncBarriers(level, src, blockChanges);
+                    SculptNetwork.sendToPlayer(player, DisplayCollisionUtil.snapshot(src));
                     entityChanges.add(new SculptHistory.EntityChange(src.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(src)));
                     allIds.add(src.getId());
                 }
 
                 // Spawn steps 1 .. spiralCount - 1, bound to the exact same ws_group!
                 for (int step = 1; step < spiralCount; step++) {
-                    for (Display src : displays) {
-                        // Use pre-offset source position if radOff was already applied to src, pass radOff=0!
-                        Vec3 basePos = src.position();
+                    for (int i = 0; i < displays.size(); i++) {
+                        Display src = displays.get(i);
+                        Vec3 baseCenter = step0Centers.get(i);
                         var res = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
-                                basePos, pivot, step, spiralCount, axis, totalAngle, rise, 0f,
+                                baseCenter, pivot, step, spiralCount, axis, totalAngle, rise, 0f,
                                 followTan, twistOn, twistDeg, twistAxis);
 
                         CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(src);
@@ -1141,12 +1169,17 @@ public final class ServerStandaloneHandler {
                         tr.put("left_rotation", lrl);
                         copyNbt.put("transformation", tr);
 
+                        // Compensate BlockDisplay corner anchor so true visual center lands exactly at res.position()!
+                        Vec3 newCenterOff = com.worldsculpt.common.QuickBuildUtil.computeDisplayCenterOffset(src, res.deltaRotation());
+                        Vec3 newOrigin = res.position().subtract(newCenterOff);
+
                         Entity clone = EntityType.loadEntityRecursive(copyNbt, level, e -> e);
                         if (clone instanceof Display clonedDisp) {
                             clonedDisp.getPersistentData().putUUID("ws_group", newGroup);
-                            clonedDisp.setPos(res.position().x, res.position().y, res.position().z);
+                            clonedDisp.setPos(newOrigin.x, newOrigin.y, newOrigin.z);
                             level.addFreshEntity(clonedDisp);
                             DisplayCollisionUtil.syncBarriers(level, clonedDisp, blockChanges);
+                            SculptNetwork.sendToPlayer(player, DisplayCollisionUtil.snapshot(clonedDisp));
                             entityChanges.add(new SculptHistory.EntityChange(clonedDisp.getUUID(), null, DisplayCollisionUtil.captureFullNbt(clonedDisp)));
                             allIds.add(clonedDisp.getId());
                         }

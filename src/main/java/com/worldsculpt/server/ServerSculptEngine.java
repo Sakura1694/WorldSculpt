@@ -2561,13 +2561,18 @@ public final class ServerSculptEngine {
         };
         batch.commit(player, label + " (" + placed + " 格)");
         // Update cuboid bounds cleanly if dimensions swapped on 90° rotation
-        if (rotY != 0 && region.getShape() == SculptRegion.SHAPE_CUBOID) {
-            BlockPos newMin = new BlockPos(targetOriginX + tMinRel.getX(), targetOriginY, targetOriginZ + tMinRel.getZ());
-            BlockPos newMax = new BlockPos(newMin.getX() + tSize.getX() - 1, oldMax.getY(), newMin.getZ() + tSize.getZ() - 1);
-            region.selectPoint(level, true, newMin, 0, false, Set.of());
-            region.selectPoint(level, false, newMax, 0, false, Set.of());
+        String extraNote = "";
+        if (rotY != 0) {
+            if (region.getShape() == SculptRegion.SHAPE_CUBOID) {
+                BlockPos newMin = new BlockPos(targetOriginX + tMinRel.getX(), targetOriginY, targetOriginZ + tMinRel.getZ());
+                BlockPos newMax = new BlockPos(newMin.getX() + tSize.getX() - 1, oldMax.getY(), newMin.getZ() + tSize.getZ() - 1);
+                region.selectPoint(level, true, newMin, 0, false, Set.of());
+                region.selectPoint(level, false, newMax, 0, false, Set.of());
+            } else {
+                extraNote = "；非长方体选区框保持原位";
+            }
         }
-        syncState(player, "已完成" + label + "（" + placed + " 格，支持一键撤销）", false);
+        syncState(player, "已完成" + label + "（" + placed + " 格，支持一键撤销" + extraNote + "）", false);
     }
 
     /**

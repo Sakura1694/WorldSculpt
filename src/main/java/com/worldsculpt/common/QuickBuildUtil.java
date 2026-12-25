@@ -240,4 +240,52 @@ public final class QuickBuildUtil {
         }
         return new SpiralStepResult(newPos, deltaRot);
     }
+
+    /**
+     * Exact world-space vector from a Display entity's origin {@code d.position()} to its true
+     * geometric visual center (accounting for BlockDisplay (0.5,0.5,0.5) anchor, translation,
+     * right_rotation, scale, left_rotation, optional {@code extraLeftRot}, and entity yaw/pitch).
+     * Shared by both client 3D preview and server spiral spawning so rotated BlockDisplays never drift!
+     */
+    public static Vec3 computeDisplayCenterOffset(net.minecraft.world.entity.Display d,
+                                                  @javax.annotation.Nullable Quaternionf extraLeftRot) {
+        net.minecraft.nbt.CompoundTag nbt = new net.minecraft.nbt.CompoundTag();
+        d.saveWithoutId(nbt);
+        net.minecraft.nbt.CompoundTag tr = nbt.getCompound("transformation");
+
+        Vector3f local = (d instanceof net.minecraft.world.entity.Display.BlockDisplay)
+                ? new Vector3f(0.5f, 0.5f, 0.5f)
+                : new Vector3f(0f, 0f, 0f);
+
+        net.minecraft.nbt.ListTag rList = tr.getList("right_rotation", 5);
+        if (rList.size() == 4) {
+            new Quaternionf(rList.getFloat(0), rList.getFloat(1), rList.getFloat(2), rList.getFloat(3)).transform(local);
+        }
+        net.minecraft.nbt.ListTag sList = tr.getList("scale", 5);
+        if (sList.size() == 3) {
+            local.mul(sList.getFloat(0), sList.getFloat(1), sList.getFloat(2));
+        }
+        net.minecraft.nbt.ListTag lList = tr.getList("left_rotation", 5);
+        if (lList.size() == 4) {
+            new Quaternionf(lList.getFloat(0), lList.getFloat(1), lList.getFloat(2), lList.getFloat(3)).transform(local);
+        }
+        if (extraLeftRot != null) {
+            extraLeftRot.transform(local);
+        }
+        net.minecraft.nbt.ListTag tList = tr.getList("translation", 5);
+        if (tList.size() == 3) {
+            local.add(tList.getFloat(0), tList.getFloat(1), tList.getFloat(2));
+        }
+        if (Math.abs(d.getYRot()) > 1e-4f || Math.abs(d.getXRot()) > 1e-4f) {
+            new Quaternionf().rotationYXZ((float) -Math.toRadians(d.getYRot()), (float) Math.toRadians(d.getXRot()), 0f)
+                    .transform(local);
+        }
+        return new Vec3(local.x, local.y, local.z);
+    }
+
+    /** Exact world-space visual center of a Display entity. */
+    public static Vec3 computeDisplayVisualCenter(net.minecraft.world.entity.Display d) {
+        return d.position().add(computeDisplayCenterOffset(d, null));
+    }
 }
+

@@ -700,6 +700,11 @@ public final class ClientState {
                     if (!secExisting.isAir() && !secExisting.canBeReplaced(ctx)) {
                         valid = false;
                         reason = "第二格空间被阻挡";
+                    } else if (secState != null && !caps.replaceMode
+                            && !mc.level.isUnobstructed(secState, secPos,
+                                    net.minecraft.world.phys.shapes.CollisionContext.of(mc.player))) {
+                        valid = false;
+                        reason = "第二格有实体阻挡";
                     }
                 }
             }

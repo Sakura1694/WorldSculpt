@@ -1291,7 +1291,9 @@ public final class ClientInit {
 
             // === v3.3.0 QUICK-BUILD (LINE / PLANE / EXTEND WAND) & 3D RULER CLICKS ===
             if (state.toolMode == ClientState.ToolMode.NORMAL && state.quickBuildMode != ClientState.QUICK_NONE) {
-                BlockHitResult qHit = ClientState.raytraceBlock(ClientState.getToolReach());
+                double qReach = (state.quickBuildMode != ClientState.QUICK_RULER && !mc.player.isCreative())
+                        ? Math.min(64.0, ClientState.getToolReach()) : ClientState.getToolReach();
+                BlockHitResult qHit = ClientState.raytraceBlock(qReach);
                 if (state.quickBuildMode == ClientState.QUICK_RULER) {
                     if (event.isUseItem() && qHit != null) {
                         event.setCanceled(true);
