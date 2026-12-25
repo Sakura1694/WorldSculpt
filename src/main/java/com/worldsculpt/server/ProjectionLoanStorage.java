@@ -23,7 +23,7 @@ import java.util.UUID;
 /**
  * Persistent World SavedData for Blueprint Projection Loan ("先盖后还"):
  * - Stores adjustable credit limit (default 1024; 0 = unlimited), per-player block debts,
- *   and unpaid loaned block coordinates so breaking an unpaid block drops nothing & cancels 1 debt!
+ *   and linked block coordinates with paid and outstanding units for each placement.
  * - Stores per-settlement unique transaction IDs, pending/uncertain state across restarts,
  *   and completed client request IDs for strict replay/idempotency protection.
  */
@@ -32,7 +32,9 @@ public final class ProjectionLoanStorage extends SavedData {
     public static final int DEFAULT_CREDIT_LIMIT = 1024;
     private static final int MAX_COMPLETED_REQ_HISTORY = 128;
 
-    public record LoanedBlock(UUID owner, String blockId) {}
+    public record LoanedBlock(UUID owner,String blockId,int units,int paid,BlockPos primary,@Nullable BlockPos partner) {}
+    // A door/bed has two break targets, but only one bill.
+    private final Map<ResourceKey<Level>,Map<Long,Long>> partners=new HashMap<>();
 
     public enum TxState {
         PENDING,
@@ -194,29 +196,42 @@ public final class ProjectionLoanStorage extends SavedData {
 
     // ==================== Debt & Unpaid Block Ledger ====================
 
-    /** Records a loaned block placement at (dim, pos) and increments owner's debt by 1. */
-    public synchronized void recordLoan(UUID owner, ResourceKey<Level> dim, BlockPos pos, String blockId) {
-        Map<String, Integer> debts = playerDebts.computeIfAbsent(owner, k -> new LinkedHashMap<>());
-        debts.merge(blockId, 1, Integer::sum);
-        unpaidWorldBlocks.computeIfAbsent(dim, k -> new HashMap<>())
-                .put(pos.asLong(), new LoanedBlock(owner, blockId));
+    public synchronized boolean outstanding(ResourceKey<Level> dim,BlockPos pos) {
+        return unpaidWorldBlocks.getOrDefault(dim,Map.of()).containsKey(pos.asLong())
+                || partners.getOrDefault(dim,Map.of()).containsKey(pos.asLong());
+    }
+
+    public synchronized void recordLoan(UUID owner,ResourceKey<Level> dim,BlockPos pos,String blockId) {
+        recordLoan(owner,dim,pos,blockId,1,0,null);
+    }
+
+    synchronized void recordLoan(UUID owner,ResourceKey<Level> dim,BlockPos pos,String blockId,
+                                 int units,int paid,@Nullable BlockPos partner) {
+        if (units<1 || paid<0 || outstanding(dim,pos) || partner!=null && outstanding(dim,partner))
+            throw new IllegalArgumentException("Invalid or duplicate loan");
+        playerDebts.computeIfAbsent(owner,k->new LinkedHashMap<>()).merge(blockId,units,Integer::sum);
+        unpaidWorldBlocks.computeIfAbsent(dim,k->new HashMap<>()).put(pos.asLong(),
+                new LoanedBlock(owner,blockId,units,paid,pos.immutable(),partner==null?null:partner.immutable()));
+        if (partner!=null) partners.computeIfAbsent(dim,k->new HashMap<>()).put(partner.asLong(),pos.asLong());
         setDirty();
     }
 
-    /**
-     * Checks if (dim, pos) is an unpaid loaned block. If so, removes it from the world ledger,
-     * decrements the owner's debt by 1, and returns the LoanedBlock so caller cancels item drops!
-     */
     @Nullable
-    public synchronized LoanedBlock consumeUnpaidOnBreak(ResourceKey<Level> dim, BlockPos pos) {
-        Map<Long, LoanedBlock> dimMap = unpaidWorldBlocks.get(dim);
-        if (dimMap == null) return null;
-        LoanedBlock entry = dimMap.remove(pos.asLong());
+    public synchronized LoanedBlock lookup(ResourceKey<Level> dim,BlockPos pos) {
+        long key=partners.getOrDefault(dim,Map.of()).getOrDefault(pos.asLong(),pos.asLong());
+        return unpaidWorldBlocks.getOrDefault(dim,Map.of()).get(key);
+    }
+
+    @Nullable
+    public synchronized LoanedBlock consumeUnpaidOnBreak(ResourceKey<Level> dim,BlockPos pos) {
+        LoanedBlock entry=lookup(dim,pos);
         if (entry == null) return null;
+        unpaidWorldBlocks.get(dim).remove(entry.primary().asLong());
+        if (entry.partner()!=null) partners.get(dim).remove(entry.partner().asLong());
 
         Map<String, Integer> debts = playerDebts.get(entry.owner());
         if (debts != null) {
-            int rem = debts.getOrDefault(entry.blockId(), 0) - 1;
+            int rem = debts.getOrDefault(entry.blockId(), 0) - entry.units();
             if (rem <= 0) debts.remove(entry.blockId());
             else debts.put(entry.blockId(), rem);
             if (debts.isEmpty()) playerDebts.remove(entry.owner());
@@ -244,16 +259,19 @@ public final class ProjectionLoanStorage extends SavedData {
             debts.put(blockId, remaining);
         }
 
-        // Release up to `paid` unpaid world markers (or all if debt for this block reached 0)
-        int toRelease = remaining <= 0 ? Integer.MAX_VALUE : paid;
-        for (Map<Long, LoanedBlock> dimMap : unpaidWorldBlocks.values()) {
-            Iterator<Map.Entry<Long, LoanedBlock>> it = dimMap.entrySet().iterator();
-            while (it.hasNext() && toRelease > 0) {
-                LoanedBlock lb = it.next().getValue();
-                if (lb.owner().equals(owner) && lb.blockId().equals(blockId)) {
+        int toRelease=paid;
+        for (var dim:unpaidWorldBlocks.entrySet()) {
+            var it=dim.getValue().entrySet().iterator();
+            while (it.hasNext() && toRelease>0) {
+                var e=it.next();
+                var lb=e.getValue();
+                if (!lb.owner().equals(owner) || !lb.blockId().equals(blockId)) continue;
+                int n=Math.min(toRelease,lb.units());
+                if (n==lb.units()) {
                     it.remove();
-                    toRelease--;
-                }
+                    if (lb.partner()!=null) partners.get(dim.getKey()).remove(lb.partner().asLong());
+                } else e.setValue(new LoanedBlock(owner,blockId,lb.units()-n,lb.paid()+n,lb.primary(),lb.partner()));
+                toRelease-=n;
             }
         }
         setDirty();
@@ -289,6 +307,9 @@ public final class ProjectionLoanStorage extends SavedData {
                 bt.putLong("P", be.getKey());
                 bt.putUUID("O", be.getValue().owner());
                 bt.putString("B", be.getValue().blockId());
+                bt.putInt("Units",be.getValue().units());
+                bt.putInt("Paid",be.getValue().paid());
+                if (be.getValue().partner()!=null) bt.putLong("Mate",be.getValue().partner().asLong());
                 blocks.add(bt);
             }
             dt.put("Blocks", blocks);
@@ -357,7 +378,11 @@ public final class ProjectionLoanStorage extends SavedData {
             for (int j = 0; j < blocks.size(); j++) {
                 CompoundTag bt = blocks.getCompound(j);
                 if (!bt.hasUUID("O")) continue;
-                bMap.put(bt.getLong("P"), new LoanedBlock(bt.getUUID("O"), bt.getString("B")));
+                long primary=bt.getLong("P");
+                BlockPos partner=bt.contains("Mate")?BlockPos.of(bt.getLong("Mate")):null;
+                bMap.put(primary,new LoanedBlock(bt.getUUID("O"),bt.getString("B"),Math.max(1,bt.getInt("Units")),
+                        bt.getInt("Paid"),BlockPos.of(primary),partner));
+                if (partner!=null) st.partners.computeIfAbsent(dimKey,k->new HashMap<>()).put(partner.asLong(),primary);
             }
             if (!bMap.isEmpty()) st.unpaidWorldBlocks.put(dimKey, bMap);
         }

@@ -41,6 +41,17 @@ public final class ForgeDisplayTest {
         var active = DisplayCollisionUtil.snapshot(reloaded);
         if (!active.solid || !active.collision.equals(preview.collision) || !reloaded.getPersistentData().contains("ws_item_boxes"))
             throw new AssertionError("Reloaded sword");
+        reloaded.setPos(5,4,2);
+        var pivot=new net.minecraft.world.phys.Vec3(2,1,0);
+        DisplayMirror.apply(reloaded,pivot,true);
+        if (Math.abs(reloaded.getX()+1)>1e-6) throw new AssertionError("mirror position");
+        DisplayMirror.apply(reloaded,pivot,true);
+        if (Math.abs(reloaded.getX()-5)>1e-6 || DisplayMirror.vector(reloaded,new net.minecraft.world.phys.Vec3(1,0,0)).x<.99)
+            throw new AssertionError("mirror twice");
+        var exit=com.worldsculpt.client.SculptKeybinds.EXIT_MODE;
+        if (!exit.isUnbound() || !exit.getName().equals("key.worldsculpt.exit_mode"))
+            throw new AssertionError("The exit shortcut must start unassigned");
+        System.out.println("Exit key passed: unassigned by default");
         System.out.println("Forge item display passed: context="+context+", collision survived save/load");
     }
 }

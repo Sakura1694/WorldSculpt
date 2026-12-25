@@ -128,7 +128,7 @@ public final class WorldPreviewRenderer {
 
         // 3. Live Preview (Geometry/Curve/Torus/Spline/Nature, Stack, Rotate Copies, 3D Deform, Extrude - GPU VBO!)
         if (state.toolMode == ClientState.ToolMode.LIVE_PREVIEW) {
-            renderLivePreview(poseStack, projMat, buffers, state, overlayBoxes);
+            renderLivePreview(poseStack, projMat, buffers, state, overlayBoxes, overlayTris);
         }
 
         // 4. Terrain Brush & Shatter Tool 3D projection
@@ -451,7 +451,7 @@ public final class WorldPreviewRenderer {
     // ==================== 3. UNIVERSAL LIVE PREVIEW (GEOMETRY, CURVE, SPLINE, NATURE, DEFORM, ARRAY, STACK, EXTRUDE) ====================
 
     private static void renderLivePreview(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers, ClientState state,
-                                          List<OverlayBox> overlayBoxes) {
+                                          List<OverlayBox> overlayBoxes,List<OverlayTri> triangles) {
         int q = PaletteStorage.get().previewQuality; // 0=纹理+外框, 1=仅真纹理, 2=仅外框, 3=关闭
         if (q == 3) return;
         boolean showWire = (q == 0 || q == 2);
@@ -537,13 +537,10 @@ public final class WorldPreviewRenderer {
                     drawWireBox(ps, lines, st.getX() - 0.01, st.getY() - 0.01, st.getZ() - 0.01,
                             st.getX() + 1.01, st.getY() + 1.01, st.getZ() + 1.01,
                             0.25f, 1.0f, 0.42f, 0.98f);
-                    drawCurveGuideLine(ps, lines, st, curPos, state.geoParams);
+
                 }
             } else {
                 drawAnchorCube(ps, lines, curPos);
-                if (showWire && state.geoParams.shapeType == GeometryParams.SHAPE_TORUS) {
-                    drawTorusGuideRings(ps, lines, curPos, state.geoParams);
-                }
             }
         } else if (state.liveSubMode == ClientState.LiveSubMode.SPLINE) {
             // Draw multi-point Catmull-Rom control anchors & live curve polyline
@@ -574,22 +571,18 @@ public final class WorldPreviewRenderer {
 
         ClientState.GhostMesh mesh = state.getLiveGhostMesh();
 
-        boolean hasCustomPerCopyWire = (state.liveSubMode == ClientState.LiveSubMode.ROTATE_COPIES
-                || state.liveSubMode == ClientState.LiveSubMode.STACK
-                || state.liveSubMode == ClientState.LiveSubMode.DEFORM);
-        if (showWire && !hasCustomPerCopyWire && mesh.minBound != null && mesh.maxBound != null) {
-            boolean isCarveExtrude = (state.liveSubMode == ClientState.LiveSubMode.EXTRUDE && state.extrudeDepth < 0);
-            float wr = isCarveExtrude ? 1.0f : 0.40f;
-            float wg = isCarveExtrude ? 0.35f : 0.96f;
-            float wb = isCarveExtrude ? 0.32f : 1.0f;
-            drawWireBox(ps, lines,
-                    mesh.minBound.getX() - 0.005, mesh.minBound.getY() - 0.005, mesh.minBound.getZ() - 0.005,
-                    mesh.maxBound.getX() + 1.005, mesh.maxBound.getY() + 1.005, mesh.maxBound.getZ() + 1.005,
-                    wr, wg, wb, 0.92f);
-            if (q == 2 || mesh.detailLevel == S2CPreviewDataPacket.DETAIL_BOX_ONLY || isCarveExtrude) {
-                overlayBoxes.add(new OverlayBox(mesh.minBound.getX(), mesh.minBound.getY(), mesh.minBound.getZ(),
-                        mesh.maxBound.getX() + 1, mesh.maxBound.getY() + 1, mesh.maxBound.getZ() + 1,
-                        wr, wg, wb, isCarveExtrude ? 0.16f : 0.10f));
+        boolean geometry=state.liveSubMode==ClientState.LiveSubMode.GEOMETRY;
+        if (geometry && (showWire || mesh.minBound==null)) drawSurface(ps,lines,state.geoParams,triangles,
+                q==2 || mesh.minBound==null);
+        if (showWire && !mesh.outline.isEmpty()) {
+            boolean carve=state.liveSubMode==ClientState.LiveSubMode.EXTRUDE && state.extrudeDepth<0;
+            int stride=(mesh.outline.size()+23999)/24000;
+            for (int i=0;i<mesh.outline.size();i+=stride) {
+                var edge=mesh.outline.get(i);
+                var a=edge.start();
+                var b=edge.end();
+                drawLine(ps,lines,a.getX(),a.getY(),a.getZ(),b.getX(),b.getY(),b.getZ(),
+                        carve?1f:.3f,carve?.36f:.95f,carve?.32f:1f,.88f);
             }
         }
 
@@ -598,48 +591,40 @@ public final class WorldPreviewRenderer {
         }
     }
 
-    private static void drawCurveGuideLine(PoseStack ps, VertexConsumer lines, BlockPos start, BlockPos end, GeometryParams gp) {
-        double x0 = start.getX() + 0.5, y0 = start.getY() + 0.5, z0 = start.getZ() + 0.5;
-        double x1 = end.getX() + 0.5, y1 = end.getY() + 0.5, z1 = end.getZ() + 0.5;
-        double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5 + gp.curveArchHeight * 2.0, cz = (z0 + z1) * 0.5;
-        int segs = 32;
-        double px = x0, py = y0, pz = z0;
-        for (int i = 1; i <= segs; i++) {
-            double t = (double) i / segs;
-            double nx, ny, nz;
-            if (gp.curveType == GeometryParams.CURVE_LINE) {
-                nx = x0 + (x1 - x0) * t;
-                ny = y0 + (y1 - y0) * t;
-                nz = z0 + (z1 - z0) * t;
-            } else if (gp.curveType == GeometryParams.CURVE_CATENARY) {
-                nx = x0 + (x1 - x0) * t;
-                nz = z0 + (z1 - z0) * t;
-                ny = y0 + (y1 - y0) * t - Math.abs(gp.curveArchHeight) * (4.0 * t * (1.0 - t));
-            } else {
-                double inv = 1.0 - t;
-                nx = inv * inv * x0 + 2 * inv * t * cx + t * t * x1;
-                ny = inv * inv * y0 + 2 * inv * t * cy + t * t * y1;
-                nz = inv * inv * z0 + 2 * inv * t * cz + t * t * z1;
-            }
-            drawLine(ps, lines, px, py, pz, nx, ny, nz, 0.35f, 0.98f, 1.0f, 0.95f);
-            px = nx; py = ny; pz = nz;
+    private static net.minecraft.nbt.CompoundTag surfaceKey;
+    private static com.worldsculpt.common.GeometrySurface surface;
+
+    private static void drawSurface(PoseStack ps,VertexConsumer lines,GeometryParams p,List<OverlayTri> triangles,boolean fill) {
+        var key=p.toTag();
+        key.remove("origin");
+        key.putLong("endPos",p.shapeType==GeometryParams.SHAPE_LINE_CURVE?p.endPos.subtract(p.origin).asLong():0);
+        if (!key.equals(surfaceKey)) {
+            surface=new com.worldsculpt.common.GeometrySurface(p);
+            surfaceKey=key;
+        }
+        var base=Vec3.atCenterOf(p.origin);
+        boolean hug=p.shapeType==GeometryParams.SHAPE_LINE_CURVE && p.terrainHug;
+        for (var e:surface.edges) {
+            var a=surfacePoint(e.a(),base,hug);
+            var b=surfacePoint(e.b(),base,hug);
+            drawLine(ps,lines,a.x,a.y,a.z,b.x,b.y,b.z,e.accent()?.88f:.22f,.95f,1f,e.accent()?.98f:.68f);
+        }
+        if (fill) for (var f:surface.faces) {
+            var a=surfacePoint(f.a(),base,hug);
+            var b=surfacePoint(f.b(),base,hug);
+            var c=surfacePoint(f.c(),base,hug);
+            triangles.add(new OverlayTri((float)a.x,(float)a.y,(float)a.z,(float)b.x,(float)b.y,(float)b.z,
+                    (float)c.x,(float)c.y,(float)c.z,.12f,.54f+.4f*f.light(),1f,.055f+.085f*f.light()));
         }
     }
 
-    private static void drawTorusGuideRings(PoseStack ps, VertexConsumer lines, BlockPos origin, GeometryParams gp) {
-        double cx = origin.getX() + 0.5, cy = origin.getY() + 0.5, cz = origin.getZ() + 0.5;
-        double rOuter = gp.torusMajorRadius + gp.torusMinorRadius + 0.5;
-        double rInner = Math.max(0.5, gp.torusMajorRadius - gp.torusMinorRadius - 0.5);
-        if (gp.axis == 1) {
-            drawVerticalEllipseZY(ps, lines, cx, cy, cz, rOuter, rOuter, 48, 0.40f, 0.95f, 1.0f, 0.85f);
-            drawVerticalEllipseZY(ps, lines, cx, cy, cz, rInner, rInner, 36, 0.40f, 0.95f, 1.0f, 0.60f);
-        } else if (gp.axis == 2) {
-            drawVerticalEllipseXY(ps, lines, cx, cy, cz, rOuter, rOuter, 48, 0.40f, 0.95f, 1.0f, 0.85f);
-            drawVerticalEllipseXY(ps, lines, cx, cy, cz, rInner, rInner, 36, 0.40f, 0.95f, 1.0f, 0.60f);
-        } else {
-            drawHorizontalEllipse(ps, lines, cx, cy, cz, rOuter, rOuter, 48, 0.40f, 0.95f, 1.0f, 0.85f);
-            drawHorizontalEllipse(ps, lines, cx, cy, cz, rInner, rInner, 36, 0.40f, 0.95f, 1.0f, 0.60f);
-        }
+    private static Vec3 surfacePoint(Vec3 local,Vec3 origin,boolean hug) {
+        var v=origin.add(local);
+        if (!hug) return v;
+        var level=Minecraft.getInstance().level;
+        int y=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                (int)Math.floor(v.x),(int)Math.floor(v.z));
+        return new Vec3(v.x,y-.5,v.z);
     }
 
     // ==================== 4. TERRAIN BRUSH & SHATTER PROJECTION ====================

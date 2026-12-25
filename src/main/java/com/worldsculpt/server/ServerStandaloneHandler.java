@@ -25,6 +25,9 @@ import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import com.worldsculpt.common.DoorLayout;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -148,6 +151,14 @@ public final class ServerStandaloneHandler {
         try {
             BlockState parsed = BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
             BlockState old = level.getBlockState(pos);
+            if (!parsed.is(old.getBlock())) {
+                ServerEvents.syncPlayerState(player,"原方块已变化，请重新打开属性编辑",true);
+                return;
+            }
+            if (old.getBlock() instanceof DoorBlock && !old.hasBlockEntity()) {
+                editDoor(player,pos,old,parsed,tag.getBoolean("doubleDoor"));
+                return;
+            }
             BuilderCapabilities caps = ServerEvents.getCaps(player);
             int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
 
@@ -161,6 +172,40 @@ public final class ServerStandaloneHandler {
         } catch (Throwable t) {
             ServerEvents.syncPlayerState(player, "方块属性无效: " + t.getMessage(), true);
         }
+    }
+
+    private static void editDoor(ServerPlayer player,BlockPos pos,BlockState old,BlockState next,boolean pair) {
+        var level=player.serverLevel();
+        var foot=old.getValue(DoorBlock.HALF)==DoubleBlockHalf.UPPER?pos.below():pos;
+        var changes=new ArrayList<SculptHistory.BlockChange>();
+        for (int leaf=0;leaf<(pair?2:1);leaf++) {
+            var base=leaf==0?foot:foot.relative(DoorLayout.beside(next));
+            var lower=(leaf==0?next:DoorLayout.opposite(next)).setValue(DoorBlock.HALF,DoubleBlockHalf.LOWER);
+            if (!level.isLoaded(base) || !lower.canSurvive(level,base)) {
+                ServerEvents.syncPlayerState(player,"门底需要可支撑的方块",true);
+                return;
+            }
+            boolean empty=level.getBlockState(base).isAir();
+            for (int i=0;i<2;i++) {
+                var p=base.above(i);
+                var current=level.getBlockState(p);
+                var half=i==0?DoubleBlockHalf.LOWER:DoubleBlockHalf.UPPER;
+                boolean valid=leaf==1 && empty ? current.isAir() :
+                        current.is(old.getBlock()) && current.getValue(DoorBlock.HALF)==half;
+                if (!valid || !level.isInWorldBounds(p) || !level.mayInteract(player,p)
+                        || !level.getWorldBorder().isWithinBounds(p)) {
+                    ServerEvents.syncPlayerState(player,"门扇不完整、另一侧有阻挡或无权修改，已保留原状",true);
+                    return;
+                }
+                var state=lower.setValue(DoorBlock.HALF,half);
+                if (!current.equals(state)) changes.add(new SculptHistory.BlockChange(p,current,null,state,null));
+            }
+        }
+        if (changes.isEmpty()) return;
+        // Write both halves before neighbor shape propagation can copy a stale hinge back.
+        for (var change:changes) level.setBlock(change.pos,change.newState,Block.UPDATE_CLIENTS|Block.UPDATE_KNOWN_SHAPE);
+        SculptHistory.pushManualChanges(player,level,"编辑门扇",changes);
+        ServerEvents.syncPlayerState(player,pair?"已应用双开门":"已同步上下门扇",false);
     }
 
     public static void handleBuilderClickOp(ServerPlayer player, CompoundTag tag) {
@@ -377,6 +422,10 @@ public final class ServerStandaloneHandler {
                         ServerEvents.syncPlayerState(player,"请先手持物品，或从物品列表选择",true);
                         return;
                     }
+                    if (held.getItem() instanceof BlockItem blockItem && !tag.getBoolean("asItem")) {
+                        DisplayStudio.spawn(player,DisplayStudio.fromItem(blockItem,held),computeSpawnPos(player,tag));
+                        return;
+                    }
                     ItemStack toShow = held.copyWithCount(1);
                     Display.ItemDisplay entity = new Display.ItemDisplay(EntityType.ITEM_DISPLAY, level);
                     Vec3 pos = computeSpawnPos(player, tag);
@@ -518,6 +567,8 @@ public final class ServerStandaloneHandler {
                                 CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
                                 DisplayCollisionUtil.clearBarriers(level, disp, blockChanges);
                                 disp.teleportTo(wx, wy, wz);
+                                if (flipX) DisplayMirror.apply(disp,DisplayMirror.center(disp),true);
+                                if (flipZ) DisplayMirror.apply(disp,DisplayMirror.center(disp),false);
                                 if (Math.abs(rotYDeg) > 0.01f || factor != 1) {
                                     float[] size = readScale(disp);
                                     modifyDisplayTransform(disp, size[0]*(factor-1), size[1]*(factor-1), size[2]*(factor-1), 0, -rotYDeg, 0);
@@ -542,6 +593,8 @@ public final class ServerStandaloneHandler {
                             Entity created = EntityType.loadEntityRecursive(cloneNbt, level, e -> e);
                             if (created instanceof Display disp) {
                                 disp.setPos(wx, wy, wz);
+                                if (flipX) DisplayMirror.apply(disp,DisplayMirror.center(disp),true);
+                                if (flipZ) DisplayMirror.apply(disp,DisplayMirror.center(disp),false);
                                 if (Math.abs(rotYDeg) > 0.01f || factor != 1) {
                                     float[] size = readScale(disp);
                                     modifyDisplayTransform(disp, size[0]*(factor-1), size[1]*(factor-1), size[2]*(factor-1), 0, -rotYDeg, 0);
@@ -589,10 +642,7 @@ public final class ServerStandaloneHandler {
                 var d=displays.get(0);
                 var next=parseBlockStateOrNull(tag.getString("block"));
                 if (!(d instanceof Display.BlockDisplay) || next==null || !DisplayStudio.read(d).is(next.getBlock())) return;
-                var before=DisplayCollisionUtil.captureFullNbt(d);
-                DisplayStudio.write(d,next);
-                entityChanges.add(new SculptHistory.EntityChange(d.getUUID(),before,DisplayCollisionUtil.captureFullNbt(d)));
-                SculptHistory.pushEntityChanges(player,level,"展示方块属性",blockChanges,entityChanges);
+                DisplayStudio.attribute(player,d,next,tag.getBoolean("doubleDoor"));
             }
             case "move" -> {
                 double dx = tag.getDouble("dx");
@@ -701,6 +751,21 @@ public final class ServerStandaloneHandler {
                     entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                 }
                 SculptHistory.pushEntityChanges(player, level, "旋转 " + count + " 个展示实体", blockChanges, entityChanges);
+            }
+            case "mirror_x", "mirror_z" -> {
+                Vec3 pivot=DisplayStudio.pivot(displays,tag);
+                if (tag.getInt("pivot")==0) {
+                    Vec3 sum=Vec3.ZERO;
+                    for (var d:displays) sum=sum.add(DisplayMirror.center(d));
+                    pivot=sum.scale(1.0/count);
+                } else if (tag.getInt("pivot")==1) pivot=DisplayMirror.center(displays.get(0));
+                for (var d:displays) {
+                    var old=DisplayCollisionUtil.captureFullNbt(d);
+                    DisplayMirror.apply(d,pivot,sub.equals("mirror_x"));
+                    DisplayCollisionUtil.syncBarriers(level,d,blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(d.getUUID(),old,DisplayCollisionUtil.captureFullNbt(d)));
+                }
+                SculptHistory.pushEntityChanges(player,level,"镜像展示实体",blockChanges,entityChanges);
             }
             case "reset_transform" -> {
                 for (Display disp : displays) {
@@ -851,8 +916,9 @@ public final class ServerStandaloneHandler {
                 SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(resultingIds.stream().mapToInt(Integer::intValue).toArray()));
                 ServerEvents.syncPlayerState(player, "已原位替换 " + resultingIds.size() + " 个展示实体为手持物品 " + toShow.getHoverName().getString() + "（位置/大小/旋转不变）", false);
             }
-            case "set_collision" -> {
-                boolean enable = tag.getBoolean("enable");
+            case "set_collision", "toggle_collision" -> {
+                boolean enable = sub.equals("toggle_collision") ?
+                        !displays.stream().allMatch(DisplayCollisionUtil::hasCollision) : tag.getBoolean("enable");
                 int totalBarriers = 0;
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
@@ -1077,9 +1143,9 @@ public final class ServerStandaloneHandler {
             }
         }
 
-        sx = Math.max(0.1f, Math.min(16.0f, sx + addSx));
-        sy = Math.max(0.1f, Math.min(16.0f, sy + addSy));
-        sz = Math.max(0.1f, Math.min(16.0f, sz + addSz));
+        sx = Math.copySign(Math.max(0.1f, Math.min(16.0f, Math.abs(sx) + addSx)),sx);
+        sy = Math.copySign(Math.max(0.1f, Math.min(16.0f, Math.abs(sy) + addSy)),sy);
+        sz = Math.copySign(Math.max(0.1f, Math.min(16.0f, Math.abs(sz) + addSz)),sz);
 
         if (addRxDeg != 0 || addRyDeg != 0 || addRzDeg != 0) {
             Quaternionf delta = new Quaternionf().rotateXYZ(

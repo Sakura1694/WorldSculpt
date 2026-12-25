@@ -29,7 +29,7 @@ public final class LargeEditScheduler {
     private static final int MAX_OPS_PER_TICK = 60_000;
     private static final long MAX_NANOS_PER_TICK = 28_000_000L; // 28 ms budget per server tick
 
-    private interface TickTask {
+    interface TickTask {
         /** Returns true when finished. */
         boolean step(MinecraftServer server);
         void onAbort(MinecraftServer server);
@@ -39,6 +39,10 @@ public final class LargeEditScheduler {
     private static final Map<UUID, TickTask> ACTIVE_TASKS = new ConcurrentHashMap<>();
 
     private LargeEditScheduler() {}
+
+    static boolean enqueue(UUID id,TickTask task) {
+        return ACTIVE_TASKS.putIfAbsent(id,task)==null;
+    }
 
     public static boolean hasActiveTask(UUID playerId) {
         return ACTIVE_TASKS.containsKey(playerId);

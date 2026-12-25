@@ -356,6 +356,12 @@ public final class ClientInit {
 
             if (mc.screen != null) return;
 
+            while (SculptKeybinds.DISPLAY_DELETE.consumeClick()) {
+                if (state.hasSelectedDisplays() && !state.displayPreviewActive) displayCommand(state,"delete",0,0,0);
+            }
+            while (SculptKeybinds.DISPLAY_COLLISION.consumeClick()) {
+                if (state.hasSelectedDisplays() && !state.displayPreviewActive) displayCommand(state,"toggle_collision",0,0,0);
+            }
             while (SculptKeybinds.UNDO.consumeClick()) {
                 triggerSmartUndo(state);
             }
@@ -457,65 +463,15 @@ public final class ClientInit {
                 state.caps.noClip = !state.caps.noClip;
                 state.pushCapabilitiesToServer(state.caps.noClip ? "已开启【穿块飞行】(飞行时可穿墙)" : "已关闭穿块飞行");
             }
-            while (SculptKeybinds.PREVIEW_ROT_CCW.consumeClick()) {
-                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
-                    Vec3 right = getHorizontalRight(mc.player.getYRot());
-                    nudgeSelectedDisplays(state, -right.x * state.displayMoveStep, 0, -right.z * state.displayMoveStep, "向左");
-                } else if (state.displayPreviewActive && Screen.hasShiftDown()) {
-                    state.displayPreviewFlipX = !state.displayPreviewFlipX;
-                    state.showToast("实体预览 X 轴镜像: " + (state.displayPreviewFlipX ? "开启" : "关闭"), false);
-                } else if (state.toolMode == ClientState.ToolMode.BLUEPRINT && Screen.hasShiftDown()) {
-                    toggleBlueprintFlip(state, true);
-                } else {
-                    rotateActivePreview(state, -1);
-                }
-            }
-            while (SculptKeybinds.PREVIEW_ROT_CW.consumeClick()) {
-                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
-                    Vec3 right = getHorizontalRight(mc.player.getYRot());
-                    nudgeSelectedDisplays(state, right.x * state.displayMoveStep, 0, right.z * state.displayMoveStep, "向右");
-                } else if (state.displayPreviewActive && Screen.hasShiftDown()) {
-                    state.displayPreviewFlipZ = !state.displayPreviewFlipZ;
-                    state.showToast("实体预览 Z 轴镜像: " + (state.displayPreviewFlipZ ? "开启" : "关闭"), false);
-                } else if (state.toolMode == ClientState.ToolMode.BLUEPRINT && Screen.hasShiftDown()) {
-                    toggleBlueprintFlip(state, false);
-                } else {
-                    rotateActivePreview(state, 1);
-                }
-            }
-            while (SculptKeybinds.PREVIEW_FLIP_X.consumeClick()) {
-                if (state.displayPreviewActive) {
-                    state.displayPreviewFlipX = !state.displayPreviewFlipX;
-                    state.showToast("实体预览 X 轴镜像: " + (state.displayPreviewFlipX ? "开启" : "关闭"), false);
-                } else {
-                    toggleBlueprintFlip(state, true);
-                }
-            }
-            while (SculptKeybinds.PREVIEW_FLIP_Z.consumeClick()) {
-                if (state.displayPreviewActive) {
-                    state.displayPreviewFlipZ = !state.displayPreviewFlipZ;
-                    state.showToast("实体预览 Z 轴镜像: " + (state.displayPreviewFlipZ ? "开启" : "关闭"), false);
-                } else {
-                    toggleBlueprintFlip(state, false);
-                }
-            }
+            while (SculptKeybinds.PREVIEW_ROT_CCW.consumeClick()) horizontalKey(state,-1);
+            while (SculptKeybinds.PREVIEW_ROT_CW.consumeClick()) horizontalKey(state,1);
+            while (SculptKeybinds.PREVIEW_FLIP_X.consumeClick()) flip(state,true);
+            while (SculptKeybinds.PREVIEW_FLIP_Z.consumeClick()) flip(state,false);
             while (SculptKeybinds.PREVIEW_LOCK.consumeClick()) {
                 togglePreviewLock(state);
             }
-            while (SculptKeybinds.VALUE_PLUS.consumeClick()) {
-                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
-                    nudgeSelectedDisplays(state, 0, state.displayMoveStep, 0, "向上");
-                } else {
-                    adjustNumericShortcut(state, 1);
-                }
-            }
-            while (SculptKeybinds.VALUE_MINUS.consumeClick()) {
-                if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
-                    nudgeSelectedDisplays(state, 0, -state.displayMoveStep, 0, "向下");
-                } else {
-                    adjustNumericShortcut(state, -1);
-                }
-            }
+            while (SculptKeybinds.VALUE_PLUS.consumeClick()) verticalKey(state,1);
+            while (SculptKeybinds.VALUE_MINUS.consumeClick()) verticalKey(state,-1);
             while (SculptKeybinds.QUICK_FILL.consumeClick()) {
                 if (state.hasSelection) {
                     SculptNetwork.sendToServer(C2SActionPacket.withPattern(
@@ -531,10 +487,15 @@ public final class ClientInit {
                     state.showToast("请先框选区域再快捷清空", true);
                 }
             }
+            while (SculptKeybinds.EXIT_MODE.consumeClick()) state.exitToolMode();
             while (SculptKeybinds.DESELECT.consumeClick()) {
                 performSmartDeselect(state);
             }
             while (SculptKeybinds.EDIT_ATTRIBUTES.consumeClick()) {
+                if (state.hasSelectedDisplays()) {
+                    WorldSculptScreen.openSelectedProperties();
+                    continue;
+                }
                 double reach = state.caps.infiniteReach ? state.caps.reachDistance : 16.0;
                 BlockHitResult hit = ClientState.raytraceBlock(reach);
                 if (hit != null || state.hasSelection) {
@@ -642,9 +603,44 @@ public final class ClientInit {
             proj.onBlockChanged(proj.hoveredBlock.worldPos());
         }
 
-        private static Vec3 getHorizontalRight(float yRotDeg) {
-            double rad = Math.toRadians(yRotDeg);
-            return new Vec3(-Math.cos(rad), 0, -Math.sin(rad)).normalize();
+        private void displayCommand(ClientState state, String operation, float x, float y, float z) {
+            var tag = new CompoundTag();
+            tag.putString("op","modify");
+            tag.putString("sub",operation);
+            tag.putIntArray("entityIds",state.getSelectedDisplayIdArray());
+            if (operation.equals("toggle_collision")) tag.put("contours",ItemContours.selected(state));
+            if (operation.equals("rotate")) {
+                tag.putFloat("rx",x);
+                tag.putFloat("ry",y);
+                tag.putFloat("rz",z);
+            }
+            state.putPivot(tag);
+            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,tag));
+        }
+
+        private void flip(ClientState state,boolean x) {
+            if (state.displayPreviewActive) {
+                if (x) state.displayPreviewFlipX = !state.displayPreviewFlipX;
+                else state.displayPreviewFlipZ = !state.displayPreviewFlipZ;
+                state.showToast("实体预览镜像 " + (x ? "X" : "Z"),false);
+            } else if (state.hasSelectedDisplays()) displayCommand(state,x?"mirror_x":"mirror_z",0,0,0);
+            else toggleBlueprintFlip(state,x);
+        }
+
+        private void horizontalKey(ClientState state,int dir) {
+            if (Screen.hasShiftDown() && (state.displayPreviewActive || state.hasSelectedDisplays()
+                    || state.toolMode==ClientState.ToolMode.BLUEPRINT)) flip(state,dir<0);
+            else if (!state.displayPreviewActive && state.hasSelectedDisplays())
+                displayCommand(state,"rotate",0,state.displayRotStep*dir,0);
+            else rotateActivePreview(state,dir);
+        }
+
+        private void verticalKey(ClientState state,int dir) {
+            if (Screen.hasAltDown() && state.hasSelectedDisplays() && !state.displayPreviewActive) {
+                float angle = state.displayRotStep*dir;
+                if (Screen.hasShiftDown()) displayCommand(state,"rotate",0,0,angle);
+                else displayCommand(state,"rotate",angle,0,0);
+            } else adjustNumericShortcut(state,dir);
         }
 
         private void toggleBlueprintFlip(ClientState state, boolean isX) {
@@ -673,7 +669,7 @@ public final class ClientInit {
 
         private void rotateActivePreview(ClientState state, int deltaStep) {
             ClientProjection proj = ClientProjection.get();
-            if (proj.active && proj.positioningMode) {
+            if (!state.displayPreviewActive && proj.active && proj.positioningMode) {
                 if (deltaStep > 0) proj.rotateCW(); else proj.rotateCCW();
                 state.showToast("投影旋转: " + (proj.rotY * 90) + "°", false);
                 return;
@@ -701,16 +697,6 @@ public final class ClientInit {
                     state.markLiveDirty();
                     state.showToast("旋转阵列份数: " + state.deformParams.copyCount, false);
                 }
-            } else if (state.hasSelectedDisplays()) {
-                float deg = deltaStep * state.displayRotStep;
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "modify");
-                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
-                t.putString("sub", "rotate");
-                t.putFloat("rx", 0f); t.putFloat("ry", deg); t.putFloat("rz", 0f);
-                state.putPivot(t);
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-                state.showToast("旋转 " + state.selectedDisplayIds.size() + " 个实体 " + (deg > 0 ? "+" : "") + (int) deg + "°", false);
             }
         }
 
@@ -800,9 +786,11 @@ public final class ClientInit {
             if (Screen.hasShiftDown() && (state.displayPreviewActive || state.hasSelectedDisplays())) {
                 event.setCanceled(true);
                 Direction axis = Direction.orderedByNearest(mc.player)[0];
-                Vec3 step = Vec3.atLowerCornerOf(axis.getNormal()).scale(dir);
+                Vec3 step = Vec3.atLowerCornerOf(axis.getNormal()).scale(dir*state.displayMoveStep);
                 if (state.displayPreviewActive) {
                     state.displayPreviewOffset = state.displayPreviewOffset.add(step);
+                    var offset = state.displayPreviewOffset;
+                    state.displayPreviewOffset = new Vec3(Math.rint(offset.x*100)/100,Math.rint(offset.y*100)/100,Math.rint(offset.z*100)/100);
                     state.showToast("预览偏移 " + state.displayPreviewOffset,false);
                 } else {
                     nudgeSelectedDisplays(state,step.x,step.y,step.z,(dir>0 ? axis : axis.getOpposite()).getName());
@@ -1943,7 +1931,7 @@ public final class ClientInit {
                 return "右键落位 | Shift+右连贴 | Shift+左关闭 | Shift+轮移 | Alt+轮缩放";
             }
             if (s.hasSelectedDisplays()) {
-                return "Ctrl+C/X 复移 | Alt+方向微移 | Shift+轮移动 | Alt+轮缩放 | Ctrl+D取消";
+                return "Shift+轮移动 | Alt+轮缩放 | Alt+方向旋转 | Shift+左右镜像";
             }
 
             return switch (s.toolMode) {

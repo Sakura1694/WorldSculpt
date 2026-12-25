@@ -32,12 +32,15 @@ public final class SculptKeybinds {
 
     public static final KeyMapping VALUE_PLUS      = makeKey("value_plus", GLFW.GLFW_KEY_UP);
     public static final KeyMapping VALUE_MINUS     = makeKey("value_minus", GLFW.GLFW_KEY_DOWN);
+    public static final KeyMapping DISPLAY_DELETE = makeKey("display_delete", GLFW.GLFW_KEY_DELETE);
+    public static final KeyMapping DISPLAY_COLLISION = makeKey("display_collision", GLFW.GLFW_KEY_K);
     public static final KeyMapping EDIT_ATTRIBUTES = makeKey("edit_attributes", GLFW.GLFW_KEY_KP_0);
     public static final KeyMapping TOGGLE_SYMMETRY   = makeUnbound("toggle_symmetry");
     public static final KeyMapping SET_SYMMETRY_AXIS = makeUnbound("set_symmetry_axis");
 
     public static final KeyMapping QUICK_FILL      = makeKey("quick_fill", GLFW.GLFW_KEY_KP_ADD);
     public static final KeyMapping QUICK_CLEAR     = makeKey("quick_clear", GLFW.GLFW_KEY_KP_SUBTRACT);
+    public static final KeyMapping EXIT_MODE       = makeUnbound("exit_mode");
     public static final KeyMapping DESELECT        = makeUnbound("deselect");
     public static final KeyMapping SELECT_DISPLAY_ENTITY = makeUnbound("select_display_entity");
     public static final KeyMapping PROJECTION_LAYER_UP   = makeUnbound("projection_layer_up");
@@ -78,12 +81,15 @@ public final class SculptKeybinds {
         event.register(PREVIEW_FLIP_Z);
         event.register(VALUE_PLUS);
         event.register(VALUE_MINUS);
+        event.register(DISPLAY_DELETE);
+        event.register(DISPLAY_COLLISION);
         event.register(EDIT_ATTRIBUTES);
         event.register(TOGGLE_SYMMETRY);
         event.register(SET_SYMMETRY_AXIS);
         event.register(QUICK_FILL);
         event.register(QUICK_CLEAR);
         event.register(DESELECT);
+        event.register(EXIT_MODE);
         event.register(SELECT_DISPLAY_ENTITY);
         event.register(PROJECTION_LAYER_UP);
         event.register(PROJECTION_LAYER_DOWN);

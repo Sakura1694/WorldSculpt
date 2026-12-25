@@ -50,6 +50,18 @@ final class DisplayStudio {
         return s;
     }
 
+    static BlockState fromItem(net.minecraft.world.item.BlockItem item,net.minecraft.world.item.ItemStack stack) {
+        var state=connected(item.getBlock().defaultBlockState());
+        var props=stack.getTagElement("BlockStateTag");
+        if (props!=null) for (var p:state.getProperties())
+            if (props.contains(p.getName())) state=withValue(state,p,props.getString(p.getName()));
+        return state;
+    }
+
+    private static <T extends Comparable<T>> BlockState withValue(BlockState s,Property<T> p,String value) {
+        return p.getValue(value).map(v->s.setValue(p,v)).orElse(s);
+    }
+
     static void spawn(ServerPlayer player, BlockState state, Vec3 pos) {
         var level=player.serverLevel();
         boolean pair=state.getBlock() instanceof DoorBlock || state.getBlock() instanceof DoublePlantBlock;
@@ -114,6 +126,70 @@ final class DisplayStudio {
         if (state.getBlock() instanceof FenceGateBlock) sound=on?SoundEvents.FENCE_GATE_OPEN:SoundEvents.FENCE_GATE_CLOSE;
         if (state.getBlock() instanceof CampfireBlock) sound=on?SoundEvents.FLINTANDSTEEL_USE:SoundEvents.FIRE_EXTINGUISH;
         p.level().playSound(null,d.blockPosition(),sound,SoundSource.BLOCKS,.8f,on?1f:.85f);
+    }
+
+    static void attribute(ServerPlayer player,Display anchor,BlockState next,boolean doubleDoor) {
+        var level=player.serverLevel();
+        var original=read(anchor);
+        var data=anchor.getPersistentData();
+        var changes=new ArrayList<SculptHistory.EntityChange>();
+        boolean door=original.getBlock() instanceof DoorBlock;
+        boolean linked=door && data.hasUUID("ws_pair");
+        boolean already=linked && data.getBoolean("ws_double");
+        boolean paired=door && (already || doubleDoor);
+        var members=new ArrayList<Display>();
+        members.add(anchor);
+        if (linked) {
+            var pair=data.getUUID("ws_pair");
+            for (int id:com.worldsculpt.common.DisplayIndex.of(level).members(pair))
+                if (id!=anchor.getId() && level.getEntity(id) instanceof Display.BlockDisplay other
+                        && other.getPersistentData().hasUUID("ws_pair") && pair.equals(other.getPersistentData().getUUID("ws_pair"))
+                        && read(other).is(original.getBlock())) members.add(other);
+        }
+        if ((linked && members.size()!=(already?4:2)) || paired && !linked) {
+            ServerEvents.syncPlayerState(player,"门扇不完整，请先加载整扇门或从方块重新创建",true);
+            return;
+        }
+        Vec3 offset=paired ? DisplayMirror.vector(anchor,Vec3.atLowerCornerOf(
+                com.worldsculpt.common.DoorLayout.beside(next).getNormal())) : Vec3.ZERO;
+        Vec3 up=linked ? DisplayMirror.vector(anchor,new Vec3(0,1,0)) : Vec3.ZERO;
+        Vec3 foot=linked && original.getValue(DoorBlock.HALF)==DoubleBlockHalf.UPPER ?
+                anchor.position().subtract(up) : anchor.position();
+        List<Integer> selected=new ArrayList<>();
+        for (var member:members) {
+            var old=DisplayCollisionUtil.captureFullNbt(member);
+            var current=read(member);
+            var state=next;
+            if (linked) {
+                boolean opposite=already && current.getValue(DoorBlock.HINGE)!=original.getValue(DoorBlock.HINGE);
+                if (opposite) state=com.worldsculpt.common.DoorLayout.opposite(state);
+                state=state.setValue(DoorBlock.HALF,current.getValue(DoorBlock.HALF));
+                var p=state.getValue(DoorBlock.HALF)==DoubleBlockHalf.UPPER ? foot.add(up) : foot;
+                if (opposite) p=p.add(offset);
+                member.teleportTo(p.x,p.y,p.z);
+                if (paired) member.getPersistentData().putBoolean("ws_double",true);
+            }
+            write(member,state);
+            selected.add(member.getId());
+            changes.add(new SculptHistory.EntityChange(member.getUUID(),old,DisplayCollisionUtil.captureFullNbt(member)));
+            if (paired && !already) {
+                var clone=DisplayCollisionUtil.captureFullNbt(member).copy();
+                clone.remove("UUID");
+                clone.getCompound("ForgeData").remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
+                clone.put("block_state",NbtUtils.writeBlockState(com.worldsculpt.common.DoorLayout.opposite(state)));
+                var other=new Display.BlockDisplay(EntityType.BLOCK_DISPLAY,level);
+                other.load(clone);
+                var p=member.position().add(offset);
+                other.setPos(p.x,p.y,p.z);
+                level.addFreshEntity(other);
+                selected.add(other.getId());
+                changes.add(new SculptHistory.EntityChange(other.getUUID(),null,DisplayCollisionUtil.captureFullNbt(other)));
+            }
+        }
+        SculptHistory.pushEntityChanges(player,level,paired?"编辑双开门":"展示方块属性",List.of(),changes);
+        if (paired && !already)
+            SculptNetwork.sendToPlayer(player,S2CDisplayStatePacket.selectIds(selected.stream().mapToInt(Integer::intValue).toArray()));
+        ServerEvents.syncPlayerState(player,paired?"已更新双开门":"已更新展示属性",false);
     }
 
     static void sampleItem(CompoundTag data, net.minecraft.world.item.ItemStack item, CompoundTag request) {

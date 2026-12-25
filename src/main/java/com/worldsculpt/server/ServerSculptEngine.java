@@ -80,6 +80,8 @@ public final class ServerSculptEngine {
         public final SculptRegion region = new SculptRegion();
         @Nullable public SculptClipboard clipboard = null;
         public String clipboardName = "剪贴板";
+        public int projectionId=-1;
+        @Nullable public SculptClipboard projectionSource;
         @Nullable public SculptRegion pendingMoveSource = null;
     }
 
@@ -151,6 +153,11 @@ public final class ServerSculptEngine {
             if (player.getServer() != null) {
                 syncLoanState(player, ProjectionLoanStorage.get(player.getServer()));
             }
+            return;
+        }
+        if (pkt.action==C2SActionPacket.ActionType.PROJECTION_FILL_LAYER &&
+                (!player.isCreative() || pkt.data.getBoolean("survival"))) {
+            SurvivalProjectionFill.start(player,getSession(player),pkt.data);
             return;
         }
         // Survival players can safely use Blueprint Projections and Projection Loans (with anti-dupe ledger)!
@@ -1274,6 +1281,10 @@ public final class ServerSculptEngine {
             syncState(player, "目标区块尚未加载，无法放置方块", true);
             return;
         }
+        if (loans.outstanding(level.dimension(),pos)) {
+            syncState(player, "该位置已有未结清的贷款，请先还款或拆除", true);
+            return;
+        }
         BlockState current = level.getBlockState(pos);
         if (current.equals(targetState)) {
             syncState(player, "该格方块已经与投影完全一致", false);
@@ -1386,7 +1397,7 @@ public final class ServerSculptEngine {
                 + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
     }
 
-    private static void refundPlayerItems(ServerPlayer player, net.minecraft.world.item.Item item, int count) {
+    static void refundPlayerItems(ServerPlayer player, net.minecraft.world.item.Item item, int count) {
         if (item == null || item == net.minecraft.world.item.Items.AIR || count <= 0) return;
         int maxStack = Math.max(1, item.getMaxStackSize());
         int left = count;
@@ -1440,7 +1451,7 @@ public final class ServerSculptEngine {
             else if (st.getBlock() != requiredBlock) continue; // Strictly enforce same-material!
 
             BlockState cur = level.getBlockState(bp);
-            if (!cur.isAir() && !cur.canBeReplaced()) continue;
+            if (loans.outstanding(level.dimension(),bp) || !cur.isAir() && !cur.canBeReplaced()) continue;
             validPos.add(bp);
             validStates.add(st);
         }
@@ -1923,7 +1934,11 @@ public final class ServerSculptEngine {
     private static void handleGeometryApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
         GeometryParams gp = GeometryParams.fromTag(d.getCompound("geo"));
         SculptPattern pattern = SculptPattern.parse(d.getString("pattern"));
-        List<BlockPos> points = gp.generate(GeometryParams.MAX_VOXELS);
+        List<BlockPos> points = gp.generate(GeometryParams.MAX_VOXELS+1);
+        if (points.size()>GeometryParams.MAX_VOXELS) {
+            syncState(player,"几何体超过 25 万格，请缩小尺寸或改为空心，未生成残缺部分",true);
+            return;
+        }
         Random rnd = new Random();
 
         SculptHistory.EditBatch batch = newBatch(player, level);

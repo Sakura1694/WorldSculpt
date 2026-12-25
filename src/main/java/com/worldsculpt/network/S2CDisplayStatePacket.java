@@ -55,6 +55,7 @@ public final class S2CDisplayStatePacket {
     public java.util.UUID group;
     public boolean interactive;
     public boolean solid;
+    public boolean doubleDoor;
 
     public static S2CDisplayStatePacket snapshot(int id, List<AABB> boxes, java.util.UUID group, boolean interactive) {
         var packet = new S2CDisplayStatePacket(KIND_COLLISION_STATE,new int[]{id},!boxes.isEmpty(),null,null);
@@ -85,6 +86,7 @@ public final class S2CDisplayStatePacket {
         }
         if (pkt.kind == KIND_COLLISION_STATE) {
             buf.writeBoolean(pkt.interactive);
+            buf.writeBoolean(pkt.doubleDoor);
             buf.writeBoolean(pkt.group != null);
             if (pkt.group != null) buf.writeUUID(pkt.group);
             buf.writeVarInt(pkt.collision.size());
@@ -117,6 +119,7 @@ public final class S2CDisplayStatePacket {
         if (kind == KIND_COLLISION_STATE) {
             packet.solid = isCut;
             packet.interactive = buf.readBoolean();
+            packet.doubleDoor = buf.readBoolean();
             if (buf.readBoolean()) packet.group = buf.readUUID();
             int n = buf.readVarInt();
             var shapes = new ArrayList<AABB>();

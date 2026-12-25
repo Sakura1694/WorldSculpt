@@ -86,6 +86,7 @@ public final class ClientState {
     public record CachedGhostBlock(int dx, int dy, int dz, boolean opaqueCube, List<TintedQuad> quads) {}
 
     public static final class GhostMesh {
+        public List<com.worldsculpt.common.VoxelOutline.Edge> outline=List.of();
         public int detailLevel = S2CPreviewDataPacket.DETAIL_FULL_BLOCKS;
         public List<CachedGhostBlock> fullBlocks = List.of();
         public List<PreviewVoxel> colorVoxels = List.of();
@@ -216,6 +217,7 @@ public final class ClientState {
     public String entityTemplateNameInput = "模板1";
 
     // Display Entity multi-selection, hover highlight, 3D Copy/Cut-Move preview & Text styling
+    public final Set<Integer> doubleDoors = new java.util.HashSet<>();
     public final Set<Integer> selectedDisplayIds = new LinkedHashSet<>();
     public int hoveredDisplayEntityId = -1;
     public int pivot;
@@ -359,6 +361,12 @@ public final class ClientState {
     }
 
     /** Closes the active display paste preview; if keepClipboard=true (copy mode), Ctrl+V can re-summon it anytime. */
+    public void exitToolMode() {
+        toolMode=ToolMode.NORMAL;
+        dismissDisplayPreview(false);
+        showToast("已回到常规建造模式",false);
+    }
+
     public void dismissDisplayPreview(boolean clearCache) {
         if (clearCache || displayPreviewIsCut) {
             clearDisplayPreview();
@@ -383,6 +391,7 @@ public final class ClientState {
         materials=List.of();
         interactive.clear();
         collisionBoxes.clear();
+        doubleDoors.clear();
         pendingOutlines.clear();
     }
     public final java.util.Map<Integer,List<AABB>> collisionBoxes = new java.util.HashMap<>();
@@ -391,6 +400,7 @@ public final class ClientState {
 
     public void removeOutline(int id) {
         collisionBoxes.remove(id);
+        doubleDoors.remove(id);
         pendingOutlines.remove(id);
     }
 
@@ -421,6 +431,7 @@ public final class ClientState {
         } else if (pkt.kind == S2CDisplayStatePacket.KIND_COLLISION_STATE) {
             for (int id : pkt.entityIds) {
                 removeOutline(id);
+                if (pkt.doubleDoor) doubleDoors.add(id);
                 if (pkt.solid) collisionBoxes.put(id,pkt.collision);
                 else if (!pkt.interactive && !pkt.collision.isEmpty()) pendingOutlines.put(id,pkt.collision);
                 if (pkt.group != null) groups.put(id,pkt.group); else groups.remove(id);
@@ -1027,8 +1038,17 @@ public final class ClientState {
                 } else {
                     geoParams.origin = getCurrentGeoOrigin();
                 }
-                List<BlockPos> pts = geoParams.generate(18_000);
-                for (BlockPos p : pts) worldVoxels.put(p, sampleActivePatternState(p));
+                if (q!=2) {
+                    List<BlockPos> pts=geoParams.generate(18_001);
+                    if (pts.size()<=18_000) for (BlockPos p:pts) {
+                        if (geoParams.shapeType==GeometryParams.SHAPE_LINE_CURVE && geoParams.terrainHug) {
+                            var level=Minecraft.getInstance().level;
+                            int y=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,p.getX(),p.getZ())-1;
+                            p=new BlockPos(p.getX(),y,p.getZ());
+                        }
+                        worldVoxels.put(p,sampleActivePatternState(p));
+                    }
+                }
             }
             case STACK -> {
                 if (q != 2 && selectionSnapshot != null && selectionSnapshot.hasData && selectionSnapshot.blockData.length > 0) {
@@ -1151,6 +1171,9 @@ public final class ClientState {
                 : (worldVoxels.size() <= 8_000 ? S2CPreviewDataPacket.DETAIL_FULL_BLOCKS
                 : (worldVoxels.size() <= 24_000 ? S2CPreviewDataPacket.DETAIL_COLOR_BOXES : S2CPreviewDataPacket.DETAIL_BOX_ONLY)));
         liveMesh = buildGhostMeshFromMap(worldVoxels, autoTier);
+        if (q!=1 && (liveSubMode==LiveSubMode.SPLINE || liveSubMode==LiveSubMode.NATURE || liveSubMode==LiveSubMode.EXTRUDE)) {
+            liveMesh.outline=com.worldsculpt.common.VoxelOutline.build(worldVoxels.keySet());
+        }
         if (liveSubMode == LiveSubMode.EXTRUDE && extrudeDepth < 0 && !liveMesh.colorVoxels.isEmpty()) {
             List<PreviewVoxel> redVoxels = new ArrayList<>(liveMesh.colorVoxels.size());
             for (PreviewVoxel v : liveMesh.colorVoxels) {
@@ -1178,7 +1201,7 @@ public final class ClientState {
                         + (geoParams.capBottom ? 1 : 0) * 353L + (geoParams.capTop ? 1 : 0) * 373L
                         + geoParams.domeMode * 401L + geoParams.curveType * 431L
                         + geoParams.curveArchHeight * 457L + geoParams.curveThickness * 479L
-                        + geoParams.torusMajorRadius * 503L + geoParams.torusMinorRadius * 521L;
+                        + geoParams.torusMajorRadius * 503L + geoParams.torusMinorRadius * 521L + (geoParams.terrainHug ? 541L : 0L);
             }
             case STACK -> {
                 h = h * 31 + stackCount * 17L + getEffectiveStackDirection().ordinal();

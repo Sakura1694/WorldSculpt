@@ -18,6 +18,11 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
 import java.util.*;
+import com.worldsculpt.common.*;
+import com.worldsculpt.network.S2CFillReport;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.properties.*;
+import net.minecraft.world.level.Level;
 
 public final class WorldSculptV3Test {
     static void check(boolean ok, String label) {
@@ -99,6 +104,65 @@ public final class WorldSculptV3Test {
         check(draft.preview().getString().equals("石\n木"),"legacy formatting codes");
     }
 
+    static void testProjection() {
+        check(Arrays.equals(SurvivalProjectionFill.bounds(0,2,6),new int[]{0,6}),"all layers");
+        check(Arrays.equals(SurvivalProjectionFill.bounds(1,2,6),new int[]{2,3}),"single layer");
+        check(Arrays.equals(SurvivalProjectionFill.bounds(2,2,6),new int[]{0,3}),"through layer");
+        check(Arrays.equals(SurvivalProjectionFill.bounds(1,8,6),new int[]{5,6}),"clamped top");
+        check(SurvivalProjectionFill.cost(Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE,SlabType.DOUBLE))==2,"double slab cost");
+        check(SurvivalProjectionFill.cost(Blocks.CANDLE.defaultBlockState().setValue(BlockStateProperties.CANDLES,4))==4,"candle cost");
+        var owner=UUID.randomUUID();
+        var dim=Level.OVERWORLD;
+        var pos=BlockPos.ZERO;
+        var ledger=new ProjectionLoanStorage();
+        ledger.recordLoan(owner,dim,pos,"minecraft:oak_door",1,0,pos.above());
+        ledger.recordLoan(owner,dim,pos.east(),"minecraft:stone_slab",2,0,null);
+        check(ledger.applyRepayment(owner,"minecraft:stone_slab",1)==1,"part repayment");
+        ledger=ProjectionLoanStorage.load(ledger.save(new CompoundTag()));
+        check(ledger.getTotalDebt(owner)==2 && ledger.lookup(dim,pos.east()).paid()==1,"reload part payment");
+        check(ledger.consumeUnpaidOnBreak(dim,pos.above()).units()==1 && !ledger.outstanding(dim,pos)
+                && ledger.consumeUnpaidOnBreak(dim,pos)==null,"both halves release only once");
+        check(ledger.applyRepayment(owner,"minecraft:stone_slab",2)==1 && !ledger.outstanding(dim,pos.east())
+                && ledger.getTotalDebt(owner)==0,"release on payment");
+        var report=new S2CFillReport(11,true,true,42,32,10,4,"完成",List.of(new S2CFillReport.Row("minecraft:stone",15,10)));
+        var buf=new FriendlyByteBuf(Unpooled.buffer());
+        S2CFillReport.encode(report,buf);
+        check(report.equals(S2CFillReport.decode(buf)),"server report roundtrip");
+        buf.release();
+        System.out.println("Projection passed: layer ranges, ledger, paired blocks, repayment and report");
+    }
+
+    static void testPreview() {
+        check(VoxelOutline.build(Set.of(BlockPos.ZERO,BlockPos.ZERO.east())).size()==12,"no coplanar seams");
+        check(VoxelOutline.build(Set.of(BlockPos.ZERO,BlockPos.ZERO.east(),BlockPos.ZERO.south())).size()==18,"concave outline");
+        var p=new GeometryParams();
+        p.shapeType=GeometryParams.SHAPE_TORUS;
+        for (p.axis=0;p.axis<3;p.axis++) {
+            var surface=new GeometrySurface(p);
+            check(!surface.faces.isEmpty() && !surface.edges.isEmpty(),"missing torus");
+            double high=0,outer=0,inner=100;
+            for (var f:surface.faces) {
+                var v=f.a();
+                double y=switch(p.axis) { case 1->v.x; case 2->v.z; default->v.y; };
+                double r=Math.sqrt(v.lengthSqr()-y*y);
+                check(Math.abs(Math.hypot(r-10,y)-3.35)<1e-6,"tube contour");
+                outer=Math.max(outer,r); inner=Math.min(inner,r); high=Math.max(high,y);
+            }
+            check(high>3.34 && outer>13.34 && inner<6.66,"tube thickness and hole");
+        }
+        for (var dir:Direction.Plane.HORIZONTAL) {
+            var sign=Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING,dir);
+            var other=DoorLayout.opposite(sign);
+            check(DoorLayout.beside(other)==DoorLayout.beside(sign).getOpposite() &&
+                    other.getValue(DoorBlock.HINGE)!=sign.getValue(DoorBlock.HINGE),"matching leaf");
+        }
+        var stack=new net.minecraft.world.item.ItemStack(Blocks.OAK_DOOR);
+        stack.getOrCreateTagElement("BlockStateTag").putString("hinge","right");
+        check(DisplayStudio.fromItem((net.minecraft.world.item.BlockItem)stack.getItem(),stack)
+                .getValue(DoorBlock.HINGE)==DoorHingeSide.RIGHT,"held block state");
+        System.out.println("Preview passed: three torus axes, held state, four door orientations");
+    }
+
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
@@ -108,6 +172,8 @@ public final class WorldSculptV3Test {
                 && !com.worldsculpt.client.ItemContours.fixed("gui"),"fixed display names");
         sword();
         draft();
+        testProjection();
+        testPreview();
         var index=new DisplayIndex();
         var wide=new AABB(-32,0,-4,40,2,5);
         var edge=new AABB(38,1,0,42,4,2);

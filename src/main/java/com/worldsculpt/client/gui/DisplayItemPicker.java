@@ -34,6 +34,7 @@ final class DisplayItemPicker extends Screen {
         CompoundTag tag = new CompoundTag();
         tag.putString("op", "spawn_item");
         if (fromList) tag.putString("itemId",BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+        tag.putBoolean("asItem",Screen.hasShiftDown());
         ItemContours.attach(tag,stack);
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP,tag));
     }

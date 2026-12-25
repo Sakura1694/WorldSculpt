@@ -115,6 +115,7 @@ public final class ClientProjection {
     public boolean active = false;
     public boolean visible = true;
     public boolean positioningMode = false;
+    public int projectionId=-1;
     public String name = "";
     public int sizeX = 0, sizeY = 0, sizeZ = 0;
     public int totalNonAir = 0;
@@ -361,6 +362,8 @@ public final class ClientProjection {
             try {
                 DecodedData decoded = decodePayload(full.toByteArray());
                 applyDecoded(decoded,(transferId & 0x40000000)!=0);
+                projectionId=transferId;
+                com.worldsculpt.client.gui.SurvivalFillScreen.clear();
             } catch (Exception e) {
                 ClientState.get().showToast("蓝图投影解压失败: " + e.getMessage(), true);
             }

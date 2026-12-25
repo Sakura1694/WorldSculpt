@@ -32,6 +32,18 @@ public final class ServerEvents {
     private static final Map<UUID, List<String>> PLAYER_HISTORY = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> IN_SYMMETRY_OP = ThreadLocal.withInitial(() -> false);
 
+    static boolean allowProjectionPlace(ServerPlayer player,java.util.List<net.minecraftforge.common.util.BlockSnapshot> snapshots) {
+        boolean before=IN_SYMMETRY_OP.get();
+        IN_SYMMETRY_OP.set(true);
+        try {
+            return snapshots.size()==1 ?
+                    !net.minecraftforge.event.ForgeEventFactory.onBlockPlace(player,snapshots.get(0),net.minecraft.core.Direction.UP) :
+                    !net.minecraftforge.event.ForgeEventFactory.onMultiBlockPlace(player,snapshots,net.minecraft.core.Direction.UP);
+        } finally {
+            IN_SYMMETRY_OP.set(before);
+        }
+    }
+
     public static BuilderCapabilities getCaps(ServerPlayer player) {
         return PLAYER_CAPS.computeIfAbsent(player.getUUID(), id -> new BuilderCapabilities());
     }
@@ -221,19 +233,37 @@ public final class ServerEvents {
         if (!(event.getLevel() instanceof ServerLevel level)) return;
 
         // Anti-dupe safeguard for unpaid Blueprint Projection Loan blocks (works for ALL players including Survival!):
-        // Mining an unpaid loaned block drops NO items and automatically cancels 1 unit of debt for its owner!
+        // Cancel only outstanding units. A previously paid portion may be returned.
         BlockPos brokenPos = event.getPos();
         if (level.getServer() != null) {
             ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
+            var marker=loans.lookup(level.dimension(),brokenPos);
+            if (marker!=null && !marker.blockId().equals(net.minecraft.core.registries.BuiltInRegistries.BLOCK
+                    .getKey(event.getState().getBlock()).toString())) return;
+            if (marker!=null && marker.partner()!=null &&
+                    (!level.isLoaded(marker.primary()) || !level.isLoaded(marker.partner())
+                     || !level.mayInteract(sp,marker.primary()) || !level.mayInteract(sp,marker.partner()))) {
+                event.setCanceled(true);
+                return;
+            }
             ProjectionLoanStorage.LoanedBlock unpaid = loans.consumeUnpaidOnBreak(level.dimension(), brokenPos);
             if (unpaid != null) {
                 event.setCanceled(true);
+                if (unpaid.partner()!=null) {
+                    var other=brokenPos.equals(unpaid.primary())?unpaid.partner():unpaid.primary();
+                    if (level.getBlockState(other).is(event.getState().getBlock()))
+                        SculptHistory.setBlockRaw(level,other,Blocks.AIR.defaultBlockState(),null,Block.UPDATE_CLIENTS|Block.UPDATE_KNOWN_SHAPE);
+                }
                 SculptHistory.setBlockRaw(level, brokenPos, Blocks.AIR.defaultBlockState(), null, Block.UPDATE_ALL);
+                if (unpaid.paid()>0) {
+                    var block=net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(new net.minecraft.resources.ResourceLocation(unpaid.blockId()));
+                    Block.popResource(level,brokenPos,new net.minecraft.world.item.ItemStack(block,unpaid.paid()));
+                }
                 ServerPlayer ownerPlayer = level.getServer().getPlayerList().getPlayer(unpaid.owner());
                 if (ownerPlayer != null) {
                     ServerSculptEngine.syncLoanState(ownerPlayer, loans);
                     if (ownerPlayer == sp) {
-                        ServerEvents.syncPlayerState(sp, "已拆除未还清的贷款方块：无掉落，自动核销 1 格欠款（剩余 " + loans.getTotalDebt(sp.getUUID()) + "）", false);
+                        ServerEvents.syncPlayerState(sp, "已拆除未还清的贷款方块：退回已付部分，核销 "+unpaid.units()+" 件欠款（剩余 " + loans.getTotalDebt(sp.getUUID()) + "）", false);
                     }
                 }
                 return;

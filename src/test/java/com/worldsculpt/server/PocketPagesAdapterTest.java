@@ -170,6 +170,42 @@ public final class PocketPagesAdapterTest {
         if (!cond) throw new AssertionError("FAILED: " + msg);
     }
 
+    static void testFill(ServerPlayer p) {
+        var dim=Level.OVERWORLD;
+        var loans=new ProjectionLoanStorage();
+        loans.setCreditLimit(1);
+        var bill=new SurvivalProjectionFill.Bill();
+        var targets=new ArrayList<SurvivalProjectionFill.Target>();
+        for (int x=0;x<4;x++) targets.add(new SurvivalProjectionFill.Target(
+                new SurvivalProjectionFill.Cell(new BlockPos(x,65,1),net.minecraft.world.level.block.Blocks.STONE.defaultBlockState()),null,1));
+        var inv=p.getInventory();
+        inv.items.set(0,new ItemStack(Items.STONE,2));
+        check(bill.settle(p,loans,dim,targets,false,t->true)==null,"Stock only");
+        check(bill.paid==2 && bill.placed==2 && bill.borrowed==0 && bill.missing("minecraft:stone")==2
+                && inv.countItem(Items.STONE)==0,"Stock first, partial fill");
+        bill=new SurvivalProjectionFill.Bill();
+        inv.items.set(0,new ItemStack(Items.STONE,1));
+        check(bill.settle(p,loans,dim,targets,true,t->t!=targets.get(0))==null,"Credit");
+        check(bill.skipped==1 && bill.paid==1 && bill.borrowed==1 && bill.placed==2 && bill.missing("minecraft:stone")==1
+                && loans.outstanding(dim,new BlockPos(2,65,1)) && loans.getTotalDebt(p.getUUID())==1,"Protection and credit cap");
+        bill=new SurvivalProjectionFill.Bill();
+        inv.items.set(0,new ItemStack(Items.STONE,1));
+        check(bill.settle(p,loans,dim,targets,true,t->false)==null && inv.countItem(Items.STONE)==1
+                && bill.placed==0 && bill.borrowed==0,"Refund denied placement");
+        inv.clearContent();
+        inv.items.set(0,new ItemStack(Items.STONE_SLAB,1));
+        bill=new SurvivalProjectionFill.Bill();
+        var two=new SurvivalProjectionFill.Target(new SurvivalProjectionFill.Cell(BlockPos.ZERO,
+                net.minecraft.world.level.block.Blocks.STONE_SLAB.defaultBlockState()),null,2);
+        for (int i=0;i<2;i++) check(bill.settle(p,loans,dim,java.util.List.of(two),false,t->true)==null,"Slabs");
+        check(bill.missing("minecraft:stone_slab")==3 && inv.countItem(Items.STONE_SLAB)==1,"Refund once across batches");
+        loans.setCreditLimit(2);
+        bill=new SurvivalProjectionFill.Bill();
+        check(bill.settle(p,loans,dim,java.util.List.of(two),true,t->true)==null && bill.borrowed==1
+                && bill.paid==1 && loans.lookup(dim,BlockPos.ZERO).paid()==1,"Partly financed double slab");
+        System.out.println("Survival bill passed: stock, credit, denied placement, refund and multi-unit batches");
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -190,6 +226,7 @@ public final class PocketPagesAdapterTest {
 
         // 2. Vanilla mode (PocketPages not installed)
         PocketPagesAdapter.configureForTest(() -> false, null, null, true);
+        testFill(makeFakePlayer(UUID.randomUUID()));
         player.getInventory().items.set(0, new ItemStack(Items.STONE_BRICKS, 5));
         player.getInventory().offhand.set(0, new ItemStack(Items.STONE_BRICKS, 3));
         player.getInventory().items.set(1, makeShulkerWith(new ItemStack(Items.STONE_BRICKS, 4)));

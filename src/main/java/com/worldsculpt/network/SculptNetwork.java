@@ -11,7 +11,7 @@ import net.minecraftforge.network.simple.SimpleChannel;
 import java.util.Optional;
 
 public final class SculptNetwork {
-    private static final String PROTOCOL_VERSION = "6";
+    private static final String PROTOCOL_VERSION = "7";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(WorldSculptMod.MODID, "main"),
@@ -60,6 +60,9 @@ public final class SculptNetwork {
         CHANNEL.registerMessage(packetId++, S2CMaterialStockPacket.class,
                 S2CMaterialStockPacket::encode, S2CMaterialStockPacket::decode, S2CMaterialStockPacket::handle,
                 Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+
+        CHANNEL.registerMessage(packetId++, S2CFillReport.class,
+                S2CFillReport::encode,S2CFillReport::decode,S2CFillReport::handle,Optional.of(NetworkDirection.PLAY_TO_CLIENT));
 
         CHANNEL.registerMessage(packetId++, S2CSharedProjectionPacket.class,
                 S2CSharedProjectionPacket::encode, S2CSharedProjectionPacket::decode, S2CSharedProjectionPacket::handle,

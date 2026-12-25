@@ -87,6 +87,7 @@ public final class DisplayCollisionUtil {
         var packet=com.worldsculpt.network.S2CDisplayStatePacket.snapshot(d.getId(), boxes,
                 pd.hasUUID("ws_group") ? pd.getUUID("ws_group") : null, pd.getBoolean("ws_use"));
         packet.solid=hasCollision(d);
+        packet.doubleDoor=pd.getBoolean("ws_double");
         return packet;
     }
 

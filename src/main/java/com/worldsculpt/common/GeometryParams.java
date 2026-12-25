@@ -126,7 +126,7 @@ public final class GeometryParams {
      * Generates all voxel positions in world coordinates for this geometry.
      */
     public List<BlockPos> generate(int maxVoxels) {
-        int limit = Math.min(MAX_VOXELS, Math.max(100, maxVoxels));
+        int limit = Math.min(MAX_VOXELS+1, Math.max(100, maxVoxels));
         return switch (shapeType) {
             case SHAPE_SPHERE_DOME -> generateSphereDome(limit);
             case SHAPE_LINE_CURVE -> generateCurve(limit);
@@ -135,9 +135,17 @@ public final class GeometryParams {
         };
     }
 
+    double ease(double t) {
+        return switch (slopeMode) {
+            case SLOPE_CONCAVE -> Math.pow(t,.58);
+            case SLOPE_CONVEX -> 1-Math.sqrt(Math.max(0,1-t*t));
+            default -> t;
+        };
+    }
+
     private List<BlockPos> generateNgonFrustum(int limit) {
         List<BlockPos> out = new ArrayList<>();
-        int maxR = Math.max(Math.max(bottomRadiusX, bottomRadiusZ), Math.max(topRadiusX, topRadiusZ)) + 1;
+        double extent=sides<3?1:1/Math.cos(Math.PI/sides);
         int h = Math.max(1, height);
         double rotRad = Math.toRadians(rotationDeg);
         double cosR = Math.cos(-rotRad);
@@ -148,11 +156,7 @@ public final class GeometryParams {
         double[] rzLayer = new double[h];
         for (int y = 0; y < h; y++) {
             double t = (h == 1) ? 0.0 : (double) y / (double) (h - 1);
-            double ease = switch (slopeMode) {
-                case SLOPE_CONCAVE -> Math.pow(t, 0.58);       // fast inward taper -> graceful concave Chinese roof
-                case SLOPE_CONVEX  -> 1.0 - Math.sqrt(Math.max(0.0, 1.0 - t * t)); // convex dome/bell profile
-                default -> t;                                  // linear pyramid / frustum / cone
-            };
+            double ease = ease(t);
             rxLayer[y] = bottomRadiusX + (topRadiusX - bottomRadiusX) * ease;
             rzLayer[y] = bottomRadiusZ + (topRadiusZ - bottomRadiusZ) * ease;
         }
@@ -161,8 +165,7 @@ public final class GeometryParams {
         for (int y = 0; y < h; y++) {
             double rx = rxLayer[y];
             double rz = rzLayer[y];
-            int bound = (int) Math.ceil(Math.max(rx, rz)) + 1;
-            if (bound > maxR) bound = maxR;
+            int bound=(int)Math.ceil((Math.max(rx,rz)+.45)*extent);
 
             boolean isCapLayer = (y == 0 && capBottom) || (y == h - 1 && capTop);
 
