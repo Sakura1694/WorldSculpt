@@ -252,7 +252,7 @@ public final class ClientInit {
 
             // Live crosshair hover highlight detection for Display Entities — ONLY when in Display Workshop or editing entities!
             if (mc.screen == null && state.isDisplayWorkshopActive()) {
-                Display hovered = ClientState.raytraceDisplayEntity(24.0);
+                Display hovered = ClientState.raytraceDisplayEntity(ClientState.getToolReach());
                 state.hoveredDisplayEntityId = hovered != null ? hovered.getId() : -1;
             } else {
                 state.hoveredDisplayEntityId = -1;
@@ -370,7 +370,7 @@ public final class ClientInit {
                 SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.REDO));
             }
             while (SculptKeybinds.SELECT_DISPLAY_ENTITY.consumeClick()) {
-                Display hit = ClientState.raytraceDisplayEntity(24.0);
+                Display hit = ClientState.raytraceDisplayEntity(ClientState.getToolReach());
                 if (hit != null) {
                     int id = hit.getId();
                     if (Screen.hasShiftDown()) {
@@ -497,8 +497,7 @@ public final class ClientInit {
                     WorldSculptScreen.openSelectedProperties();
                     continue;
                 }
-                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 16.0;
-                BlockHitResult hit = ClientState.raytraceBlock(reach);
+                BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                 if (hit != null || state.hasSelection) {
                     if (state.hasSelection) {
                         SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
@@ -511,13 +510,13 @@ public final class ClientInit {
             while (SculptKeybinds.TOGGLE_SYMMETRY.consumeClick()) {
                 state.caps.symmetryEnabled = !state.caps.symmetryEnabled;
                 if (state.caps.symmetryEnabled && state.caps.symmetryOrigin.equals(BlockPos.ZERO)) {
-                    BlockHitResult hit = ClientState.raytraceBlock(24.0);
+                    BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                     state.caps.symmetryOrigin = hit != null ? hit.getBlockPos() : mc.player.blockPosition();
                 }
                 state.pushCapabilitiesToServer(state.caps.symmetryEnabled ? "已开启【对称建造】" : "已关闭对称建造");
             }
             while (SculptKeybinds.SET_SYMMETRY_AXIS.consumeClick()) {
-                BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                 BlockPos target = hit != null ? hit.getBlockPos() : mc.player.blockPosition();
                 state.caps.symmetryOrigin = target;
                 state.caps.symmetryEnabled = true;
@@ -772,7 +771,7 @@ public final class ClientInit {
             }
             if (Screen.hasAltDown() && state.hasSelectedDisplays()) {
                 event.setCanceled(true);
-                float d = dir * 0.1f;
+                float d = dir * state.displayScaleStep;
                 CompoundTag t = new CompoundTag();
                 t.putString("op", "modify");
                 t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
@@ -780,7 +779,19 @@ public final class ClientInit {
                 state.putPivot(t);
                 t.putFloat("dsx", d); t.putFloat("dsy", d); t.putFloat("dsz", d);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-                state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+0.1" : "-0.1"), false);
+                String stepTxt = String.format(java.util.Locale.ROOT, "%.2f", state.displayScaleStep).replaceAll("0+$", "").replaceAll("\\.$", "");
+                state.showToast("批量缩放 " + state.selectedDisplayIds.size() + " 个实体 " + (dir > 0 ? "+" : "-") + stepTxt, false);
+                return;
+            }
+            if (Screen.hasAltDown() && state.toolMode == ClientState.ToolMode.SELECTION && state.hasSelection) {
+                event.setCanceled(true);
+                Direction lookDir = ClientState.getLookCardinalDirection(mc.player);
+                CompoundTag t = new CompoundTag();
+                t.putInt("dir", lookDir.get3DDataValue());
+                t.putInt("amt", 1);
+                C2SActionPacket.ActionType act = dir > 0 ? C2SActionPacket.ActionType.EXPAND : C2SActionPacket.ActionType.CONTRACT;
+                SculptNetwork.sendToServer(new C2SActionPacket(act, t));
+                state.showToast("选区沿 " + ClientState.formatDirectionCN(lookDir) + (dir > 0 ? " 扩张 1 格" : " 收缩 1 格"), false);
                 return;
             }
 
@@ -1083,7 +1094,7 @@ public final class ClientInit {
                 // 0. Biome Brush Eyedropper (Shift+Middle-Click picks biome at aimed block or player feet!)
                 if (state.toolMode == ClientState.ToolMode.BRUSH && state.brushType == ClientState.BRUSH_BIOME
                         && (shift || !selectIsMid)) {
-                    BlockHitResult bHit = ClientState.raytraceBlock(72.0);
+                    BlockHitResult bHit = ClientState.raytraceBlock(ClientState.getToolReach());
                     BlockPos samplePos = bHit != null ? bHit.getBlockPos() : mc.player.blockPosition();
                     String pickedId = com.worldsculpt.client.gui.BiomePickerScreen.getBiomeIdAt(samplePos);
                     if (pickedId != null) {
@@ -1136,7 +1147,7 @@ public final class ClientInit {
                 }
 
                 if (shift || ctrl || (!selectIsMid && state.toolMode != ClientState.ToolMode.NORMAL)) {
-                    BlockHitResult hit = ClientState.raytraceBlock(64.0);
+                    BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                     if (hit != null) {
                         Block block = mc.level.getBlockState(hit.getBlockPos()).getBlock();
                         ResourceLocation id = ForgeRegistries.BLOCKS.getKey(block);
@@ -1164,7 +1175,7 @@ public final class ClientInit {
 
             // === MODE 1: SELECTION MODE ===
             if (state.toolMode == ClientState.ToolMode.SELECTION) {
-                double reach = state.caps.infiniteReach ? state.caps.reachDistance : 64.0;
+                double reach = ClientState.getToolReach();
                 if (event.isAttack() || event.isUseItem()) {
                     event.setCanceled(true);
                     event.setSwingHand(true);
@@ -1202,7 +1213,7 @@ public final class ClientInit {
                     event.setCanceled(true);
                     event.setSwingHand(true);
                     if (state.randomStampActive) {
-                        BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                        BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                         if (hit != null) {
                             CompoundTag t = new CompoundTag();
                             ListTag names = new ListTag();
@@ -1275,6 +1286,89 @@ public final class ClientInit {
                 if (bhr != null) {
                     projLocal.onBlockChanged(bhr.getBlockPos());
                     projLocal.onBlockChanged(bhr.getBlockPos().relative(bhr.getDirection()));
+                }
+            }
+
+            // === v3.3.0 QUICK-BUILD (LINE / PLANE / EXTEND WAND) & 3D RULER CLICKS ===
+            if (state.toolMode == ClientState.ToolMode.NORMAL && state.quickBuildMode != ClientState.QUICK_NONE) {
+                BlockHitResult qHit = ClientState.raytraceBlock(ClientState.getToolReach());
+                if (state.quickBuildMode == ClientState.QUICK_RULER) {
+                    if (event.isUseItem() && qHit != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(true);
+                        BlockPos bp = qHit.getBlockPos();
+                        if (state.rulerStart == null) {
+                            state.rulerStart = bp;
+                            state.showToast("3D 测距起点已定于 (" + bp.getX() + "," + bp.getY() + "," + bp.getZ() + ") — 移动准星实时量距，左键清除", false);
+                        } else {
+                            int dx = Math.abs(bp.getX() - state.rulerStart.getX());
+                            int dy = Math.abs(bp.getY() - state.rulerStart.getY());
+                            int dz = Math.abs(bp.getZ() - state.rulerStart.getZ());
+                            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                            state.showToast(String.format(java.util.Locale.ROOT,
+                                    "测距结果: 直线 %.2f 格 | ΔX:%d ΔY:%d ΔZ:%d | %s（已重置新起点）",
+                                    dist, dx, dy, dz, ClientState.formatSelectionParity(state.rulerStart, bp)), false);
+                            state.rulerStart = bp;
+                        }
+                        return;
+                    }
+                    if (event.isAttack() && state.rulerStart != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(false);
+                        state.rulerStart = null;
+                        state.showToast("已清除 3D 测距线", false);
+                        return;
+                    }
+                } else if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
+                    if (event.isAttack() && state.quickBuildStart != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(false);
+                        state.quickBuildStart = null;
+                        state.showToast("已取消当前拉线/铺面起点", false);
+                        return;
+                    }
+                    if (event.isUseItem() && qHit != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(true);
+                        BlockPos target = qHit.getBlockPos().relative(qHit.getDirection());
+                        if (state.quickBuildStart == null) {
+                            state.quickBuildStart = target;
+                            state.showToast((state.quickBuildMode == ClientState.QUICK_LINE ? "拉线" : "铺面")
+                                    + "起点已定于 (" + target.getX() + "," + target.getY() + "," + target.getZ() + ") — 移动准星看预览，再右键确认 / 左键取消", false);
+                        } else {
+                            CompoundTag t = new CompoundTag();
+                            t.putString("op", "quick_build");
+                            t.putString("mode", state.quickBuildMode == ClientState.QUICK_LINE ? "line" : "plane");
+                            t.putLong("posA", state.quickBuildStart.asLong());
+                            t.putLong("posB", target.asLong());
+                            t.putBoolean("usePalette", state.quickBuildUsePalette);
+                            t.putString("pattern", state.buildPatternString());
+                            t.putString("fallbackBlock", state.activePattern.isEmpty() ? "minecraft:stone" : state.activePattern.get(0).blockId);
+                            BlockState exact = ClientState.resolvePlacementState(mc, mc.player.getMainHandItem(), qHit);
+                            if (exact != null) t.putString("exactState", net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(exact));
+                            SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                            state.quickBuildStart = null;
+                        }
+                        return;
+                    }
+                } else if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
+                    if (event.isUseItem() && qHit != null) {
+                        event.setCanceled(true);
+                        event.setSwingHand(true);
+                        CompoundTag t = new CompoundTag();
+                        t.putString("op", "quick_build");
+                        t.putString("mode", "extend_wand");
+                        t.putLong("posA", qHit.getBlockPos().asLong());
+                        t.putLong("posB", qHit.getBlockPos().asLong());
+                        t.putInt("face", qHit.getDirection().ordinal());
+                        t.putBoolean("usePalette", state.quickBuildUsePalette);
+                        t.putString("pattern", state.buildPatternString());
+                        t.putString("fallbackBlock", state.activePattern.isEmpty() ? "minecraft:stone" : state.activePattern.get(0).blockId);
+                        BlockState exact = ClientState.resolvePlacementState(mc, mc.player.getMainHandItem(), qHit);
+                        if (exact != null) t.putString("exactState", net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(exact));
+                        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                        return;
+                    }
                 }
             }
 
@@ -1465,7 +1559,7 @@ public final class ClientInit {
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.FLOOD_FILL_APPLY, wt));
                 return;
             }
-            BlockHitResult hit = ClientState.raytraceBlock(72.0);
+            BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
             if (hit == null) {
                 if (showMissToast) state.showToast("请将准星对准 72 格内的方块再涂刷", true);
                 return;
@@ -1577,7 +1671,7 @@ public final class ClientInit {
                     SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DEFORM_APPLY, t));
                 }
                 case EXTRUDE -> {
-                    BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                    BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                     if (hit != null) {
                         CompoundTag t = new CompoundTag();
                         t.putLong("pos", hit.getBlockPos().asLong());
@@ -1645,17 +1739,25 @@ public final class ClientInit {
                 event.getGuiGraphics().drawCenteredString(mc.font,"右键开关",mc.getWindow().getGuiScaledWidth()/2,
                         mc.getWindow().getGuiScaledHeight()-64,0xc0dcffff);
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
-                    || state.hasSelectedDisplays() || state.displayPreviewActive
+                    || state.hasSelectedDisplays() || state.displayPreviewActive || state.displaySpiralPreviewActive
                     || (proj.active && proj.visible) || state.lightOverlayEnabled
-                    || state.biomeOverlayEnabled;
+                    || state.biomeOverlayEnabled || state.placePreviewInvalid
+                    || state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
             long now = System.currentTimeMillis();
             boolean showToast = now < state.toastExpireMs && !state.toastMessage.isEmpty();
             boolean showHoverPill = state.isDisplayWorkshopActive() && state.hoveredDisplayEntityId >= 0;
             boolean showProjPill = !showHoverPill && proj.active && proj.visible && !proj.positioningMode && proj.hoveredBlock != null;
             boolean showCompass = cfg.compassVisible;
-            ClientState.ShiftNudgeTarget shiftNudge = Screen.hasShiftDown()
-                    ? ClientState.getActiveShiftNudgeTarget(mc) : null;
-            if (!showCard && !showToast && !showHoverPill && !showProjPill && !showCompass && shiftNudge == null) return;
+            ClientState.ShiftNudgeTarget shiftNudge = null;
+            if (Screen.hasShiftDown()) {
+                shiftNudge = ClientState.getActiveShiftNudgeTarget(mc);
+            } else if (Screen.hasAltDown()) {
+                shiftNudge = ClientState.getActiveAltExpandTarget(mc);
+            }
+            boolean showShiftPlaceHint = !showHoverPill && !showProjPill && state.placePreviewNeedsShift;
+            boolean showQuickPill = state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
+            if (!showCard && !showToast && !showHoverPill && !showProjPill && !showCompass
+                    && shiftNudge == null && !showShiftPlaceHint && !showQuickPill) return;
 
             GuiGraphics gg = event.getGuiGraphics();
             Font font = mc.font;
@@ -1666,6 +1768,8 @@ public final class ClientInit {
             if (showCompass) {
                 renderTopCompassBar(gg, font, mc, screenW);
             }
+
+            int nextPillY = screenH / 2 + 12;
 
             // A. Crosshair-Adjacent Display Entity Hover Pill (ONLY in Display Workshop!)
             if (showHoverPill) {
@@ -1678,10 +1782,10 @@ public final class ClientInit {
                             : ("§a● 可交互: " + ClientState.getDisplayShortName(disp) + " §7| §b按 " + selK + " 选中 §7/ §eShift多选");
                     int pw = font.width(pill) + 12;
                     int px = (screenW - pw) / 2;
-                    int py = screenH / 2 + 12;
-                    gg.fill(px, py, px + pw, py + 14, 0xCC101722);
-                    gg.renderOutline(px, py, pw, 14, isSel ? 0xFFFFD84D : 0xFF55FF88);
-                    gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
+                    gg.fill(px, nextPillY, px + pw, nextPillY + 14, 0xCC101722);
+                    gg.renderOutline(px, nextPillY, pw, 14, isSel ? 0xFFFFD84D : 0xFF55FF88);
+                    gg.drawCenteredString(font, pill, screenW / 2, nextPillY + 3, 0xFFFFFFFF);
+                    nextPillY += 16;
                 }
             } else if (showProjPill) {
                 // B. Crosshair-Adjacent Blueprint Projection Block Comparison Pill
@@ -1709,28 +1813,59 @@ public final class ClientInit {
                 }
                 int pw = font.width(pill) + 12;
                 int px = (screenW - pw) / 2;
-                int py = screenH / 2 + 12;
-                gg.fill(px, py, px + pw, py + 14, 0xD0101722);
-                gg.renderOutline(px, py, pw, 14, borderColor);
-                gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
+                gg.fill(px, nextPillY, px + pw, nextPillY + 14, 0xD0101722);
+                gg.renderOutline(px, nextPillY, pw, 14, borderColor);
+                gg.drawCenteredString(font, pill, screenW / 2, nextPillY + 3, 0xFFFFFFFF);
+                nextPillY += 16;
+            } else if (showShiftPlaceHint) {
+                String pill = "§e对准可交互方块 §7| §f按住 §bShift §f贴放方块";
+                int pw = font.width(pill) + 12;
+                int px = (screenW - pw) / 2;
+                gg.fill(px, nextPillY, px + pw, nextPillY + 14, 0xCC161A22);
+                gg.renderOutline(px, nextPillY, pw, 14, 0xFFFFCC4D);
+                gg.drawCenteredString(font, pill, screenW / 2, nextPillY + 3, 0xFFFFFFFF);
+                nextPillY += 16;
             }
 
-            // C. Real-time Shift+Scroll Direction Hint Pill below crosshair (matches 3D X-Ray arrow!)
+            // C. Real-time Shift+Scroll / Alt+Scroll Direction Hint Pill below crosshair (matches 3D X-Ray arrow!)
             if (shiftNudge != null) {
                 String pushStr = ClientState.formatDirectionCN(shiftNudge.pushAxis());
                 String pullStr = ClientState.formatDirectionCN(shiftNudge.pushAxis().getOpposite());
-                String shiftPill = "§bShift+滚轮 §7[" + shiftNudge.targetLabel() + "] §3上推:" + pushStr + " ↑ §7| §6下拉:" + pullStr + " ↓ §7(" + shiftNudge.stepDesc() + ")";
+                String shiftPill = shiftNudge.isAltExpand()
+                        ? ("§eAlt+滚轮 §7[" + shiftNudge.targetLabel() + "] §a上滚扩张:" + pushStr + " ↑ §7| §6下滚收缩 ↓ §7(" + shiftNudge.stepDesc() + ")")
+                        : ("§bShift+滚轮 §7[" + shiftNudge.targetLabel() + "] §3上推:" + pushStr + " ↑ §7| §6下拉:" + pullStr + " ↓ §7(" + shiftNudge.stepDesc() + ")");
                 int pw = font.width(shiftPill) + 12;
                 int px = (screenW - pw) / 2;
-                int py = screenH / 2 + ((showHoverPill || showProjPill) ? 28 : 12);
-                gg.fill(px, py, px + pw, py + 14, 0xD40F1824);
-                gg.renderOutline(px, py, pw, 14, 0xFF3CE6FF);
-                gg.drawCenteredString(font, shiftPill, screenW / 2, py + 3, 0xFFFFFFFF);
+                gg.fill(px, nextPillY, px + pw, nextPillY + 14, 0xD40F1824);
+                gg.renderOutline(px, nextPillY, pw, 14, shiftNudge.isAltExpand() ? 0xFFFFD84D : 0xFF3CE6FF);
+                gg.drawCenteredString(font, shiftPill, screenW / 2, nextPillY + 3, 0xFFFFFFFF);
+                nextPillY += 16;
+            }
+
+            // D. Live 3D Ruler & Quick-Build Crosshair Readout Pill
+            if (showQuickPill) {
+                String qPill = buildQuickToolCrosshairPill(mc, state);
+                if (!qPill.isEmpty()) {
+                    int pw = font.width(qPill) + 12;
+                    int px = (screenW - pw) / 2;
+                    gg.fill(px, nextPillY, px + pw, nextPillY + 14, 0xD40D1B22);
+                    gg.renderOutline(px, nextPillY, pw, 14, 0xFF42E68A);
+                    gg.drawCenteredString(font, qPill, screenW / 2, nextPillY + 3, 0xFFFFFFFF);
+                }
             }
 
             if (showCard && cfg.hudVisible) {
-                int w = 258;
-                int h = state.biomeOverlayEnabled ? 80 : 66;
+                int w = 262;
+                java.util.List<net.minecraft.util.FormattedCharSequence> invalidLines = java.util.List.of();
+                if (state.placePreviewInvalid) {
+                    String reasonTag = (state.placePreviewInvalidReason != null && !state.placePreviewInvalidReason.isEmpty())
+                            ? ("（" + state.placePreviewInvalidReason + "）") : "";
+                    String warnText = "§c位置不合法" + reasonTag + "，若有需求请打开操作优化的强制放置功能";
+                    invalidLines = font.split(net.minecraft.network.chat.Component.literal(warnText), w - 16);
+                }
+                int biomeH = state.biomeOverlayEnabled ? 15 : 0;
+                int warnH = invalidLines.isEmpty() ? 0 : (invalidLines.size() * 10 + 7);
+                int h = 66 + biomeH + warnH;
                 float scale = Math.max(0.6f, Math.min(1.6f, cfg.hudScale));
                 int scaledW = Math.round(w * scale);
                 int scaledH = Math.round(h * scale);
@@ -1764,7 +1899,10 @@ public final class ClientInit {
                 int alphaByte = Math.round(Math.max(0f, Math.min(1f, cfg.hudAlpha)) * 255f) & 0xFF;
                 int bgColor = (alphaByte << 24) | 0x121722;
                 gg.fill(0, 0, w, h, bgColor);
-                int accent = (proj.active && proj.positioningMode) ? 0xFFFFD84D
+                int accent = state.placePreviewInvalid ? 0xFFFF4D4D
+                        : state.displaySpiralPreviewActive ? 0xFF5AE2FF
+                        : state.quickBuildMode != ClientState.QUICK_NONE ? 0xFF42E68A
+                        : (proj.active && proj.positioningMode) ? 0xFFFFD84D
                         : state.displayPreviewActive ? 0xFFFFB84D
                         : state.hasSelectedDisplays() ? 0xFFFFD84D
                         : (proj.active && proj.visible && state.toolMode == ClientState.ToolMode.NORMAL) ? 0xFF5AE2FF
@@ -1772,13 +1910,23 @@ public final class ClientInit {
                         : state.toolMode.accentColor;
                 gg.fill(0, 0, 3, h, accent);
                 if (alphaByte > 20) {
-                    gg.renderOutline(0, 0, w, h, 0x66FFFFFF);
+                    gg.renderOutline(0, 0, w, h, state.placePreviewInvalid ? 0xAAFF5555 : 0x66FFFFFF);
                 }
 
                 String dirBadge = ClientState.formatDirectionCN(mc.player.getDirection());
                 gg.drawString(font, "塑界工坊 §7" + dirBadge, 9, 6, 0xFFE8F1FF, false);
                 String modeLabel;
-                if (proj.active && proj.positioningMode) {
+                if (state.displaySpiralPreviewActive) {
+                    modeLabel = "[实体螺旋预览]";
+                } else if (state.quickBuildMode == ClientState.QUICK_LINE) {
+                    modeLabel = "[快捷拉线]";
+                } else if (state.quickBuildMode == ClientState.QUICK_PLANE) {
+                    modeLabel = "[快捷铺面]";
+                } else if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
+                    modeLabel = "[同面延展]";
+                } else if (state.quickBuildMode == ClientState.QUICK_RULER) {
+                    modeLabel = "[3D测距尺]";
+                } else if (proj.active && proj.positioningMode) {
                     modeLabel = "[投影定位中]";
                 } else if (state.displayPreviewActive) {
                     modeLabel = state.displayPreviewIsCut ? "[实体移动预览]" : "[实体粘贴预览]";
@@ -1819,14 +1967,24 @@ public final class ClientInit {
                 String hint = buildHudHintLine(state);
                 gg.drawString(font, font.plainSubstrByWidth(hint, w - 14), 9, 52, 0xFF8EA4C0, false);
 
+                int curExtraY = 64;
                 // Dedicated Biome HUD row cleanly integrated inside the HUD card (never blocked by potion icons!)
                 if (state.biomeOverlayEnabled) {
-                    gg.fill(6, 64, w - 6, 65, 0x445AE2FF);
-                    BlockHitResult bHit = ClientState.raytraceBlock(72);
+                    gg.fill(6, curExtraY, w - 6, curExtraY + 1, 0x445AE2FF);
+                    BlockHitResult bHit = ClientState.raytraceBlock(ClientState.getToolReach());
                     String feetB = biomeName(mc.player.blockPosition());
                     String aimedB = bHit == null ? "—" : biomeName(bHit.getBlockPos());
                     String biomeRow = "§b群系: §f脚下 " + feetB + " §7| §a准星 " + aimedB;
-                    gg.drawString(font, font.plainSubstrByWidth(biomeRow, w - 14), 9, 68, 0xFFE8FFF8, false);
+                    gg.drawString(font, font.plainSubstrByWidth(biomeRow, w - 14), 9, curExtraY + 4, 0xFFE8FFF8, false);
+                    curExtraY += biomeH;
+                }
+                // Dedicated Red Invalid Placement Warning strip inside HUD card (wrapped, never clipped!)
+                if (!invalidLines.isEmpty()) {
+                    gg.fill(4, curExtraY, w - 4, curExtraY + warnH - 2, 0xCC4A1414);
+                    gg.fill(4, curExtraY, w - 4, curExtraY + 1, 0xCCFF5555);
+                    for (int li = 0; li < invalidLines.size(); li++) {
+                        gg.drawString(font, invalidLines.get(li), 9, curExtraY + 4 + li * 10, 0xFFFFD6D6, false);
+                    }
                 }
                 gg.pose().popPose();
             }
@@ -1912,6 +2070,45 @@ public final class ClientInit {
             }
         }
 
+        private static String buildQuickToolCrosshairPill(Minecraft mc, ClientState state) {
+            if (mc.level == null) return "";
+            BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
+            if (state.quickBuildMode == ClientState.QUICK_RULER || state.rulerStart != null) {
+                if (state.rulerStart == null) {
+                    return "§b3D测距尺 §7| 右键定起点（自动显示距离与奇偶中心）";
+                }
+                if (hit == null) return "§b3D测距起点已定 §7| 对准目标方块测距 · 左键清除";
+                BlockPos b = hit.getBlockPos();
+                int dx = Math.abs(b.getX() - state.rulerStart.getX());
+                int dy = Math.abs(b.getY() - state.rulerStart.getY());
+                int dz = Math.abs(b.getZ() - state.rulerStart.getZ());
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                return String.format(java.util.Locale.ROOT,
+                        "§b3D测距 §f%.1f格 §7| ΔX:%d ΔY:%d ΔZ:%d | §e%s",
+                        dist, dx, dy, dz, ClientState.formatSelectionParity(state.rulerStart, b));
+            }
+            if (hit == null) return "";
+            if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
+                String lbl = state.quickBuildMode == ClientState.QUICK_LINE ? "快捷拉线" : "快捷铺面";
+                if (state.quickBuildStart == null) {
+                    return "§a" + lbl + " §7| 右键定起点（" + (state.quickBuildUsePalette ? "右侧混色池" : "主手方块") + "）";
+                }
+                BlockPos end = hit.getBlockPos().relative(hit.getDirection());
+                int cnt = state.quickBuildMode == ClientState.QUICK_LINE
+                        ? com.worldsculpt.common.QuickBuildUtil.computeLine(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_LINE_BLOCKS).size()
+                        : com.worldsculpt.common.QuickBuildUtil.computePlane(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_PLANE_BLOCKS).size();
+                return "§a" + lbl + " §f" + cnt + " 格 §7(" + ClientState.formatSelectionParity(state.quickBuildStart, end) + ") | 右键确认 · 左键取消";
+            }
+            if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
+                int cnt = com.worldsculpt.common.QuickBuildUtil.computeExtendWand(
+                        mc.level, hit.getBlockPos(), hit.getDirection(), com.worldsculpt.common.QuickBuildUtil.MAX_EXTEND_WAND_BLOCKS).size();
+                return cnt > 0
+                        ? ("§a同面延展魔棒 §f即将延展 " + cnt + " 格 §7| 右键确认")
+                        : "§7同面延展魔棒 | 对准建筑表面右键向外延展一层";
+            }
+            return "";
+        }
+
         private static String formatCompactBlockProps(net.minecraft.world.level.block.state.BlockState st) {
             String ser = net.minecraft.commands.arguments.blocks.BlockStateParser.serialize(st);
             int br = ser.indexOf('[');
@@ -1977,7 +2174,7 @@ public final class ClientInit {
                     return "破碎工具 | 半径:" + s.brushRadius + " 缩放:" + s.shatterParams.scale + " 宽:" + s.shatterParams.width;
                 }
                 if (s.brushType == ClientState.BRUSH_BIOME) {
-                    BlockHitResult bHit = ClientState.raytraceBlock(72.0);
+                    BlockHitResult bHit = ClientState.raytraceBlock(ClientState.getToolReach());
                     Minecraft mc = Minecraft.getInstance();
                     BlockPos sp = bHit != null ? bHit.getBlockPos() : (mc.player != null ? mc.player.blockPosition() : null);
                     String curId = sp != null ? com.worldsculpt.client.gui.BiomePickerScreen.getBiomeIdAt(sp) : null;

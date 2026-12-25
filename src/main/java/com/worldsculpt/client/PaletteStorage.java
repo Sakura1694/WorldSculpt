@@ -141,7 +141,7 @@ public final class PaletteStorage {
                     loaded.hudRelX = Math.max(0.0f, Math.min(0.95f, loaded.hudRelX));
                     loaded.hudRelY = Math.max(0.0f, Math.min(0.95f, loaded.hudRelY));
                     loaded.uiAlpha = Float.isNaN(loaded.uiAlpha) ? 0.92f : Math.max(0.0f, Math.min(1.0f, loaded.uiAlpha));
-                    loaded.projectionAlpha = loaded.projectionAlpha <= 0.01f ? 0.58f : Math.max(0.15f, Math.min(0.95f, loaded.projectionAlpha));
+                    loaded.projectionAlpha = Float.isNaN(loaded.projectionAlpha) ? 0.58f : Math.max(0.0f, Math.min(1.0f, loaded.projectionAlpha));
                     loaded.projectionNearTexRadius = (loaded.projectionNearTexRadius <= 0 || loaded.projectionNearTexRadius == 56) ? 96 : Math.max(24, Math.min(256, loaded.projectionNearTexRadius));
                     data = loaded;
                     return;

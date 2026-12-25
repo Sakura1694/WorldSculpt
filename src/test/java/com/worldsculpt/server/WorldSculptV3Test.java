@@ -369,6 +369,47 @@ public final class WorldSculptV3Test {
         check("北(-Z)".equals(com.worldsculpt.client.ClientState.formatDirectionCN(Direction.NORTH))
                 && "上(+Y)".equals(com.worldsculpt.client.ClientState.formatDirectionCN(Direction.UP)), "direction CN labels");
 
+        // v3.3.0: QuickBuildUtil line, plane, and Display Entity Spiral Array math
+        var linePts = com.worldsculpt.common.QuickBuildUtil.computeLine(new BlockPos(0, 0, 0), new BlockPos(4, 2, 0), 128);
+        check(linePts.size() == 5 && linePts.get(0).equals(new BlockPos(0, 0, 0))
+                && linePts.get(linePts.size() - 1).equals(new BlockPos(4, 2, 0)), "quick line 3D: " + linePts.size());
+        var planePts = com.worldsculpt.common.QuickBuildUtil.computePlane(new BlockPos(1, 5, 1), new BlockPos(4, 5, 3), 256);
+        check(planePts.size() == 12 && planePts.stream().allMatch(p -> p.getY() == 5), "quick plane 4x3: " + planePts.size());
+        var spiralRes = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
+                new net.minecraft.world.phys.Vec3(2.0, 0.0, 0.0),
+                new net.minecraft.world.phys.Vec3(0.0, 0.0, 0.0),
+                3, 12, 0, 360f, 0.5f, 0f, true, true, 15f, 0);
+        // Step 3 of 12 around 360 deg = 90 deg around Y: (2,0,0) -> (0, 1.5, -2) (right-hand Y rotation)
+        check(Math.abs(spiralRes.position().y - 1.5) < 1e-4
+                && Math.abs(Math.hypot(spiralRes.position().x, spiralRes.position().z) - 2.0) < 1e-4,
+                "display spiral orbit+rise: " + spiralRes.position());
+        check(Math.abs(spiralRes.deltaRotation().lengthSquared() - 1.0f) < 1e-3, "display spiral unit quaternion");
+
+        // v3.3.0: WeatheringUtil preserves stair properties & advances copper oxidation
+        var sbStair = Blocks.STONE_BRICK_STAIRS.defaultBlockState()
+                .setValue(StairBlock.FACING, Direction.EAST)
+                .setValue(StairBlock.HALF, net.minecraft.world.level.block.state.properties.Half.TOP)
+                .setValue(StairBlock.WATERLOGGED, true);
+        var weatheredStair = com.worldsculpt.common.WeatheringUtil.weather(sbStair, new java.util.Random(42), 1.0);
+        check(weatheredStair != null && weatheredStair.getBlock() != Blocks.STONE_BRICK_STAIRS
+                && weatheredStair.getValue(StairBlock.FACING) == Direction.EAST
+                && weatheredStair.getValue(StairBlock.HALF) == net.minecraft.world.level.block.state.properties.Half.TOP
+                && weatheredStair.getValue(StairBlock.WATERLOGGED), "weathering stair preserves state: " + weatheredStair);
+        var oxCopper = com.worldsculpt.common.WeatheringUtil.weather(Blocks.COPPER_BLOCK.defaultBlockState(), new java.util.Random(1), 1.0);
+        check(oxCopper != null && oxCopper.getBlock() == Blocks.EXPOSED_COPPER, "copper oxidizes to exposed");
+        check(com.worldsculpt.common.WeatheringUtil.weather(Blocks.AIR.defaultBlockState(), new java.util.Random(1), 1.0) == null, "air not weathered");
+
+        // v3.3.0: Selection parity formatting & 256-block reach cap
+        String parityStr = com.worldsculpt.client.ClientState.formatSelectionParity(new BlockPos(0, 0, 0), new BlockPos(4, 3, 5));
+        check(parityStr.contains("5×4×6") && parityStr.contains("X奇数(有中心)·Z偶数"),
+                "selection parity readout: " + parityStr);
+        var caps256 = new BuilderCapabilities();
+        var tag256 = new CompoundTag();
+        tag256.putInt("reachDist", 256);
+        caps256.readFromTag(tag256);
+        check(caps256.reachDistance == 256, "reach cap 256: " + caps256.reachDistance);
+
         System.out.println("WorldSculpt v3 tests passed");
     }
 }
+

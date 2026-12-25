@@ -52,6 +52,13 @@ import java.util.Set;
 public final class ClientState {
     public static final int BRUSH_SHATTER = 12;
     public static final int BRUSH_BIOME = 13;
+    public static final int BRUSH_WEATHER = 14;
+
+    public static final int QUICK_NONE = 0;
+    public static final int QUICK_LINE = 1;        // 快捷拉线
+    public static final int QUICK_PLANE = 2;       // 快捷铺面
+    public static final int QUICK_EXTEND_WAND = 3; // 同面延展魔棒
+    public static final int QUICK_RULER = 4;       // 3D 测距尺
 
     public enum ToolMode {
         NORMAL("常规建造", 0xFF8FA8C8),
@@ -254,7 +261,32 @@ public final class ClientState {
     }
     public boolean displayOrbitRotate = true; // true = orbit around group center; false = spin in-place
     public double displayMoveStep = 0.25;
+    public float displayScaleStep = 0.2f; // 0.05, 0.1, 0.2, 0.5, 1.0 (synced with Alt+Scroll!)
     public float displayRotStep = 15.0f;
+
+    // v3.3.0 Display Entity Spiral-Ascending Array parameters & live 3D preview
+    public boolean displaySpiralPreviewActive = false;
+    public int displaySpiralCount = 12;          // 2..64
+    public int displaySpiralAxis = 0;            // 0=Y, 1=X, 2=Z
+    public float displaySpiralTotalAngle = 360f; // 45..1440 deg
+    public float displaySpiralRise = 0.25f;      // -4.0 .. +4.0 per step
+    public float displaySpiralRadiusOffset = 0f; // 0 .. 16 radial push from pivot
+    public boolean displaySpiralFollowTangent = true;
+    public boolean displaySpiralTwistEnabled = false;
+    public float displaySpiralTwistDeg = 15f;    // -90 .. +90 deg per step
+    public int displaySpiralTwistAxis = 0;       // 0=切线(前向), 1=径向, 2=竖直
+
+    // v3.3.0 Quick-Build Tools (Line / Plane / Extend Wand / 3D Ruler)
+    public int quickBuildMode = QUICK_NONE;
+    @Nullable public BlockPos quickBuildStart = null;
+    public boolean quickBuildUsePalette = false; // false=主手方块, true=右侧混色池
+    @Nullable public BlockPos rulerStart = null;
+
+    // v3.3.0 Placement preview live validation state (consumed by HUD card & crosshair pill)
+    public boolean placePreviewInvalid = false;
+    public boolean placePreviewNeedsShift = false;
+    public String placePreviewInvalidReason = "";
+
     public final RichTextDraft textDraft = new RichTextDraft();
     public boolean displayBillboard = false;
     public int displayTextColorIndex = 0; // Index into TEXT_COLORS
@@ -371,8 +403,36 @@ public final class ClientState {
     public void exitToolMode() {
         toolMode=ToolMode.NORMAL;
         waterToolActive = false;
+        quickBuildMode = QUICK_NONE;
+        quickBuildStart = null;
+        rulerStart = null;
+        displaySpiralPreviewActive = false;
         dismissDisplayPreview(false);
         showToast("已回到常规建造模式",false);
+    }
+
+    /** Unified tool crosshair reach (128 blocks baseline, scales up to 256 when Infinite Reach is set higher!). */
+    public static double getToolReach() {
+        ClientState s = get();
+        if (s.caps.infiniteReach) {
+            return Math.max(128.0, Math.min(256.0, s.caps.reachDistance));
+        }
+        return 128.0;
+    }
+
+    /** Formats selection dimensions and odd/even center parity for builders (e.g. "15×8×15 · X/Z有正中心"). */
+    public static String formatSelectionParity(@Nullable BlockPos min, @Nullable BlockPos max) {
+        if (min == null || max == null) return "";
+        int sx = Math.abs(max.getX() - min.getX()) + 1;
+        int sy = Math.abs(max.getY() - min.getY()) + 1;
+        int sz = Math.abs(max.getZ() - min.getZ()) + 1;
+        boolean ox = (sx & 1) == 1;
+        boolean oz = (sz & 1) == 1;
+        String parity = (ox && oz) ? "X/Z均有单格中心"
+                : ox ? "X奇数(有中心)·Z偶数"
+                : oz ? "X偶数·Z奇数(有中心)"
+                : "X/Z均为偶数(双格中心)";
+        return sx + "×" + sy + "×" + sz + " · " + parity;
     }
 
     public void dismissDisplayPreview(boolean clearCache) {
@@ -424,7 +484,11 @@ public final class ClientState {
         };
     }
 
-    public record ShiftNudgeTarget(Vec3 center, Direction pushAxis, String targetLabel, String stepDesc) {}
+    public record ShiftNudgeTarget(Vec3 center, Direction pushAxis, String targetLabel, String stepDesc, boolean isAltExpand) {
+        public ShiftNudgeTarget(Vec3 center, Direction pushAxis, String targetLabel, String stepDesc) {
+            this(center, pushAxis, targetLabel, stepDesc, false);
+        }
+    }
 
     /**
      * Single source of truth for Shift+Scroll nudge context, shared by:
@@ -488,16 +552,159 @@ public final class ClientState {
             return new ShiftNudgeTarget(center, axis, state.isMovePreview ? "剪切移动" : "蓝图粘贴", "步长 1格");
         }
 
-        // 4. Selection Nudge
+        // 4. Selection Nudge (with live size & odd/even center parity!)
         if (state.toolMode == ToolMode.SELECTION && state.hasSelection && state.selMin != null && state.selMax != null) {
             Vec3 center = new Vec3(
                     (state.selMin.getX() + state.selMax.getX() + 1) * 0.5,
                     (state.selMin.getY() + state.selMax.getY() + 1) * 0.5,
                     (state.selMin.getZ() + state.selMax.getZ() + 1) * 0.5
             );
-            return new ShiftNudgeTarget(center, axis, "当前选区", "步长 1格");
+            return new ShiftNudgeTarget(center, axis, "当前选区", formatSelectionParity(state.selMin, state.selMax));
         }
         return null;
+    }
+
+    /** Alt+Scroll Selection Expand/Contract context for 3D X-Ray arrow & crosshair pill. */
+    @Nullable
+    public static ShiftNudgeTarget getActiveAltExpandTarget(Minecraft mc) {
+        if (mc == null || mc.player == null || mc.level == null) return null;
+        ClientState state = get();
+        if (state.displayPreviewActive || state.hasSelectedDisplays()) return null;
+        if (state.toolMode == ToolMode.SELECTION && state.hasSelection && state.selMin != null && state.selMax != null) {
+            Direction axis = getLookCardinalDirection(mc.player);
+            Vec3 center = new Vec3(
+                    (state.selMin.getX() + state.selMax.getX() + 1) * 0.5,
+                    (state.selMin.getY() + state.selMax.getY() + 1) * 0.5,
+                    (state.selMin.getZ() + state.selMax.getZ() + 1) * 0.5
+            );
+            return new ShiftNudgeTarget(center, axis, "选区扩缩", formatSelectionParity(state.selMin, state.selMax), true);
+        }
+        return null;
+    }
+
+    public record PlacementEvaluation(
+            boolean valid,
+            boolean occupiedBySolid,
+            boolean needsShiftToPlace,
+            String invalidReason,
+            @Nullable BlockState primaryState,
+            @Nullable BlockPos secondaryPos,
+            @Nullable BlockState secondaryState
+    ) {}
+
+    /** Detects common vanilla/modded interactive blocks that open a GUI or toggle on bare right-click without Shift. */
+    public static boolean isInteractiveBlock(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        return b instanceof net.minecraft.world.level.block.BaseEntityBlock
+                || b instanceof net.minecraft.world.level.block.DoorBlock
+                || b instanceof net.minecraft.world.level.block.TrapDoorBlock
+                || b instanceof net.minecraft.world.level.block.FenceGateBlock
+                || b instanceof net.minecraft.world.level.block.CraftingTableBlock
+                || b instanceof net.minecraft.world.level.block.AnvilBlock
+                || b instanceof net.minecraft.world.level.block.CartographyTableBlock
+                || b instanceof net.minecraft.world.level.block.GrindstoneBlock
+                || b instanceof net.minecraft.world.level.block.LoomBlock
+                || b instanceof net.minecraft.world.level.block.StonecutterBlock
+                || b instanceof net.minecraft.world.level.block.SmithingTableBlock
+                || b instanceof net.minecraft.world.level.block.BedBlock
+                || b instanceof net.minecraft.world.level.block.LeverBlock
+                || b instanceof net.minecraft.world.level.block.ButtonBlock
+                || b instanceof net.minecraft.world.level.block.DiodeBlock
+                || b instanceof net.minecraft.world.level.block.NoteBlock
+                || b instanceof net.minecraft.world.level.block.ComposterBlock;
+    }
+
+    /**
+     * Full vanilla-accurate placement legality evaluation (Plan B):
+     * - Occupied non-replaceable cell (flower pot, fence, torch, etc.) -> occupiedBySolid=true (hide preview)
+     * - Empty cell but invalid support/collision/height/double-block space without forcePlace -> valid=false (red preview + HUD hint)
+     * - Interactive aimed block without Shift -> needsShiftToPlace=true (dimmed preview + Shift hint)
+     * - Double blocks (Door, Bed, Tall Plant) -> resolves and validates BOTH halves!
+     */
+    public static PlacementEvaluation evaluatePlacement(Minecraft mc, net.minecraft.world.item.ItemStack held,
+                                                        BlockHitResult hit, BlockPos basePos,
+                                                        BuilderCapabilities caps, boolean aimedFullHitboxDecor) {
+        if (mc == null || mc.player == null || mc.level == null || held == null || held.isEmpty()
+                || !(held.getItem() instanceof net.minecraft.world.item.BlockItem bi)) {
+            return new PlacementEvaluation(false, true, false, "", null, null, null);
+        }
+        net.minecraft.world.item.context.BlockPlaceContext ctx = new net.minecraft.world.item.context.BlockPlaceContext(
+                mc.player, net.minecraft.world.InteractionHand.MAIN_HAND, held, hit);
+        Block block = bi.getBlock();
+        BlockState placed = null;
+        try {
+            placed = block.getStateForPlacement(ctx);
+        } catch (Throwable ignored) {}
+
+        // Plan B: If not forcePlace and not replaceMode, check if target cell is already occupied by a non-replaceable block (e.g. flower pot, fence, torch)!
+        BlockState existing = mc.level.getBlockState(basePos);
+        boolean cellCanPlace = caps.forcePlace || caps.replaceMode || aimedFullHitboxDecor
+                || existing.isAir() || existing.canBeReplaced(ctx);
+        if (!cellCanPlace) {
+            return new PlacementEvaluation(false, true, false, "", null, null, null);
+        }
+
+        // Check if player is aiming at an interactive block (Barrel/Chest/Trapdoor/etc.) without holding Shift
+        boolean needsShift = false;
+        if (!caps.forcePlace && !caps.replaceMode && !aimedFullHitboxDecor && !mc.player.isShiftKeyDown()) {
+            BlockState aimedState = mc.level.getBlockState(hit.getBlockPos());
+            if (isInteractiveBlock(aimedState)) {
+                needsShift = true;
+            }
+        }
+
+        boolean valid = true;
+        String reason = "";
+        if (placed == null) {
+            placed = block.defaultBlockState();
+            if (!caps.forcePlace) {
+                valid = false;
+                reason = "该面无法附着";
+            }
+        }
+
+        // Compute second half for double-block items (Door, DoublePlant, Bed)
+        BlockPos secPos = null;
+        BlockState secState = null;
+        if (placed.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+            secPos = basePos.above();
+            secState = placed.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+        } else if (placed.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                && placed.hasProperty(net.minecraft.world.level.block.BedBlock.PART)
+                && placed.hasProperty(net.minecraft.world.level.block.BedBlock.FACING)) {
+            Direction bedFacing = placed.getValue(net.minecraft.world.level.block.BedBlock.FACING);
+            secPos = basePos.relative(bedFacing);
+            secState = placed.setValue(net.minecraft.world.level.block.BedBlock.PART,
+                    net.minecraft.world.level.block.state.properties.BedPart.HEAD);
+        }
+
+        if (!caps.forcePlace && valid) {
+            if (!mc.level.isInWorldBounds(basePos)) {
+                valid = false;
+                reason = "超出建筑高度";
+            } else if (!placed.canSurvive(mc.level, basePos)) {
+                valid = false;
+                reason = "缺少有效支撑";
+            } else if (!caps.replaceMode && !mc.level.isUnobstructed(placed, basePos,
+                    net.minecraft.world.phys.shapes.CollisionContext.of(mc.player))) {
+                valid = false;
+                reason = "与实体碰撞阻挡";
+            } else if (secPos != null) {
+                if (!mc.level.isInWorldBounds(secPos)) {
+                    valid = false;
+                    reason = "第二格超出高度";
+                } else {
+                    BlockState secExisting = mc.level.getBlockState(secPos);
+                    if (!secExisting.isAir() && !secExisting.canBeReplaced(ctx)) {
+                        valid = false;
+                        reason = "第二格空间被阻挡";
+                    }
+                }
+            }
+        }
+        return new PlacementEvaluation(valid, false, needsShift, reason, placed, secPos, secState);
     }
 
     private static String formatCleanStep(double v) {
@@ -575,7 +782,7 @@ public final class ClientState {
             return lockedDisplayPreviewTarget.add(displayPreviewOffset);
         }
         Minecraft mc = Minecraft.getInstance();
-        BlockHitResult hit = raytraceBlock(48.0);
+        BlockHitResult hit = raytraceBlock(getToolReach());
         if (hit != null) {
             BlockPos bp = hit.getBlockPos().relative(hit.getDirection());
             return new Vec3(bp.getX(), bp.getY(), bp.getZ()).add(displayPreviewOffset);
@@ -1068,7 +1275,7 @@ public final class ClientState {
             // Player stance anchor follows player feet directly!
             return mc.player.blockPosition().offset(pasteOffset);
         }
-        BlockHitResult hit = raytraceBlock(48.0);
+        BlockHitResult hit = raytraceBlock(getToolReach());
         if (hit != null) {
             return hit.getBlockPos().relative(hit.getDirection()).offset(pasteOffset);
         }
@@ -1129,7 +1336,7 @@ public final class ClientState {
 
     public BlockPos getCurrentGeoOrigin() {
         if (geoLocked) return geoLockedOrigin;
-        BlockHitResult hit = raytraceBlock(48.0);
+        BlockHitResult hit = raytraceBlock(getToolReach());
         if (hit != null) return hit.getBlockPos().relative(hit.getDirection());
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null) {
@@ -1149,7 +1356,7 @@ public final class ClientState {
 
     public BlockPos getEffectiveRotatePivot() {
         if (rotatePivotLocked) return deformParams.pivotPos;
-        BlockHitResult hit = raytraceBlock(64.0);
+        BlockHitResult hit = raytraceBlock(getToolReach());
         if (hit != null) return hit.getBlockPos();
         if (selMin != null && selMax != null) {
             return new BlockPos((selMin.getX() + selMax.getX()) / 2 + 12, selMin.getY(), (selMin.getZ() + selMax.getZ()) / 2);
@@ -1234,7 +1441,7 @@ public final class ClientState {
                 }
             }
             case EXTRUDE -> {
-                BlockHitResult hit = raytraceBlock(48.0);
+                BlockHitResult hit = raytraceBlock(getToolReach());
                 Minecraft mc = Minecraft.getInstance();
                 if (hit != null && mc.level != null && extrudeDepth != 0) {
                     BlockPos start = hit.getBlockPos();
@@ -1366,7 +1573,7 @@ public final class ClientState {
                         + Double.doubleToLongBits(deformParams.factor);
             }
             case EXTRUDE -> {
-                BlockHitResult hit = raytraceBlock(48.0);
+                BlockHitResult hit = raytraceBlock(getToolReach());
                 h = h * 31 + (hit != null ? hit.getBlockPos().asLong() * 7 + hit.getDirection().ordinal() : 0L) + extrudeDepth;
             }
             case SPLINE -> {

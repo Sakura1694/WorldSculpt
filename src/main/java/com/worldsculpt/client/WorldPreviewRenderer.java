@@ -80,9 +80,15 @@ public final class WorldPreviewRenderer {
 
         ClientState state = ClientState.get();
         ClientProjection proj = ClientProjection.get();
+        state.placePreviewInvalid = false;
+        state.placePreviewNeedsShift = false;
+        state.placePreviewInvalidReason = "";
+
         boolean displayActive = state.isDisplayWorkshopActive();
         boolean hasMissingOverlay = state.showAllMissingOverlay
                 || (!state.highlightMissingId.isEmpty() && System.currentTimeMillis() < state.highlightMissingUntilMs);
+        boolean hasQuickTool = state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
+        boolean hasSpiralPrev = state.displaySpiralPreviewActive && state.hasSelectedDisplays();
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
@@ -93,6 +99,8 @@ public final class WorldPreviewRenderer {
                 || state.biomeOverlayEnabled
                 || state.nearestProjectionTarget != null
                 || hasMissingOverlay
+                || hasQuickTool
+                || hasSpiralPrev
                 || (displayActive && (!state.collisionBoxes.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
@@ -106,6 +114,8 @@ public final class WorldPreviewRenderer {
 
         List<OverlayBox> overlayBoxes = new ArrayList<>();
         List<OverlayTri> overlayTris = new ArrayList<>();
+        List<OverlayBox> xrayBoxes = new ArrayList<>();
+        List<XrayLine> xrayLines = new ArrayList<>();
 
         poseStack.pushPose();
         poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
@@ -143,9 +153,14 @@ public final class WorldPreviewRenderer {
         if (state.caps.symmetryEnabled) {
             renderSymmetryGuide(poseStack, buffers, mc, state, overlayBoxes);
         }
-        if (state.toolMode == ClientState.ToolMode.NORMAL
+        if (state.toolMode == ClientState.ToolMode.NORMAL && state.quickBuildMode == ClientState.QUICK_NONE
                 && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract || state.caps.fullHitbox)) {
             renderNormalBuildPreviews(poseStack, projMat, buffers, mc, state, overlayBoxes);
+        }
+
+        // 5.5 v3.3.0 Quick-Build (Line / Plane / Extend Wand) & 3D Ruler previews
+        if (hasQuickTool) {
+            renderQuickBuildAndRuler(poseStack, projMat, buffers, mc, state, overlayBoxes, xrayLines);
         }
 
         // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
@@ -157,6 +172,10 @@ public final class WorldPreviewRenderer {
             }
             renderDisplayEntityVisuals(poseStack, buffers, mc, state, overlayBoxes);
         }
+        // 6.5 v3.3.0 Display Entity Spiral-Ascending Array live 3D trajectory + OBB preview
+        if (hasSpiralPrev) {
+            renderDisplaySpiralPreview(poseStack, buffers, mc, state, xrayLines);
+        }
 
         // 7. Persistent Blueprint Projection 2.0 (16x16x16 Chunked GPU VBO + Zone/Phase/Validation!)
         if (proj.active && proj.visible) {
@@ -164,8 +183,6 @@ public final class WorldPreviewRenderer {
         }
 
         // 7.5 Projection Error Locator: X-Ray See-Through Single Target Beacon & Show-All Error Mode (v3.1.1)
-        List<OverlayBox> xrayBoxes = new ArrayList<>();
-        List<XrayLine> xrayLines = new ArrayList<>();
         if (state.nearestProjectionTarget != null) {
             if (System.currentTimeMillis() > state.nearestProjectionTargetUntilMs) {
                 state.nearestProjectionTarget = null;
@@ -208,9 +225,14 @@ public final class WorldPreviewRenderer {
             }
         }
 
-        // 7.7 v3.2.0 Shift-Hold 3D Direction Arrow Gizmo (shows exact Scroll-UP push vs Scroll-DOWN pull axis!)
-        if (mc.screen == null && net.minecraft.client.gui.screens.Screen.hasShiftDown()) {
-            ClientState.ShiftNudgeTarget nudge = ClientState.getActiveShiftNudgeTarget(mc);
+        // 7.7 v3.2.0/3.3.0 Shift-Hold & Alt-Hold 3D Direction Arrow Gizmo!
+        if (mc.screen == null) {
+            ClientState.ShiftNudgeTarget nudge = null;
+            if (net.minecraft.client.gui.screens.Screen.hasShiftDown()) {
+                nudge = ClientState.getActiveShiftNudgeTarget(mc);
+            } else if (net.minecraft.client.gui.screens.Screen.hasAltDown()) {
+                nudge = ClientState.getActiveAltExpandTarget(mc);
+            }
             if (nudge != null) {
                 renderShiftDirectionGizmo(camPos, mc.player.getViewVector(1.0f), nudge, xrayLines);
             }
@@ -589,7 +611,7 @@ public final class WorldPreviewRenderer {
     // ==================== 2. BLUEPRINT PASTE & CUT-MOVE PREVIEW ====================
 
     private static void renderRandomStampTarget(PoseStack ps, MultiBufferSource.BufferSource buffers) {
-        BlockHitResult hit = ClientState.raytraceBlock(48.0);
+        BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
         if (hit == null) return;
         BlockPos p = hit.getBlockPos().relative(hit.getDirection());
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
@@ -850,8 +872,8 @@ public final class WorldPreviewRenderer {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return;
         BlockHitResult hit = state.waterToolActive
-                ? raytraceIncludingFluid(mc, 72.0, state.floodMode == 1)
-                : ClientState.raytraceBlock(72.0);
+                ? raytraceIncludingFluid(mc, ClientState.getToolReach(), state.floodMode == 1)
+                : ClientState.raytraceBlock(ClientState.getToolReach());
         if (hit == null) return;
         BlockPos center = hit.getBlockPos();
         double cx = center.getX() + 0.5, cy = center.getY() + 0.5, cz = center.getZ() + 0.5;
@@ -1389,25 +1411,64 @@ public final class WorldPreviewRenderer {
 
         if (basePos == null) return;
 
-        BlockState heldState = (holdingBlock && placeHit != null)
-                ? ClientState.resolvePlacementState(mc, held, placeHit) : null;
+        BlockState heldState = null;
+        ClientState.PlacementEvaluation eval = null;
+        if (holdingBlock && placeHit != null) {
+            eval = ClientState.evaluatePlacement(mc, held, placeHit, basePos, state.caps, aimedFullHitboxDecor);
+            // Plan B: target cell occupied by non-replaceable block (flower pot, fence, torch, etc.) -> hide preview cleanly!
+            if (eval.occupiedBySolid()) {
+                return;
+            }
+            heldState = eval.primaryState();
+        }
         List<GhostMeshVbo.SingleGhostEntry> ghostDraws = new ArrayList<>();
+        List<GhostMeshVbo.SingleGhostEntry> invalidGhostDraws = new ArrayList<>();
 
-        // Primary block placement preview (opt-in toggle, tight VoxelShape warm-gold wireframe + 2-pass shaded ghost!)
-        if (state.placePreviewEnabled && holdingBlock && heldState != null) {
-            drawShapeWireframe(ps, lines, mc, heldState, basePos, 0.005, 1.0f, 0.86f, 0.28f, 0.92f);
-            ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(basePos, heldState, 1.0f, 0.98f, 0.92f));
+        // Primary block placement preview (tight VoxelShape wireframe + 2-pass shaded ghost + double-block support!)
+        if (state.placePreviewEnabled && holdingBlock && heldState != null && eval != null) {
+            boolean invalid = !eval.valid() && !state.caps.forcePlace;
+            boolean dimShift = eval.needsShiftToPlace();
+            if (invalid) {
+                state.placePreviewInvalid = true;
+                state.placePreviewInvalidReason = eval.invalidReason();
+                drawShapeWireframe(ps, lines, mc, heldState, basePos, 0.005, 1.0f, 0.24f, 0.24f, 0.96f);
+                invalidGhostDraws.add(new GhostMeshVbo.SingleGhostEntry(basePos, heldState, 1.0f, 0.38f, 0.38f));
+                if (eval.secondaryPos() != null && eval.secondaryState() != null) {
+                    drawShapeWireframe(ps, lines, mc, eval.secondaryState(), eval.secondaryPos(), 0.005, 1.0f, 0.24f, 0.24f, 0.96f);
+                    invalidGhostDraws.add(new GhostMeshVbo.SingleGhostEntry(eval.secondaryPos(), eval.secondaryState(), 1.0f, 0.38f, 0.38f));
+                }
+            } else {
+                if (dimShift) state.placePreviewNeedsShift = true;
+                float alphaWire = dimShift ? 0.52f : 0.92f;
+                float tr = dimShift ? 0.78f : 1.0f, tg = dimShift ? 0.76f : 0.98f, tb = dimShift ? 0.70f : 0.92f;
+                drawShapeWireframe(ps, lines, mc, heldState, basePos, 0.005, 1.0f, 0.86f, 0.28f, alphaWire);
+                ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(basePos, heldState, tr, tg, tb));
+                if (eval.secondaryPos() != null && eval.secondaryState() != null) {
+                    drawShapeWireframe(ps, lines, mc, eval.secondaryState(), eval.secondaryPos(), 0.005, 1.0f, 0.86f, 0.28f, alphaWire);
+                    ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(eval.secondaryPos(), eval.secondaryState(), tr, tg, tb));
+                }
+            }
         }
 
-        // Symmetry companion previews (real directional state transformed per symmetry target!)
+        // Symmetry companion previews (real directional state transformed + per-target legality check!)
         if (state.caps.symmetryEnabled) {
+            boolean primaryInvalid = eval != null && !eval.valid() && !state.caps.forcePlace;
             List<BuilderCapabilities.SymmetryTarget> targets = state.caps.computeSymmetryTargets(basePos);
             for (BuilderCapabilities.SymmetryTarget t : targets) {
                 BlockPos tp = t.pos();
                 if (heldState != null) {
                     BlockState symSt = TransformUtil.transformBlockState(heldState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
-                    drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 0.35f, 0.96f, 1.0f, 0.90f);
-                    ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 0.88f, 0.97f, 1.0f));
+                    BlockState existing = mc.level.getBlockState(tp);
+                    boolean occupied = !state.caps.forcePlace && !state.caps.replaceMode && !existing.isAir() && !existing.canBeReplaced();
+                    if (occupied && !primaryInvalid) continue; // Plan B on symmetry targets too!
+                    boolean symInvalid = primaryInvalid || (!state.caps.forcePlace && (!mc.level.isInWorldBounds(tp) || !symSt.canSurvive(mc.level, tp)));
+                    if (symInvalid) {
+                        drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 1.0f, 0.28f, 0.28f, 0.92f);
+                        invalidGhostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 1.0f, 0.42f, 0.42f));
+                    } else {
+                        drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 0.35f, 0.96f, 1.0f, 0.90f);
+                        ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 0.88f, 0.97f, 1.0f));
+                    }
                 } else {
                     drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
                             tp.getX() + 1.004, tp.getY() + 1.004, tp.getZ() + 1.004,
@@ -1419,7 +1480,11 @@ public final class WorldPreviewRenderer {
         }
 
         if (!ghostDraws.isEmpty()) {
-            GhostMeshVbo.renderSingleGhosts(ps, projMat, ghostDraws, mc, 0.62f);
+            float ghostAlpha = state.placePreviewNeedsShift ? 0.35f : 0.62f;
+            GhostMeshVbo.renderSingleGhosts(ps, projMat, ghostDraws, mc, ghostAlpha);
+        }
+        if (!invalidGhostDraws.isEmpty()) {
+            GhostMeshVbo.renderSingleGhosts(ps, projMat, invalidGhostDraws, mc, 0.56f);
         }
     }
 
@@ -1443,6 +1508,212 @@ public final class WorldPreviewRenderer {
                 pos.getX() - inflate, pos.getY() - inflate, pos.getZ() - inflate,
                 pos.getX() + 1.0 + inflate, pos.getY() + 1.0 + inflate, pos.getZ() + 1.0 + inflate,
                 r, g, b, a);
+    }
+
+    // ==================== 5.5 QUICK-BUILD (LINE / PLANE / EXTEND WAND) & 3D RULER ====================
+
+    private static void renderQuickBuildAndRuler(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers,
+                                                 Minecraft mc, ClientState state, List<OverlayBox> overlayBoxes,
+                                                 List<XrayLine> xrayLines) {
+        if (mc.player == null || mc.level == null) return;
+        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
+        double reach = ClientState.getToolReach();
+        BlockHitResult hit = ClientState.raytraceBlock(reach);
+
+        // 1. 3D Ruler Laser (stays visible if rulerStart is set OR mode is QUICK_RULER!)
+        if (state.quickBuildMode == ClientState.QUICK_RULER || state.rulerStart != null) {
+            BlockPos aim = hit != null ? hit.getBlockPos() : null;
+            if (state.rulerStart != null) {
+                BlockPos a = state.rulerStart;
+                addXrayWireBox(xrayLines, a.getX() - 0.02, a.getY() - 0.02, a.getZ() - 0.02,
+                        a.getX() + 1.02, a.getY() + 1.02, a.getZ() + 1.02, 0.25f, 1.0f, 0.65f, 0.95f);
+                if (aim != null) {
+                    addXrayWireBox(xrayLines, aim.getX() - 0.02, aim.getY() - 0.02, aim.getZ() - 0.02,
+                            aim.getX() + 1.02, aim.getY() + 1.02, aim.getZ() + 1.02, 1.0f, 0.85f, 0.25f, 0.95f);
+                    // Dashed laser line between centers + subtle XYZ projection legs
+                    Vec3 p0 = Vec3.atCenterOf(a), p1 = Vec3.atCenterOf(aim);
+                    double dist = p0.distanceTo(p1);
+                    int segs = Math.max(1, Math.min(128, (int) Math.ceil(dist * 2.0)));
+                    for (int i = 0; i < segs; i += 2) {
+                        double t0 = (double) i / segs;
+                        double t1 = Math.min(1.0, (double) (i + 1) / segs);
+                        Vec3 s0 = p0.lerp(p1, t0);
+                        Vec3 s1 = p0.lerp(p1, t1);
+                        xrayLines.add(new XrayLine(s0.x, s0.y, s0.z, s1.x, s1.y, s1.z, 0.35f, 0.96f, 1.0f, 0.96f));
+                    }
+                    // Subtle bounding box corners
+                    int mnX = Math.min(a.getX(), aim.getX()), mxX = Math.max(a.getX(), aim.getX()) + 1;
+                    int mnY = Math.min(a.getY(), aim.getY()), mxY = Math.max(a.getY(), aim.getY()) + 1;
+                    int mnZ = Math.min(a.getZ(), aim.getZ()), mxZ = Math.max(a.getZ(), aim.getZ()) + 1;
+                    drawWireBox(ps, lines, mnX, mnY, mnZ, mxX, mxY, mxZ, 0.35f, 0.90f, 1.0f, 0.35f);
+                }
+            } else if (aim != null) {
+                drawWireBox(ps, lines, aim.getX() - 0.01, aim.getY() - 0.01, aim.getZ() - 0.01,
+                        aim.getX() + 1.01, aim.getY() + 1.01, aim.getZ() + 1.01, 0.25f, 1.0f, 0.65f, 0.90f);
+            }
+            if (state.quickBuildMode == ClientState.QUICK_RULER) return;
+        }
+
+        // 2. Line / Plane / Builder's Wand Quick-Build Live Preview
+        if (hit == null) return;
+        BlockState previewState = resolveQuickBuildPreviewState(mc, state, hit);
+        List<BlockPos> targets;
+        if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
+            targets = com.worldsculpt.common.QuickBuildUtil.computeExtendWand(
+                    mc.level, hit.getBlockPos(), hit.getDirection(), com.worldsculpt.common.QuickBuildUtil.MAX_EXTEND_WAND_BLOCKS);
+        } else if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
+            BlockPos end = hit.getBlockPos().relative(hit.getDirection());
+            if (state.quickBuildStart == null) {
+                drawWireBox(ps, lines, end.getX() - 0.01, end.getY() - 0.01, end.getZ() - 0.01,
+                        end.getX() + 1.01, end.getY() + 1.01, end.getZ() + 1.01, 0.35f, 1.0f, 0.65f, 0.95f);
+                if (previewState != null && !previewState.isAir()) {
+                    GhostMeshVbo.renderSingleGhosts(ps, projMat,
+                            List.of(new GhostMeshVbo.SingleGhostEntry(end, previewState, 0.85f, 1.0f, 0.92f)), mc, 0.58f);
+                }
+                return;
+            }
+            targets = state.quickBuildMode == ClientState.QUICK_LINE
+                    ? com.worldsculpt.common.QuickBuildUtil.computeLine(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_LINE_BLOCKS)
+                    : com.worldsculpt.common.QuickBuildUtil.computePlane(state.quickBuildStart, end, com.worldsculpt.common.QuickBuildUtil.MAX_PLANE_BLOCKS);
+        } else {
+            return;
+        }
+
+        if (targets.isEmpty()) return;
+        int ghostLimit = 384;
+        List<GhostMeshVbo.SingleGhostEntry> ghosts = new ArrayList<>(Math.min(targets.size(), ghostLimit));
+        int mnX = Integer.MAX_VALUE, mnY = Integer.MAX_VALUE, mnZ = Integer.MAX_VALUE;
+        int mxX = Integer.MIN_VALUE, mxY = Integer.MIN_VALUE, mxZ = Integer.MIN_VALUE;
+        for (int i = 0; i < targets.size(); i++) {
+            BlockPos p = targets.get(i);
+            if (p.getX() < mnX) mnX = p.getX();
+            if (p.getY() < mnY) mnY = p.getY();
+            if (p.getZ() < mnZ) mnZ = p.getZ();
+            if (p.getX() > mxX) mxX = p.getX();
+            if (p.getY() > mxY) mxY = p.getY();
+            if (p.getZ() > mxZ) mxZ = p.getZ();
+            if (previewState != null && !previewState.isAir() && ghosts.size() < ghostLimit) {
+                ghosts.add(new GhostMeshVbo.SingleGhostEntry(p, previewState, 0.85f, 0.98f, 1.0f));
+            }
+            if (targets.size() <= 256) {
+                drawWireBox(ps, lines, p.getX(), p.getY(), p.getZ(), p.getX() + 1, p.getY() + 1, p.getZ() + 1,
+                        0.32f, 0.96f, 0.82f, 0.62f);
+            }
+        }
+        drawWireBox(ps, lines, mnX - 0.01, mnY - 0.01, mnZ - 0.01, mxX + 1.01, mxY + 1.01, mxZ + 1.01,
+                0.35f, 1.0f, 0.88f, 0.95f);
+        if (!ghosts.isEmpty()) {
+            GhostMeshVbo.renderSingleGhosts(ps, projMat, ghosts, mc, 0.56f);
+        }
+    }
+
+    private static BlockState resolveQuickBuildPreviewState(Minecraft mc, ClientState state, BlockHitResult hit) {
+        if (state.quickBuildUsePalette && !state.activePattern.isEmpty()) {
+            return ClientState.getBlockById(state.activePattern.get(0).blockId).defaultBlockState();
+        }
+        ItemStack held = mc.player.getMainHandItem();
+        if (!held.isEmpty() && held.getItem() instanceof BlockItem) {
+            BlockState st = ClientState.resolvePlacementState(mc, held, hit);
+            if (st != null) return st;
+        }
+        if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND && mc.level != null) {
+            return mc.level.getBlockState(hit.getBlockPos());
+        }
+        return !state.activePattern.isEmpty()
+                ? ClientState.getBlockById(state.activePattern.get(0).blockId).defaultBlockState()
+                : net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+    }
+
+    // ==================== 6.5 DISPLAY ENTITY SPIRAL ARRAY 3D PREVIEW ====================
+
+    private static void renderDisplaySpiralPreview(PoseStack ps, MultiBufferSource.BufferSource buffers,
+                                                   Minecraft mc, ClientState state, List<XrayLine> xrayLines) {
+        if (mc.level == null || !state.hasSelectedDisplays()) return;
+        List<Display> sources = new ArrayList<>();
+        double sx = 0, sy = 0, sz = 0;
+        for (int id : state.selectedDisplayIds) {
+            Entity e = mc.level.getEntity(id);
+            if (e instanceof Display d && !d.isRemoved()) {
+                sources.add(d);
+                sx += d.getX(); sy += d.getY(); sz += d.getZ();
+            }
+        }
+        if (sources.isEmpty()) return;
+
+        Vec3 pivot;
+        if (state.pivot == 1) {
+            pivot = sources.get(0).position();
+        } else if (state.pivot == 2 && state.customPivot != null) {
+            pivot = Vec3.atCenterOf(state.customPivot);
+        } else {
+            pivot = new Vec3(sx / sources.size(), sy / sources.size(), sz / sources.size());
+        }
+
+        // Draw golden spiral center axis
+        double axisSpan = Math.max(4.0, Math.abs(state.displaySpiralRise * state.displaySpiralCount) + 2.0);
+        Vec3 axDir = state.displaySpiralAxis == 1 ? new Vec3(1, 0, 0)
+                : (state.displaySpiralAxis == 2 ? new Vec3(0, 0, 1) : new Vec3(0, 1, 0));
+        Vec3 a0 = pivot.subtract(axDir.scale(2.0));
+        Vec3 a1 = pivot.add(axDir.scale(axisSpan));
+        xrayLines.add(new XrayLine(a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, 1.0f, 0.85f, 0.22f, 0.90f));
+
+        int count = Math.max(2, Math.min(64, state.displaySpiralCount));
+        if ((long) sources.size() * count > 256) count = Math.max(2, 256 / Math.max(1, sources.size()));
+
+        Display primary = sources.get(0);
+        Vec3 prevTrace = null;
+        for (int step = 0; step < count; step++) {
+            for (Display src : sources) {
+                var res = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
+                        src.position(), pivot, step, count,
+                        state.displaySpiralAxis, state.displaySpiralTotalAngle,
+                        state.displaySpiralRise, state.displaySpiralRadiusOffset,
+                        state.displaySpiralFollowTangent, state.displaySpiralTwistEnabled,
+                        state.displaySpiralTwistDeg, state.displaySpiralTwistAxis);
+                if (src == primary) {
+                    if (prevTrace != null) {
+                        xrayLines.add(new XrayLine(prevTrace.x, prevTrace.y, prevTrace.z,
+                                res.position().x, res.position().y, res.position().z,
+                                0.30f, 0.95f, 1.0f, 0.88f));
+                    }
+                    prevTrace = res.position();
+                }
+                if (step == 0 && Math.abs(state.displaySpiralRadiusOffset) < 1e-4f) continue;
+
+                // Draw rotated OBB wireframe around each copy's exact scale + composed quaternion!
+                AABB localBox = ClientState.getDisplayVisualAABB(src).move(-src.getX(), -src.getY(), -src.getZ());
+                drawRotatedXrayObb(xrayLines, res.position(), localBox, res.deltaRotation(),
+                        step == 0 ? 1.0f : 0.35f, step == 0 ? 0.92f : 0.96f, step == 0 ? 0.25f : 1.0f, 0.86f);
+            }
+        }
+    }
+
+    private static void drawRotatedXrayObb(List<XrayLine> out, Vec3 center, AABB localBox,
+                                           org.joml.Quaternionf rot, float r, float g, float b, float a) {
+        double[] xs = {localBox.minX, localBox.maxX};
+        double[] ys = {localBox.minY, localBox.maxY};
+        double[] zs = {localBox.minZ, localBox.maxZ};
+        Vec3[] c = new Vec3[8];
+        org.joml.Vector3f v = new org.joml.Vector3f();
+        int idx = 0;
+        for (int iy = 0; iy < 2; iy++) {
+            for (int iz = 0; iz < 2; iz++) {
+                for (int ix = 0; ix < 2; ix++) {
+                    v.set((float) xs[ix], (float) ys[iy], (float) zs[iz]);
+                    rot.transform(v);
+                    c[idx++] = new Vec3(center.x + v.x, center.y + v.y, center.z + v.z);
+                }
+            }
+        }
+        int[][] edges = {
+                {0,1},{1,3},{3,2},{2,0},
+                {4,5},{5,7},{7,6},{6,4},
+                {0,4},{1,5},{2,6},{3,7}
+        };
+        for (int[] e : edges) {
+            Vec3 p0 = c[e[0]], p1 = c[e[1]];
+            out.add(new XrayLine(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, r, g, b, a));
+        }
     }
 
     // ==================== 6. DISPLAY ENTITY HOVER, MULTI-SELECT & 3D PASTE/MOVE PREVIEW ====================

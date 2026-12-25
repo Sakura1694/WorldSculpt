@@ -87,7 +87,7 @@ public final class BuilderCapabilities {
         angelPlacement = t.getBoolean("angel");
         fastPlace = t.getBoolean("fastPlace");
         infiniteReach = t.getBoolean("infReach");
-        reachDistance = Math.max(6, Math.min(96, t.contains("reachDist") ? t.getInt("reachDist") : 32));
+        reachDistance = Math.max(6, Math.min(256, t.contains("reachDist") ? t.getInt("reachDist") : 32));
         tinker = t.getBoolean("tinker");
         noUpdates = t.getBoolean("noUpdates");
         forcePlace = t.getBoolean("forcePlace");

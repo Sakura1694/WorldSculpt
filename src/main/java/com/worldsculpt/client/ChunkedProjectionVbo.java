@@ -256,12 +256,15 @@ public final class ChunkedProjectionVbo {
             }
         }
 
-        float alpha = proj.positioningMode ? Math.min(0.55f, proj.projectionAlpha) : proj.projectionAlpha;
+        float alpha = proj.positioningMode
+                ? Math.max(0.25f, Math.min(0.55f, proj.projectionAlpha))
+                : proj.projectionAlpha;
+        boolean drawGhost = alpha > 0.005f;
         Matrix4f baseModelView = ps.last().pose();
         Matrix4f chunkModelView = new Matrix4f();
 
         // Pass 1: Near Real-Textured VBOs with GPU Depth Pre-Pass (eliminates ALL wrong-order see-through / back-over-front overlap!)
-        if (!texDrawList.isEmpty()) {
+        if (drawGhost && !texDrawList.isEmpty()) {
             RenderType rt = Sheets.translucentCullBlockSheet();
             rt.setupRenderState();
             RenderSystem.setShader(GameRenderer::getRendertypeEntityTranslucentCullShader);
@@ -309,8 +312,8 @@ public final class ChunkedProjectionVbo {
         }
 
         // Pass 2: Far Lightweight Shaded-Shell VBOs with GPU Depth Pre-Pass
-        if (!shellDrawList.isEmpty()) {
-            float shellAlpha = Math.max(0.22f, alpha * 0.72f);
+        if (drawGhost && !shellDrawList.isEmpty()) {
+            float shellAlpha = Math.max(0.05f, alpha * 0.72f);
             RenderSystem.enableDepthTest();
             RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
             RenderSystem.enableCull();

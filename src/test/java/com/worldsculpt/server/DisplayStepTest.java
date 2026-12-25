@@ -74,5 +74,26 @@ public final class DisplayStepTest {
             if (Math.abs(movement.z-expected)>1e-5) throw new AssertionError("sword sweep: "+movement);
             System.out.println((side>0 ? "Sword blade" : "Sword gap")+" sweep: "+movement.z);
         }
+
+        // v3.3.0: Verify real Mixin-transformed Level.getEntityCollisions & Level.noCollision for Shift-sneaking!
+        var sneakFloor = (SneakFloor) unsafe.allocateInstance(SneakFloor.class);
+        DisplayIndex.of(sneakFloor).replace(99, List.of(new AABB(0, 0, 0, 2, 1, 2)));
+        AABB probeOnPlatform = new AABB(0.7, 0.4, 0.7, 1.3, 2.2, 1.3);
+        AABB probeOffEdge = new AABB(3.0, 0.4, 0.7, 3.6, 2.2, 1.3);
+        if (sneakFloor.noCollision(player, probeOnPlatform)) {
+            throw new AssertionError("Expected noCollision==false when sneaking over Display platform!");
+        }
+        if (!sneakFloor.noCollision(player, probeOffEdge)) {
+            throw new AssertionError("Expected noCollision==true when sneaking off Display edge!");
+        }
+        System.out.println("Sneak Level.noCollision passed: platform=solid, edge=air");
+    }
+
+    static final class SneakFloor extends ServerLevel {
+        private SneakFloor() { super(null, null, null, null, null, null, null, false, 0, List.of(), false, null); }
+        @Override public WorldBorder getWorldBorder() { return new WorldBorder(); }
+        @Override public Iterable<VoxelShape> getBlockCollisions(Entity entity, AABB b) { return List.of(); }
+        @Override public List<Entity> getEntities(Entity except, AABB box, java.util.function.Predicate<? super Entity> pred) { return List.of(); }
     }
 }
+

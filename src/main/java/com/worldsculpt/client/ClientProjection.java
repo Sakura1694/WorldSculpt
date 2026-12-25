@@ -327,8 +327,10 @@ public final class ClientProjection {
         chunkedVbo.invalidateWorldBlock(pos.getX(), pos.getY(), pos.getZ());
     }
 
+    public boolean autoFollowLayer = false; // v3.3.0 Auto-follow player foot Y in SINGLE / BELOW layer mode
+
     public void setProjectionAlpha(float alpha) {
-        this.projectionAlpha = Math.max(0.15f, Math.min(0.95f, alpha));
+        this.projectionAlpha = Math.max(0.0f, Math.min(1.0f, alpha));
         PaletteStorage.get().projectionAlpha = this.projectionAlpha;
         PaletteStorage.save();
     }
@@ -516,7 +518,7 @@ public final class ClientProjection {
                     this.positioningMode = false;
                     cs.showToast("蓝图投影「" + name + "」已锁定在目标位置（" + sizeX + "×" + sizeY + "×" + sizeZ + "）", false);
                 } else if (mc.player != null) {
-                    BlockHitResult hit = ClientState.raytraceBlock(48.0);
+                    BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                     BlockPos anchor = (this.anchorMode == 5 || hit == null)
                             ? mc.player.blockPosition() : hit.getBlockPos().above();
                     setOriginFromTargetCenter(anchor);
@@ -1076,7 +1078,7 @@ public final class ClientProjection {
         }
 
         if (positioningMode) {
-            BlockHitResult hit = ClientState.raytraceBlock(48.0);
+            BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
             BlockPos aim = (anchorMode == 5 || hit == null)
                     ? mc.player.blockPosition()
                     : hit.getBlockPos().above();
@@ -1092,6 +1094,13 @@ public final class ClientProjection {
                 markDirty();
             }
         } else {
+            if (autoFollowLayer && visible && sizeY > 0 && (layerMode == LAYER_SINGLE || layerMode == LAYER_BELOW)) {
+                int targetY = Math.max(0, Math.min(sizeY - 1, mc.player.blockPosition().getY() - originY));
+                if (targetY != layerY) {
+                    layerY = targetY;
+                    markDirty();
+                }
+            }
             // Lightweight nearby-chunk check every 15 ticks ONLY around player (handles remote teammate edits without full rescan!)
             tickCounter++;
             if (visible && tickCounter % 15 == 0) {

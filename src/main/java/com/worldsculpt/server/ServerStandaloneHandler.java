@@ -209,10 +209,18 @@ public final class ServerStandaloneHandler {
     }
 
     public static void handleBuilderClickOp(ServerPlayer player, CompoundTag tag) {
+        String op = tag.getString("op");
+        if ("quick_build".equals(op)) {
+            handleQuickBuild(player, tag);
+            return;
+        }
+        if ("region_transform".equals(op)) {
+            ServerSculptEngine.handleRegionInPlaceTransform(player, tag.getString("mode"));
+            return;
+        }
         if (!ServerEvents.hasBuilderPermission(player)) return;
         ServerLevel level = player.serverLevel();
         BuilderCapabilities caps = ServerEvents.getCaps(player);
-        String op = tag.getString("op");
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         if (!level.isInWorldBounds(pos)) return;
         int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
@@ -299,6 +307,155 @@ public final class ServerStandaloneHandler {
             }
             default -> {}
         }
+    }
+
+    /**
+     * Quick-Build Line / Plane / Builder's Wand handler (v3.3.0):
+     * - Creative/OP: supports held block OR right-side SculptPattern, full 100-step undo history!
+     * - Survival: strictly places main-hand obtainable block into air/replaceable cells, deducting exact
+     *   items via PlayerInventoryHelper (vanilla + PocketPages 3.1.2) and refunding any failed setBlock!
+     */
+    private static void handleQuickBuild(ServerPlayer player, CompoundTag tag) {
+        ServerLevel level = player.serverLevel();
+        String mode = tag.getString("mode"); // "line", "plane", "extend_wand"
+        BlockPos posA = BlockPos.of(tag.getLong("posA"));
+        BlockPos posB = BlockPos.of(tag.getLong("posB"));
+        int faceOrd = tag.getInt("face");
+        net.minecraft.core.Direction face = (faceOrd >= 0 && faceOrd < net.minecraft.core.Direction.values().length)
+                ? net.minecraft.core.Direction.values()[faceOrd] : net.minecraft.core.Direction.UP;
+
+        List<BlockPos> rawTargets = switch (mode) {
+            case "line" -> com.worldsculpt.common.QuickBuildUtil.computeLine(posA, posB, com.worldsculpt.common.QuickBuildUtil.MAX_LINE_BLOCKS);
+            case "plane" -> com.worldsculpt.common.QuickBuildUtil.computePlane(posA, posB, com.worldsculpt.common.QuickBuildUtil.MAX_PLANE_BLOCKS);
+            case "extend_wand" -> com.worldsculpt.common.QuickBuildUtil.computeExtendWand(level, posA, face, com.worldsculpt.common.QuickBuildUtil.MAX_EXTEND_WAND_BLOCKS);
+            default -> List.of();
+        };
+        if (rawTargets.isEmpty()) {
+            ServerEvents.syncPlayerState(player, "快捷建造：没有可放置的目标方块", true);
+            return;
+        }
+
+        boolean creativeBuilder = player.isCreative() && ServerEvents.hasBuilderPermission(player);
+        BuilderCapabilities caps = ServerEvents.getCaps(player);
+        int flags = (creativeBuilder && caps.noUpdates) ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
+
+        if (creativeBuilder) {
+            boolean usePalette = tag.getBoolean("usePalette");
+            String patternStr = tag.getString("pattern");
+            SculptPattern pattern = null;
+            BlockState singleState = null;
+            if (usePalette && patternStr != null && !patternStr.isEmpty()) {
+                pattern = SculptPattern.parse(patternStr);
+            } else {
+                String exactStr = tag.getString("exactState");
+                if (exactStr != null && !exactStr.isEmpty()) {
+                    singleState = parseBlockStateOrNull(exactStr);
+                }
+                if (singleState == null) {
+                    singleState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
+                }
+                if (singleState == null && "extend_wand".equals(mode)) {
+                    singleState = level.getBlockState(posA);
+                }
+            }
+            if (pattern == null && (singleState == null || singleState.isAir())) {
+                ServerEvents.syncPlayerState(player, "请主手持有一个方块，或在快捷模式中勾选「用混色池」", true);
+                return;
+            }
+            java.util.Random rnd = new java.util.Random();
+            List<SculptHistory.BlockChange> changes = new ArrayList<>(rawTargets.size());
+            for (BlockPos p : rawTargets) {
+                if (!level.isInWorldBounds(p) || !level.isLoaded(p)) continue;
+                BlockState prev = level.getBlockState(p);
+                BlockState next = pattern != null ? pattern.sample(rnd) : singleState;
+                if (next == null || next.equals(prev)) continue;
+                CompoundTag prevBe = prev.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, p) : null;
+                SculptHistory.setBlockRaw(level, p, next, null, flags);
+                changes.add(new SculptHistory.BlockChange(p, prev, prevBe, next, null));
+            }
+            String modeName = "line".equals(mode) ? "快捷拉线" : ("plane".equals(mode) ? "快捷铺面" : "同面延展");
+            if (!changes.isEmpty()) {
+                SculptHistory.pushManualChanges(player, level, modeName + " (" + changes.size() + " 格)", changes);
+                ServerEvents.syncPlayerState(player, modeName + "已完成（" + changes.size() + " 格，支持撤销）", false);
+            } else {
+                ServerEvents.syncPlayerState(player, modeName + "无方块变动", false);
+            }
+            return;
+        }
+
+        // Survival path: strictly place main-hand obtainable block into air/replaceable cells, consuming exact real items!
+        ItemStack held = player.getMainHandItem();
+        if (held.isEmpty() || !(held.getItem() instanceof BlockItem bi)) {
+            ServerEvents.syncPlayerState(player, "生存快捷建造需主手持有要放置的方块", true);
+            return;
+        }
+        Block block = bi.getBlock();
+        net.minecraft.world.item.Item survItem = com.worldsculpt.common.BlockItemResolver.resolveSurvivalItem(block, level.enabledFeatures());
+        if (survItem == net.minecraft.world.item.Items.AIR) {
+            ServerEvents.syncPlayerState(player, "该方块不可在生存模式快捷批量放置", true);
+            return;
+        }
+        BlockState placeState = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(block.defaultBlockState());
+        String exactStr = tag.getString("exactState");
+        if (exactStr != null && !exactStr.isEmpty()) {
+            BlockState parsed = parseBlockStateOrNull(exactStr);
+            if (parsed != null && parsed.is(block)) {
+                placeState = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(parsed);
+            }
+        }
+        if (com.worldsculpt.common.BlockItemResolver.cost(placeState) != 1
+                || placeState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                || placeState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)) {
+            ServerEvents.syncPlayerState(player, "门、床、双层半砖等特殊方块请手动放置或使用蓝图填充", true);
+            return;
+        }
+
+        List<BlockPos> valid = new ArrayList<>();
+        double maxDistSq = 64.0 * 64.0;
+        for (BlockPos p : rawTargets) {
+            if (!level.isInWorldBounds(p) || !level.isLoaded(p)) continue;
+            if (player.getEyePosition().distanceToSqr(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5) > maxDistSq) continue;
+            BlockState prev = level.getBlockState(p);
+            if (!prev.isAir() && !prev.canBeReplaced()) continue;
+            if (!placeState.canSurvive(level, p)) continue;
+            valid.add(p);
+        }
+        if (valid.isEmpty()) {
+            ServerEvents.syncPlayerState(player, "生存快捷建造：目标范围内没有合法空位", true);
+            return;
+        }
+
+        PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, survItem, valid.size(), false);
+        if (res.status() != PlayerInventoryHelper.Status.OK) {
+            ServerEvents.syncPlayerState(player, "库存扣料暂停: " + res.message(), true);
+            return;
+        }
+        int budget = res.consumed();
+        if (budget <= 0) {
+            ServerEvents.syncPlayerState(player, "背包与分页背包中「" + survItem.getDescription().getString() + "」可用数量不足", true);
+            return;
+        }
+        int placed = 0;
+        int failed = 0;
+        for (int i = 0; i < budget && i < valid.size(); i++) {
+            BlockPos p = valid.get(i);
+            if (level.setBlock(p, placeState, Block.UPDATE_ALL)) {
+                placed++;
+            } else {
+                failed++;
+            }
+        }
+        if (failed > 0) {
+            int rem = failed;
+            while (rem > 0) {
+                int give = Math.min(rem, survItem.getMaxStackSize());
+                player.getInventory().placeItemBackInInventory(new ItemStack(survItem, give));
+                rem -= give;
+            }
+        }
+        String modeName = "line".equals(mode) ? "生存拉线" : ("plane".equals(mode) ? "生存铺面" : "生存延展");
+        ServerEvents.syncPlayerState(player, modeName + "已放置 " + placed + " 格"
+                + (placed < valid.size() ? ("（材料不足，剩余 " + (valid.size() - placed) + " 格未铺）") : ""), false);
     }
 
     private static void applySymmetrySet(ServerLevel level, BuilderCapabilities caps, BlockPos originPos,
@@ -828,6 +985,177 @@ public final class ServerStandaloneHandler {
                 SculptHistory.pushEntityChanges(player, level, "套用变换 (" + count + " 实体)", blockChanges, entityChanges);
                 ServerEvents.syncPlayerState(player, "已将复制的缩放与旋转套用到 " + count + " 个展示实体", false);
             }
+            case "toggle_bright" -> {
+                CompoundTag firstNbt = new CompoundTag();
+                displays.get(0).saveWithoutId(firstNbt);
+                boolean enableBright = !firstNbt.contains("brightness", 10);
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    if (enableBright) {
+                        CompoundTag br = new CompoundTag();
+                        br.putInt("block", 15);
+                        br.putInt("sky", 15);
+                        nbt.put("brightness", br);
+                    } else {
+                        nbt.remove("brightness");
+                    }
+                    disp.load(nbt);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, (enableBright ? "开启常亮 (" : "恢复环境光 (") + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, enableBright ? "已开启展示实体常亮防发黑（亮度 15）" : "已恢复展示实体环境光照", false);
+            }
+            case "toggle_shadow" -> {
+                CompoundTag firstNbt = new CompoundTag();
+                displays.get(0).saveWithoutId(firstNbt);
+                float curRad = firstNbt.contains("shadow_radius") ? firstNbt.getFloat("shadow_radius") : 0f;
+                boolean hideShadow = curRad > 0.01f;
+                float nextRad = hideShadow ? 0.0f : 0.6f;
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    nbt.putFloat("shadow_radius", nextRad);
+                    nbt.putFloat("shadow_strength", hideShadow ? 0.0f : 1.0f);
+                    disp.load(nbt);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, (hideShadow ? "关闭阴影 (" : "开启阴影 (") + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, hideShadow ? "已关闭展示实体地面黑影" : "已恢复展示实体地面阴影", false);
+            }
+            case "align" -> {
+                if (count < 2) {
+                    ServerEvents.syncPlayerState(player, "请先选中至少 2 个展示实体再执行对齐", true);
+                    return;
+                }
+                int axis = tag.getInt("axis"); // 0=X, 1=Y, 2=Z
+                Display anchor = displays.get(0);
+                double tx = anchor.getX(), ty = anchor.getY(), tz = anchor.getZ();
+                for (int i = 1; i < displays.size(); i++) {
+                    Display disp = displays.get(i);
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    double nx = axis == 0 ? tx : disp.getX();
+                    double ny = axis == 1 ? ty : disp.getY();
+                    double nz = axis == 2 ? tz : disp.getZ();
+                    disp.teleportTo(nx, ny, nz);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                String axName = axis == 0 ? "X" : (axis == 1 ? "Y" : "Z");
+                SculptHistory.pushEntityChanges(player, level, "对齐" + axName + "轴 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已将 " + count + " 个展示实体按主实体 " + axName + " 轴对齐", false);
+            }
+            case "distribute" -> {
+                if (count < 3) {
+                    ServerEvents.syncPlayerState(player, "等距分布需要至少选中 3 个展示实体", true);
+                    return;
+                }
+                double minX = Double.MAX_VALUE, maxX = -Double.MAX_VALUE;
+                double minY = Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+                double minZ = Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+                for (Display d : displays) {
+                    minX = Math.min(minX, d.getX()); maxX = Math.max(maxX, d.getX());
+                    minY = Math.min(minY, d.getY()); maxY = Math.max(maxY, d.getY());
+                    minZ = Math.min(minZ, d.getZ()); maxZ = Math.max(maxZ, d.getZ());
+                }
+                double sx = maxX - minX, sy = maxY - minY, sz = maxZ - minZ;
+                int mainAxis = (sx >= sy && sx >= sz) ? 0 : (sy >= sz ? 1 : 2);
+                List<Display> sorted = new ArrayList<>(displays);
+                sorted.sort(java.util.Comparator.comparingDouble(d -> mainAxis == 0 ? d.getX() : (mainAxis == 1 ? d.getY() : d.getZ())));
+                Vec3 pFirst = sorted.get(0).position();
+                Vec3 pLast = sorted.get(sorted.size() - 1).position();
+                int n = sorted.size();
+                for (int i = 1; i < n - 1; i++) {
+                    Display disp = sorted.get(i);
+                    double t = (double) i / (n - 1);
+                    Vec3 targetPos = pFirst.lerp(pLast, t);
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    disp.teleportTo(targetPos.x, targetPos.y, targetPos.z);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "等距分布 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已将 " + count + " 个展示实体沿主轴均匀等距排开", false);
+            }
+            case "spiral_array" -> {
+                int spiralCount = Math.max(2, Math.min(64, tag.getInt("count")));
+                int axis = Math.max(0, Math.min(2, tag.getInt("axis")));
+                float totalAngle = Math.max(15f, Math.min(1440f, tag.getFloat("totalAngle")));
+                float rise = Math.max(-4f, Math.min(4f, tag.getFloat("rise")));
+                float radOff = Math.max(-16f, Math.min(16f, tag.getFloat("radOff")));
+                boolean followTan = !tag.contains("followTan") || tag.getBoolean("followTan");
+                boolean twistOn = tag.getBoolean("twistOn");
+                float twistDeg = Math.max(-90f, Math.min(90f, tag.getFloat("twistDeg")));
+                int twistAxis = Math.max(0, Math.min(2, tag.getInt("twistAxis")));
+
+                if ((long) displays.size() * spiralCount > 256) {
+                    spiralCount = Math.max(2, 256 / Math.max(1, displays.size()));
+                }
+                Vec3 pivot = DisplayStudio.pivot(displays, tag);
+                UUID newGroup = UUID.randomUUID();
+                List<Integer> allIds = new ArrayList<>(displays.size() * spiralCount);
+
+                // Bind original sources into the new spiral group (and apply step-0 radial offset if set)
+                for (Display src : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(src);
+                    src.getPersistentData().putUUID("ws_group", newGroup);
+                    if (Math.abs(radOff) > 1e-4f) {
+                        var s0 = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
+                                src.position(), pivot, 0, spiralCount, axis, totalAngle, rise, radOff,
+                                followTan, twistOn, twistDeg, twistAxis);
+                        src.teleportTo(s0.position().x, s0.position().y, s0.position().z);
+                    }
+                    DisplayCollisionUtil.syncBarriers(level, src, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(src.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(src)));
+                    allIds.add(src.getId());
+                }
+
+                // Spawn steps 1 .. spiralCount - 1, bound to the exact same ws_group!
+                for (int step = 1; step < spiralCount; step++) {
+                    for (Display src : displays) {
+                        // Use pre-offset source position if radOff was already applied to src, pass radOff=0!
+                        Vec3 basePos = src.position();
+                        var res = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
+                                basePos, pivot, step, spiralCount, axis, totalAngle, rise, 0f,
+                                followTan, twistOn, twistDeg, twistAxis);
+
+                        CompoundTag copyNbt = DisplayCollisionUtil.captureFullNbt(src);
+                        copyNbt.remove("UUID");
+                        if (copyNbt.contains("ForgeData", 10)) {
+                            CompoundTag fd = copyNbt.getCompound("ForgeData");
+                            fd.remove(DisplayCollisionUtil.TAG_BARRIER_POSITIONS);
+                            fd.remove("ws_pair");
+                            fd.putUUID("ws_group", newGroup);
+                        }
+                        // Compose deltaRotation onto existing transformation.left_rotation
+                        CompoundTag tr = copyNbt.getCompound("transformation").copy();
+                        Quaternionf origQ = readQuaternion(tr, "left_rotation");
+                        Quaternionf composed = new Quaternionf(res.deltaRotation()).mul(origQ).normalize();
+                        net.minecraft.nbt.ListTag lrl = new net.minecraft.nbt.ListTag();
+                        lrl.add(net.minecraft.nbt.FloatTag.valueOf(composed.x));
+                        lrl.add(net.minecraft.nbt.FloatTag.valueOf(composed.y));
+                        lrl.add(net.minecraft.nbt.FloatTag.valueOf(composed.z));
+                        lrl.add(net.minecraft.nbt.FloatTag.valueOf(composed.w));
+                        tr.put("left_rotation", lrl);
+                        copyNbt.put("transformation", tr);
+
+                        Entity clone = EntityType.loadEntityRecursive(copyNbt, level, e -> e);
+                        if (clone instanceof Display clonedDisp) {
+                            clonedDisp.getPersistentData().putUUID("ws_group", newGroup);
+                            clonedDisp.setPos(res.position().x, res.position().y, res.position().z);
+                            level.addFreshEntity(clonedDisp);
+                            DisplayCollisionUtil.syncBarriers(level, clonedDisp, blockChanges);
+                            entityChanges.add(new SculptHistory.EntityChange(clonedDisp.getUUID(), null, DisplayCollisionUtil.captureFullNbt(clonedDisp)));
+                            allIds.add(clonedDisp.getId());
+                        }
+                    }
+                }
+                SculptHistory.pushEntityChanges(player, level, "实体螺旋阵列 (" + allIds.size() + " 实体)", blockChanges, entityChanges);
+                SculptNetwork.sendToPlayer(player, S2CDisplayStatePacket.selectIds(allIds.stream().mapToInt(Integer::intValue).toArray()));
+                ServerEvents.syncPlayerState(player, "已生成螺旋阵列共 " + allIds.size() + " 个实体并自动绑定为同一组（点任意成员可整组联动）", false);
+            }
             case "billboard" -> {
                 String nextMode = "center";
                 for (Display disp : displays) {
@@ -1021,30 +1349,6 @@ public final class ServerStandaloneHandler {
                 SculptHistory.pushEntityChanges(player, level, "实体等距排列 (" + createdIds.size() + " 个)", blockChanges, entityChanges);
                 ServerEvents.syncPlayerState(player, "已沿视角方向等距排列生成 " + createdIds.size() + " 个展示实体（间距 " + step + "m，支持撤销）", false);
             }
-            case "toggle_bright" -> {
-                boolean anyLit = false;
-                for (Display disp : displays) {
-                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
-                    CompoundTag nbt = new CompoundTag();
-                    disp.saveWithoutId(nbt);
-                    boolean curBright = nbt.contains("brightness", 10);
-                    if (curBright) {
-                        nbt.remove("brightness");
-                    } else {
-                        CompoundTag br = new CompoundTag();
-                        br.putInt("block", 15);
-                        br.putInt("sky", 15);
-                        nbt.put("brightness", br);
-                        anyLit = true;
-                    }
-                    disp.load(nbt);
-                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
-                }
-                SculptHistory.pushEntityChanges(player, level, "切换实体自发光 (" + count + " 个)", blockChanges, entityChanges);
-                ServerEvents.syncPlayerState(player, anyLit
-                        ? ("已开启 " + count + " 个展示实体的满亮度自发光（夜晚清晰可见！）")
-                        : ("已关闭 " + count + " 个展示实体的自发光（恢复随环境光暗变化）"), false);
-            }
             default -> {}
         }
     }
@@ -1130,6 +1434,16 @@ public final class ServerStandaloneHandler {
             }
         }
         return new float[]{1f, 1f, 1f};
+    }
+
+    private static Quaternionf readQuaternion(CompoundTag tr, String key) {
+        if (tr != null && tr.contains(key, 9)) {
+            ListTag q = tr.getList(key, 5);
+            if (q.size() == 4) {
+                return new Quaternionf(q.getFloat(0), q.getFloat(1), q.getFloat(2), q.getFloat(3));
+            }
+        }
+        return new Quaternionf();
     }
 
     /**

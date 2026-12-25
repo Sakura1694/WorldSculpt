@@ -2415,7 +2415,8 @@ public final class ServerSculptEngine {
                 if (face<0 || face>=6) return;
                 BlockPos start=centerPos.relative(Direction.from3DDataValue(face));
                 int depth=Math.max(1,Math.min(64,d.getInt("depth")));
-                if (player.distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(start))>74*74) return;
+                double maxFloodR = Math.max(140.0, ServerEvents.getCaps(player).reachDistance + 24.0);
+                if (player.distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(start)) > maxFloodR * maxFloodR) return;
                 LargeEditScheduler.enqueueFlood(player,level,batch,start,radius,depth,p -> {
                     BlockState cur=level.getBlockState(p);
                     if (cur.hasBlockEntity() || !allowBrushMask(level,p,maskMode)) return false;
@@ -2458,10 +2459,28 @@ public final class ServerSculptEngine {
                     }
                 }
             }
+            case 14 -> { // Weathering / Aging Brush (v3.3.0)
+                double chance = Math.max(0.08, Math.min(0.85, strength * 0.085));
+                for (int dy = -radius; dy <= radius; dy++) {
+                    for (int dz = -radius; dz <= radius; dz++) {
+                        for (int dx = -radius; dx <= radius; dx++) {
+                            if (!brush.contains(dx, dy, dz)) continue;
+                            BlockPos p = centerPos.offset(dx, dy, dz);
+                            if (!level.isInWorldBounds(p) || !allowBrushMask(level, p, maskMode)) continue;
+                            BlockState cur = level.getBlockState(p);
+                            if (cur.isAir() || cur.hasBlockEntity()) continue;
+                            BlockState next = com.worldsculpt.common.WeatheringUtil.weather(cur, rnd, chance);
+                            if (next != null && !next.equals(cur)) {
+                                batch.setBlock(p, next);
+                            }
+                        }
+                    }
+                }
+            }
             default -> {}
         }
 
-        String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点"};
+        String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点", "破碎", "群系", "风化做旧"};
         String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
         int cleanedOrSettled = applyBrushIllegalPostProcess(level, batch, illegalMode);
         int affected = batch.commitBrushStroke(player, "brush:" + brushType, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
@@ -2469,6 +2488,86 @@ public final class ServerSculptEngine {
                 ? (illegalMode == 1 ? ("，沉降/处理 " + cleanedOrSettled + " 格") : ("，自动清理悬空 " + cleanedOrSettled + " 格"))
                 : "";
         syncState(player, bn + "笔刷生效（半径 " + radius + "，影响 " + affected + " 格" + extra + "）", false);
+    }
+
+    /**
+     * In-place Region Rotate 90° CW or Mirror X / Z around the selection center (v3.3.0).
+     * Captures blocks + block entities, clears source region, writes transformed blocks back in a single undoable batch,
+     * and updates selection bounds when rotating non-square regions!
+     */
+    public static void handleRegionInPlaceTransform(ServerPlayer player, String mode) {
+        if (!hasPermission(player)) {
+            syncState(player, "需要创造模式或 OP 权限才能原地旋转/镜像选区", true);
+            return;
+        }
+        ServerLevel level = player.serverLevel();
+        PlayerSession session = getSession(player);
+        SculptRegion region = requireDefinedSelection(session);
+        long vol = region.getVolume();
+        if (vol > 250_000L) {
+            syncState(player, "选区过大（" + vol + " 格，原地变换上限 25 万格），请先使用「剪切移动」或缩小选区", true);
+            return;
+        }
+
+        int rotY = "rot90".equals(mode) ? 1 : ("rot270".equals(mode) ? 3 : 0);
+        boolean flipX = "flip_x".equals(mode);
+        boolean flipZ = "flip_z".equals(mode);
+
+        SculptClipboard cb = SculptClipboard.captureFromRegion(level, region, true, player.blockPosition());
+        BlockPos oldMin = region.getMin();
+        BlockPos oldMax = region.getMax();
+        int cx = (oldMin.getX() + oldMax.getX()) / 2;
+        int cz = (oldMin.getZ() + oldMax.getZ()) / 2;
+
+        // Compute new transformed bounding box centered on (cx, oldMin.y, cz)
+        BlockPos tMinRel = TransformUtil.computeMinTransformedCorner(cb.sizeX, cb.sizeY, cb.sizeZ, rotY, flipX, flipZ);
+        BlockPos tSize = TransformUtil.computeTransformedSize(cb.sizeX, cb.sizeY, cb.sizeZ, rotY);
+        int targetOriginX = cx - (tSize.getX() - 1) / 2 - tMinRel.getX();
+        int targetOriginY = oldMin.getY();
+        int targetOriginZ = cz - (tSize.getZ() - 1) / 2 - tMinRel.getZ();
+
+        SculptHistory.EditBatch batch = newBatch(player, level);
+        BlockState air = Blocks.AIR.defaultBlockState();
+        // 1. Clear source region
+        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, p -> {
+            if (!level.isInWorldBounds(p)) return;
+            if (!level.getBlockState(p).isAir()) {
+                batch.setBlock(p, air);
+            }
+        });
+        // 2. Place transformed blocks + block entity NBT
+        int placed = 0;
+        for (int dy = 0; dy < cb.sizeY; dy++) {
+            for (int dz = 0; dz < cb.sizeZ; dz++) {
+                for (int dx = 0; dx < cb.sizeX; dx++) {
+                    BlockState st = cb.getBlock(dx, dy, dz);
+                    if (st.isAir()) continue;
+                    BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
+                    BlockPos wp = new BlockPos(targetOriginX + t.getX(), targetOriginY + t.getY(), targetOriginZ + t.getZ());
+                    if (!level.isInWorldBounds(wp)) continue;
+                    BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
+                    CompoundTag be = cb.getBlockEntity(dx, dy, dz);
+                    batch.setBlock(wp, transformed, be);
+                    placed++;
+                }
+            }
+        }
+
+        String label = switch (mode) {
+            case "rot90" -> "选区原地顺时针旋转90°";
+            case "flip_x" -> "选区原地X轴镜像";
+            case "flip_z" -> "选区原地Z轴镜像";
+            default -> "选区原地变换";
+        };
+        batch.commit(player, label + " (" + placed + " 格)");
+        // Update cuboid bounds cleanly if dimensions swapped on 90° rotation
+        if (rotY != 0 && region.getShape() == SculptRegion.SHAPE_CUBOID) {
+            BlockPos newMin = new BlockPos(targetOriginX + tMinRel.getX(), targetOriginY, targetOriginZ + tMinRel.getZ());
+            BlockPos newMax = new BlockPos(newMin.getX() + tSize.getX() - 1, oldMax.getY(), newMin.getZ() + tSize.getZ() - 1);
+            region.selectPoint(level, true, newMin, 0, false, Set.of());
+            region.selectPoint(level, false, newMax, 0, false, Set.of());
+        }
+        syncState(player, "已完成" + label + "（" + placed + " 格，支持一键撤销）", false);
     }
 
     /**

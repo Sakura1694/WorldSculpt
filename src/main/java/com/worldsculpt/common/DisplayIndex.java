@@ -69,9 +69,17 @@ public final class DisplayIndex {
         if (!visit(range, k -> ids.addAll(cells.getOrDefault(k, Set.of())))) ids.addAll(parts.keySet());
         List<VoxelShape> out = original;
         for (int id : ids) for (Part p : parts.get(id)) if (p.box.intersects(range)) {
+            if (containsIdentity(out, p.shape)) continue;
             if (out == original) out = new ArrayList<>(original);
             out.add(p.shape);
         }
         return out;
+    }
+
+    private static boolean containsIdentity(List<VoxelShape> list, VoxelShape target) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == target) return true;
+        }
+        return false;
     }
 }

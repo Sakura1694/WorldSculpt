@@ -387,23 +387,25 @@ public final class SculptHistory {
         return HISTORIES.computeIfAbsent(id, k -> new PlayerHistory());
     }
 
+    private static final long VANILLA_BURST_COALESCE_MS = 450L;
+
     public static void pushRecord(ServerPlayer player, EditRecord record) {
-        pushRecordInternal(player, record, null);
+        pushRecordInternal(player, record, null, 0L);
     }
 
     public static void pushBrushRecord(ServerPlayer player, EditRecord record, String brushKey) {
-        pushRecordInternal(player, record, brushKey);
+        pushRecordInternal(player, record, brushKey, BRUSH_COALESCE_WINDOW_MS);
     }
 
-    private static void pushRecordInternal(ServerPlayer player, EditRecord record, @Nullable String brushKey) {
+    private static void pushRecordInternal(ServerPlayer player, EditRecord record, @Nullable String coalesceKey, long windowMs) {
         if (record == null || record.totalChanges() == 0) return;
         PlayerHistory h = get(player.getUUID());
         long now = System.currentTimeMillis();
         synchronized (h) {
             boolean merged = false;
-            if (brushKey != null && !brushKey.isEmpty()
-                    && brushKey.equals(h.lastBrushKey)
-                    && (now - h.lastBrushTimeMs) <= BRUSH_COALESCE_WINDOW_MS
+            if (coalesceKey != null && !coalesceKey.isEmpty() && windowMs > 0L
+                    && coalesceKey.equals(h.lastBrushKey)
+                    && (now - h.lastBrushTimeMs) <= windowMs
                     && !h.undoStack.isEmpty()) {
                 EditRecord prev = h.undoStack.peek();
                 if (prev != null && prev.dimension.equals(record.dimension)
@@ -424,8 +426,8 @@ public final class SculptHistory {
             if (!merged) {
                 h.undoStack.push(record);
             }
-            h.lastBrushKey = brushKey != null ? brushKey : "";
-            h.lastBrushTimeMs = brushKey != null ? now : 0L;
+            h.lastBrushKey = coalesceKey != null ? coalesceKey : "";
+            h.lastBrushTimeMs = coalesceKey != null ? now : 0L;
             h.redoStack.clear();
 
             // Auto-compress older records beyond the newest AUTO_COMPRESS_AFTER_DEPTH steps to save RAM
@@ -460,7 +462,18 @@ public final class SculptHistory {
     /** Convenience helper for single/symmetry manual edits that already modified the level. */
     public static void pushManualChanges(ServerPlayer player, ServerLevel level, String label, List<BlockChange> changes) {
         if (changes == null || changes.isEmpty()) return;
-        pushRecord(player, new EditRecord(level.dimension(), label, changes, List.of(), List.of()));
+        String burstKey = null;
+        if (label != null) {
+            if (label.startsWith("原版放置:")) burstKey = "vanilla_place";
+            else if (label.startsWith("原版破坏:")) burstKey = "vanilla_break";
+            else if (label.startsWith("原版工具修改:")) burstKey = "vanilla_tool";
+        }
+        EditRecord rec = new EditRecord(level.dimension(), label, changes, List.of(), List.of());
+        if (burstKey != null) {
+            pushRecordInternal(player, rec, burstKey, VANILLA_BURST_COALESCE_MS);
+        } else {
+            pushRecord(player, rec);
+        }
     }
 
     /** Atomic helper for Display Entity operations (with optional linked barrier block changes). */
