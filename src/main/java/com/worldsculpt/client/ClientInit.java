@@ -786,7 +786,7 @@ public final class ClientInit {
 
             if (Screen.hasShiftDown() && (state.displayPreviewActive || state.hasSelectedDisplays())) {
                 event.setCanceled(true);
-                Direction axis = Direction.orderedByNearest(mc.player)[0];
+                Direction axis = ClientState.getLookCardinalDirection(mc.player);
                 Vec3 step = Vec3.atLowerCornerOf(axis.getNormal()).scale(dir*state.displayMoveStep);
                 if (state.displayPreviewActive) {
                     state.displayPreviewOffset = state.displayPreviewOffset.add(step);
@@ -794,7 +794,7 @@ public final class ClientInit {
                     state.displayPreviewOffset = new Vec3(Math.rint(offset.x*100)/100,Math.rint(offset.y*100)/100,Math.rint(offset.z*100)/100);
                     state.showToast("预览偏移 " + state.displayPreviewOffset,false);
                 } else {
-                    nudgeSelectedDisplays(state,step.x,step.y,step.z,(dir>0 ? axis : axis.getOpposite()).getName());
+                    nudgeSelectedDisplays(state,step.x,step.y,step.z,ClientState.formatDirectionCN(dir>0 ? axis : axis.getOpposite()));
                 }
                 return;
             }
@@ -804,27 +804,28 @@ public final class ClientInit {
             ClientProjection projScroll = ClientProjection.get();
             if (projScroll.active && projScroll.positioningMode) {
                 event.setCanceled(true);
-                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                Direction lookDir = ClientState.getLookCardinalDirection(mc.player);
                 int dx = lookDir.getStepX() * dir;
                 int dy = lookDir.getStepY() * dir;
                 int dz = lookDir.getStepZ() * dir;
                 state.pasteOffset = state.pasteOffset.offset(dx, dy, dz);
                 projScroll.markDirty();
-                state.showToast("投影偏移微调 (" + state.pasteOffset.getX() + "," + state.pasteOffset.getY()
+                Direction moved = dir > 0 ? lookDir : lookDir.getOpposite();
+                state.showToast("投影定位沿 " + ClientState.formatDirectionCN(moved) + " 微调 → ("
+                        + state.pasteOffset.getX() + "," + state.pasteOffset.getY()
                         + "," + state.pasteOffset.getZ() + ")", false);
                 return;
             }
             if (projScroll.active && projScroll.visible && !projScroll.positioningMode && !projScroll.positionLocked
                     && state.toolMode == ClientState.ToolMode.NORMAL && !state.displayPreviewActive) {
                 event.setCanceled(true);
-                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                Direction lookDir = ClientState.getLookCardinalDirection(mc.player);
                 int dx = lookDir.getStepX() * dir;
                 int dy = lookDir.getStepY() * dir;
                 int dz = lookDir.getStepZ() * dir;
                 projScroll.moveOrigin(dx, dy, dz);
-                String axisStr = dx != 0 ? (dx > 0 ? "+X" : "-X")
-                        : (dy != 0 ? (dy > 0 ? "+Y" : "-Y") : (dz > 0 ? "+Z" : "-Z"));
-                state.showToast("投影沿 " + axisStr + " 移动 1 格 → (" + projScroll.originX + ","
+                Direction moved = dir > 0 ? lookDir : lookDir.getOpposite();
+                state.showToast("投影沿 " + ClientState.formatDirectionCN(moved) + " 移动 1 格 → (" + projScroll.originX + ","
                         + projScroll.originY + "," + projScroll.originZ + ")", false);
                 return;
             }
@@ -845,7 +846,7 @@ public final class ClientInit {
 
             if (state.toolMode == ClientState.ToolMode.SELECTION && state.hasSelection) {
                 event.setCanceled(true);
-                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                Direction lookDir = ClientState.getLookCardinalDirection(mc.player);
                 Direction moveDir = dir > 0 ? lookDir : lookDir.getOpposite();
                 CompoundTag t = new CompoundTag();
                 t.putInt("dir", moveDir.get3DDataValue());
@@ -856,12 +857,12 @@ public final class ClientInit {
 
             if (state.toolMode == ClientState.ToolMode.BLUEPRINT && !state.randomStampActive) {
                 event.setCanceled(true);
-                Direction lookDir = Direction.orderedByNearest(mc.player)[0];
+                Direction lookDir = ClientState.getLookCardinalDirection(mc.player);
                 int dx = lookDir.getStepX() * dir;
                 int dy = lookDir.getStepY() * dir;
                 int dz = lookDir.getStepZ() * dir;
-                String axisStr = dx != 0 ? (dx > 0 ? "+X" : "-X")
-                        : (dy != 0 ? (dy > 0 ? "+Y" : "-Y") : (dz > 0 ? "+Z" : "-Z"));
+                Direction moved = dir > 0 ? lookDir : lookDir.getOpposite();
+                String axisStr = ClientState.formatDirectionCN(moved);
                 if (state.pasteLocked && state.lockedPasteTarget != null) {
                     state.lockedPasteTarget = state.lockedPasteTarget.offset(dx, dy, dz);
                     state.showToast("蓝图粘贴点沿 " + axisStr + " 移动 1 格 → (" + state.lockedPasteTarget.getX()
@@ -1106,7 +1107,9 @@ public final class ClientInit {
                         event.setCanceled(true);
                         event.setSwingHand(false);
                         state.setSingleBlock(id.toString());
-                        ItemStack targetStack = new ItemStack(reqBlock.asItem());
+                        net.minecraft.world.item.Item resolvedItem = com.worldsculpt.common.BlockItemResolver.resolveItem(reqBlock);
+                        ItemStack targetStack = resolvedItem != net.minecraft.world.item.Items.AIR
+                                ? new ItemStack(resolvedItem) : ItemStack.EMPTY;
                         if (!targetStack.isEmpty()) {
                             int foundSlot = -1;
                             for (int i = 0; i < 9; i++) {
@@ -1124,7 +1127,10 @@ public final class ClientInit {
                                 mc.gameMode.handleCreativeModeItemAdd(give, 36 + slot);
                             }
                         }
-                        state.showToast("已吸取投影方块: " + reqBlock.getName().getString(), false);
+                        String pickedName = !targetStack.isEmpty()
+                                ? targetStack.getHoverName().getString()
+                                : reqBlock.getName().getString();
+                        state.showToast("已吸取投影方块: " + pickedName, false);
                         return;
                     }
                 }
@@ -1634,30 +1640,32 @@ public final class ClientInit {
             boolean anyCapOn = state.caps.noClip || state.caps.angelPlacement || state.caps.fastPlace
                     || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
                     || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
-            if (state.biomeOverlayEnabled) {
-                var hit=ClientState.raytraceBlock(72);
-                int right=mc.getWindow().getGuiScaledWidth()-8;
-                String feet="脚下  "+biomeName(mc.player.blockPosition());
-                String aimed="准星  "+(hit==null?"—":biomeName(hit.getBlockPos()));
-                event.getGuiGraphics().drawString(mc.font,feet,right-mc.font.width(feet),8,0xffffffff);
-                event.getGuiGraphics().drawString(mc.font,aimed,right-mc.font.width(aimed),21,0xff65ffdf);
-            }
+            PaletteStorage.StorageData cfg = PaletteStorage.get();
             if (state.aimedSwitch()>=0)
                 event.getGuiGraphics().drawCenteredString(mc.font,"右键开关",mc.getWindow().getGuiScaledWidth()/2,
                         mc.getWindow().getGuiScaledHeight()-64,0xc0dcffff);
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
                     || state.hasSelectedDisplays() || state.displayPreviewActive
-                    || (proj.active && proj.visible) || state.lightOverlayEnabled;
+                    || (proj.active && proj.visible) || state.lightOverlayEnabled
+                    || state.biomeOverlayEnabled;
             long now = System.currentTimeMillis();
             boolean showToast = now < state.toastExpireMs && !state.toastMessage.isEmpty();
             boolean showHoverPill = state.isDisplayWorkshopActive() && state.hoveredDisplayEntityId >= 0;
             boolean showProjPill = !showHoverPill && proj.active && proj.visible && !proj.positioningMode && proj.hoveredBlock != null;
-            if (!showCard && !showToast && !showHoverPill && !showProjPill) return;
+            boolean showCompass = cfg.compassVisible;
+            ClientState.ShiftNudgeTarget shiftNudge = Screen.hasShiftDown()
+                    ? ClientState.getActiveShiftNudgeTarget(mc) : null;
+            if (!showCard && !showToast && !showHoverPill && !showProjPill && !showCompass && shiftNudge == null) return;
 
             GuiGraphics gg = event.getGuiGraphics();
             Font font = mc.font;
             int screenW = mc.getWindow().getGuiScaledWidth();
             int screenH = mc.getWindow().getGuiScaledHeight();
+
+            // 0. Sleek Top-Center Compass Bar (toggleable in HUD Editor, default ON!)
+            if (showCompass) {
+                renderTopCompassBar(gg, font, mc, screenW);
+            }
 
             // A. Crosshair-Adjacent Display Entity Hover Pill (ONLY in Display Workshop!)
             if (showHoverPill) {
@@ -1676,7 +1684,7 @@ public final class ClientInit {
                     gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
                 }
             } else if (showProjPill) {
-                // B. Crosshair-Adjacent Blueprint Projection Block Pill (shows exact required block, properties, & loan/chain key!)
+                // B. Crosshair-Adjacent Blueprint Projection Block Comparison Pill
                 ClientProjection.HoverInfo hov = proj.hoveredBlock;
                 String reqName = hov.expectedState().getBlock().getName().getString();
                 String props = formatCompactBlockProps(hov.expectedState());
@@ -1687,10 +1695,12 @@ public final class ClientInit {
                 int borderColor;
                 if (hov.status() == ClientProjection.STATUS_WRONG_BLOCK) {
                     String curName = hov.actualState().getBlock().getName().getString();
-                    pill = "§c✕ 放错方块: §f需 " + reqName + props + " §7(当前:" + curName + ")";
+                    pill = "§c✕ 放错方块: §f需 " + reqName + props + " §7| 实景:" + curName;
                     borderColor = 0xFFFF4444;
                 } else if (hov.status() == ClientProjection.STATUS_WRONG_STATE) {
-                    pill = "§6▲ 朝向/状态错: §f" + reqName + " §e" + props
+                    String curProps = formatCompactBlockProps(hov.actualState());
+                    pill = "§6▲ 朝向/状态错: §f" + reqName + " §e需" + (props.isEmpty() ? "(默认)" : props)
+                            + " §7| 实景" + (curProps.isEmpty() ? "(默认)" : curProps)
                             + (loanK.isEmpty() ? "" : " §7| §a[" + loanK + "]修正");
                     borderColor = 0xFFFFA522;
                 } else {
@@ -1705,10 +1715,22 @@ public final class ClientInit {
                 gg.drawCenteredString(font, pill, screenW / 2, py + 3, 0xFFFFFFFF);
             }
 
-            PaletteStorage.StorageData cfg = PaletteStorage.get();
+            // C. Real-time Shift+Scroll Direction Hint Pill below crosshair (matches 3D X-Ray arrow!)
+            if (shiftNudge != null) {
+                String pushStr = ClientState.formatDirectionCN(shiftNudge.pushAxis());
+                String pullStr = ClientState.formatDirectionCN(shiftNudge.pushAxis().getOpposite());
+                String shiftPill = "§bShift+滚轮 §7[" + shiftNudge.targetLabel() + "] §3上推:" + pushStr + " ↑ §7| §6下拉:" + pullStr + " ↓ §7(" + shiftNudge.stepDesc() + ")";
+                int pw = font.width(shiftPill) + 12;
+                int px = (screenW - pw) / 2;
+                int py = screenH / 2 + ((showHoverPill || showProjPill) ? 28 : 12);
+                gg.fill(px, py, px + pw, py + 14, 0xD40F1824);
+                gg.renderOutline(px, py, pw, 14, 0xFF3CE6FF);
+                gg.drawCenteredString(font, shiftPill, screenW / 2, py + 3, 0xFFFFFFFF);
+            }
+
             if (showCard && cfg.hudVisible) {
-                int w = 252;
-                int h = 66;
+                int w = 258;
+                int h = state.biomeOverlayEnabled ? 80 : 66;
                 float scale = Math.max(0.6f, Math.min(1.6f, cfg.hudScale));
                 int scaledW = Math.round(w * scale);
                 int scaledH = Math.round(h * scale);
@@ -1746,13 +1768,15 @@ public final class ClientInit {
                         : state.displayPreviewActive ? 0xFFFFB84D
                         : state.hasSelectedDisplays() ? 0xFFFFD84D
                         : (proj.active && proj.visible && state.toolMode == ClientState.ToolMode.NORMAL) ? 0xFF5AE2FF
+                        : state.biomeOverlayEnabled && state.toolMode == ClientState.ToolMode.NORMAL ? 0xFF55FFCC
                         : state.toolMode.accentColor;
                 gg.fill(0, 0, 3, h, accent);
                 if (alphaByte > 20) {
                     gg.renderOutline(0, 0, w, h, 0x66FFFFFF);
                 }
 
-                gg.drawString(font, "塑界工坊", 9, 6, 0xFFE8F1FF, false);
+                String dirBadge = ClientState.formatDirectionCN(mc.player.getDirection());
+                gg.drawString(font, "塑界工坊 §7" + dirBadge, 9, 6, 0xFFE8F1FF, false);
                 String modeLabel;
                 if (proj.active && proj.positioningMode) {
                     modeLabel = "[投影定位中]";
@@ -1768,6 +1792,8 @@ public final class ClientInit {
                     modeLabel = "[蓝图投影]";
                 } else if (state.lightOverlayEnabled) {
                     modeLabel = "[刷怪光照检测]";
+                } else if (state.biomeOverlayEnabled && state.toolMode == ClientState.ToolMode.NORMAL) {
+                    modeLabel = "[群系边界]";
                 } else {
                     modeLabel = "[" + state.toolMode.label + "]";
                 }
@@ -1792,6 +1818,16 @@ public final class ClientInit {
 
                 String hint = buildHudHintLine(state);
                 gg.drawString(font, font.plainSubstrByWidth(hint, w - 14), 9, 52, 0xFF8EA4C0, false);
+
+                // Dedicated Biome HUD row cleanly integrated inside the HUD card (never blocked by potion icons!)
+                if (state.biomeOverlayEnabled) {
+                    gg.fill(6, 64, w - 6, 65, 0x445AE2FF);
+                    BlockHitResult bHit = ClientState.raytraceBlock(72);
+                    String feetB = biomeName(mc.player.blockPosition());
+                    String aimedB = bHit == null ? "—" : biomeName(bHit.getBlockPos());
+                    String biomeRow = "§b群系: §f脚下 " + feetB + " §7| §a准星 " + aimedB;
+                    gg.drawString(font, font.plainSubstrByWidth(biomeRow, w - 14), 9, 68, 0xFFE8FFF8, false);
+                }
                 gg.pose().popPose();
             }
 
@@ -1816,6 +1852,63 @@ public final class ClientInit {
                     int lw = font.width(lines.get(i));
                     gg.drawString(font, lines.get(i), tx + (tw - lw) / 2, ty + 4 + i * 10, 0xFFFFFFFF, true);
                 }
+            }
+        }
+
+        private static final float[] COMPASS_DEGS = {-180f, -135f, -90f, -45f, 0f, 45f, 90f, 135f};
+        private static final String[] COMPASS_LABELS = {"北(-Z)", "东北", "东(+X)", "东南", "南(+Z)", "西南", "西(-X)", "西北"};
+        private static final int[] COMPASS_COLORS = {
+                0xFF5AE2FF, 0xFF9AB2C8, 0xFFFFD866, 0xFF9AB2C8,
+                0xFFFF8C69, 0xFF9AB2C8, 0xFF7BE89A, 0xFF9AB2C8
+        };
+
+        private static void renderTopCompassBar(GuiGraphics gg, Font font, Minecraft mc, int screenW) {
+            if (mc.player == null) return;
+            int barW = 196;
+            int barH = 15;
+            int bx = (screenW - barW) / 2;
+            int by = 4;
+            int cx = screenW / 2;
+
+            gg.fill(bx, by, bx + barW, by + barH, 0xB80E1420);
+            gg.renderOutline(bx, by, barW, barH, 0x883A5270);
+
+            float yaw = net.minecraft.util.Mth.wrapDegrees(mc.player.getYRot());
+            float pitch = mc.player.getXRot();
+            float pxPerDeg = 1.05f;
+
+            gg.enableScissor(bx + 2, by + 1, bx + barW - 2, by + barH - 1);
+            // Subtle 15-degree tick marks
+            for (int deg = -180; deg < 180; deg += 15) {
+                float diff = net.minecraft.util.Mth.wrapDegrees(deg - yaw);
+                if (Math.abs(diff) > 100f) continue;
+                int tx = Math.round(cx + diff * pxPerDeg);
+                boolean major = (deg % 45 == 0);
+                gg.fill(tx, by + 1, tx + 1, by + (major ? 4 : 3), major ? 0x9980A0C0 : 0x55586C82);
+            }
+            // Cardinal & intercardinal labels
+            for (int i = 0; i < COMPASS_DEGS.length; i++) {
+                float diff = net.minecraft.util.Mth.wrapDegrees(COMPASS_DEGS[i] - yaw);
+                if (Math.abs(diff) > 96f) continue;
+                int lx = Math.round(cx + diff * pxPerDeg);
+                String lbl = COMPASS_LABELS[i];
+                int lw = font.width(lbl);
+                gg.drawString(font, lbl, lx - lw / 2, by + 4, COMPASS_COLORS[i], false);
+            }
+            gg.disableScissor();
+
+            // Crisp cyan center pointer
+            gg.fill(cx, by - 1, cx + 1, by + 3, 0xFF5AE2FF);
+            gg.fill(cx, by + barH - 2, cx + 1, by + barH + 1, 0xFF5AE2FF);
+
+            // Pitch indicator badge when player crosses the 52-degree vertical Shift+Scroll threshold
+            if (pitch < -52.0f || pitch > 52.0f) {
+                String vBadge = pitch < -52.0f ? "§b↑上(+Y)" : "§6↓下(-Y)";
+                int vw = font.width(vBadge) + 8;
+                int vx = bx + barW + 4;
+                gg.fill(vx, by, vx + vw, by + barH, 0xC8101826);
+                gg.renderOutline(vx, by, vw, barH, pitch < -52.0f ? 0xFF5AE2FF : 0xFFFFA84D);
+                gg.drawString(font, vBadge, vx + 4, by + 4, 0xFFFFFFFF, false);
             }
         }
 

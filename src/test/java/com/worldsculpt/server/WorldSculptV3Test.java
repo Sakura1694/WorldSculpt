@@ -328,6 +328,47 @@ public final class WorldSculptV3Test {
         rtCaps.readFromTag(capsDefault.toTag());
         check(!rtCaps.vanillaUndo, "vanillaUndo NBT roundtrip false");
 
+        // v3.2.0: CrossVersionCatalog Chinese dictionary, modded word-root translator, dynamic same-category candidates
+        var firefly = com.worldsculpt.client.CrossVersionCatalog.describe("minecraft:firefly_bush");
+        check(firefly.zhName().contains("萤火虫") && firefly.category() == com.worldsculpt.client.CrossVersionCatalog.Category.BUSH_FLORA,
+                "firefly_bush zhName & category: " + firefly);
+        var palePlanks = com.worldsculpt.client.CrossVersionCatalog.describe("minecraft:pale_oak_planks");
+        check("苍白橡木木板".equals(palePlanks.zhName()) && palePlanks.category() == com.worldsculpt.client.CrossVersionCatalog.Category.PLANKS,
+                "pale_oak_planks zhName & category");
+        var plankCands = com.worldsculpt.client.CrossVersionCatalog.getCategoryCandidates("minecraft:pale_oak_planks");
+        check(plankCands.size() >= 8 && plankCands.contains("minecraft:birch_planks") && plankCands.contains("minecraft:oak_planks")
+                && plankCands.contains("minecraft:spruce_planks"), "all planks candidates: " + plankCands.size());
+        var moddedSlab = com.worldsculpt.client.CrossVersionCatalog.describe("somemod:marble_brick_slab");
+        check(moddedSlab.category() == com.worldsculpt.client.CrossVersionCatalog.Category.SLABS
+                && moddedSlab.zhName().contains("台阶"), "modded slab word-root inference: " + moddedSlab);
+
+        // v3.2.0: Material List accurate item unit cost (double slab=2, candles=count, upper door/bed head=0)
+        check(com.worldsculpt.client.ClientProjection.materialUnitCost(
+                Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.DOUBLE)) == 2, "double slab cost 2");
+        check(com.worldsculpt.client.ClientProjection.materialUnitCost(
+                Blocks.OAK_DOOR.defaultBlockState().setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER)) == 0,
+                "door upper half cost 0");
+        check(com.worldsculpt.client.ClientProjection.materialUnitCost(
+                Blocks.OAK_DOOR.defaultBlockState().setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER)) == 1,
+                "door lower half cost 1");
+        check(com.worldsculpt.client.ClientProjection.materialUnitCost(
+                Blocks.RED_BED.defaultBlockState().setValue(BlockStateProperties.BED_PART, net.minecraft.world.level.block.state.properties.BedPart.HEAD)) == 0,
+                "bed head cost 0");
+        check(com.worldsculpt.client.ClientProjection.materialUnitCost(
+                Blocks.CANDLE.defaultBlockState().setValue(BlockStateProperties.CANDLES, 4)) == 4, "4 candles cost 4");
+
+        // v3.2.0: Missing summary list includes sample local coordinates as 4th pipe field
+        var missCb = new SculptClipboard(4, 2, 4, BlockPos.ZERO, 0, 0, 0);
+        missCb.recordMissingBlock("minecraft:firefly_bush", 1, 0, 2);
+        missCb.recordMissingBlock("minecraft:firefly_bush", 3, 1, 0);
+        var summary = missCb.buildMissingSummaryList();
+        check(summary.size() == 1 && summary.get(0).split("\\|", -1).length == 4
+                && summary.get(0).contains("1,0,2;3,1,0"), "missing summary 4th-field coords: " + summary);
+
+        // v3.2.0: Direction Chinese formatting
+        check("北(-Z)".equals(com.worldsculpt.client.ClientState.formatDirectionCN(Direction.NORTH))
+                && "上(+Y)".equals(com.worldsculpt.client.ClientState.formatDirectionCN(Direction.UP)), "direction CN labels");
+
         System.out.println("WorldSculpt v3 tests passed");
     }
 }

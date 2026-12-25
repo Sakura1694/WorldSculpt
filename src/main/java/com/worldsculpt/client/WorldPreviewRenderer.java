@@ -81,6 +81,8 @@ public final class WorldPreviewRenderer {
         ClientState state = ClientState.get();
         ClientProjection proj = ClientProjection.get();
         boolean displayActive = state.isDisplayWorkshopActive();
+        boolean hasMissingOverlay = state.showAllMissingOverlay
+                || (!state.highlightMissingId.isEmpty() && System.currentTimeMillis() < state.highlightMissingUntilMs);
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
@@ -90,6 +92,7 @@ public final class WorldPreviewRenderer {
                 || state.lightOverlayEnabled
                 || state.biomeOverlayEnabled
                 || state.nearestProjectionTarget != null
+                || hasMissingOverlay
                 || (displayActive && (!state.collisionBoxes.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
@@ -142,7 +145,7 @@ public final class WorldPreviewRenderer {
         }
         if (state.toolMode == ClientState.ToolMode.NORMAL
                 && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract || state.caps.fullHitbox)) {
-            renderNormalBuildPreviews(poseStack, buffers, mc, state, overlayBoxes);
+            renderNormalBuildPreviews(poseStack, projMat, buffers, mc, state, overlayBoxes);
         }
 
         // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
@@ -181,6 +184,38 @@ public final class WorldPreviewRenderer {
             renderXrayAllProjectionIssues(mc, proj, xrayBoxes, xrayLines);
         }
 
+        // 7.6 v3.2.0 Cross-Version Missing-Block X-Ray Location Highlights (pulsing magenta!)
+        if (hasMissingOverlay && proj.active && proj.visible && !state.missingBlocks.isEmpty()) {
+            long now = System.currentTimeMillis();
+            boolean showAllMiss = state.showAllMissingOverlay;
+            float pulse = 0.65f + 0.35f * (float) Math.sin(now * 0.01);
+            int drawn = 0;
+            for (ClientState.MissingBlockEntry me : state.missingBlocks) {
+                if (!showAllMiss && !me.blockId().equals(state.highlightMissingId)) continue;
+                if (me.sampleLocalPositions() == null) continue;
+                for (BlockPos lp : me.sampleLocalPositions()) {
+                    BlockPos rel = TransformUtil.apply(lp.getX(), lp.getY(), lp.getZ(), proj.rotY, proj.flipX, proj.flipZ);
+                    int wx = proj.originX + rel.getX();
+                    int wy = proj.originY + rel.getY();
+                    int wz = proj.originZ + rel.getZ();
+                    addXrayWireBox(xrayLines, wx - 0.02, wy - 0.02, wz - 0.02,
+                            wx + 1.02, wy + 1.02, wz + 1.02, 0.95f, 0.32f, 1.0f, pulse);
+                    xrayBoxes.add(new OverlayBox(wx, wy, wz, wx + 1, wy + 1, wz + 1,
+                            0.92f, 0.25f, 1.0f, 0.26f * pulse));
+                    if (++drawn >= 256) break;
+                }
+                if (drawn >= 256) break;
+            }
+        }
+
+        // 7.7 v3.2.0 Shift-Hold 3D Direction Arrow Gizmo (shows exact Scroll-UP push vs Scroll-DOWN pull axis!)
+        if (mc.screen == null && net.minecraft.client.gui.screens.Screen.hasShiftDown()) {
+            ClientState.ShiftNudgeTarget nudge = ClientState.getActiveShiftNudgeTarget(mc);
+            if (nudge != null) {
+                renderShiftDirectionGizmo(camPos, mc.player.getViewVector(1.0f), nudge, xrayLines);
+            }
+        }
+
         // 8. Mob-Spawn Light Level Overlay
         if (state.lightOverlayEnabled) {
             renderLightLevelOverlay(poseStack, buffers, mc);
@@ -199,6 +234,66 @@ public final class WorldPreviewRenderer {
         }
 
         poseStack.popPose();
+    }
+
+    private static void renderShiftDirectionGizmo(Vec3 camPos, Vec3 lookVec,
+                                                  ClientState.ShiftNudgeTarget nudge,
+                                                  List<XrayLine> xrayLines) {
+        Vec3 center = nudge.center();
+        Vec3 toCenter = center.subtract(camPos);
+        double dist = toCenter.length();
+        double len;
+        if (dist > 28.0 || dist < 0.8 || toCenter.normalize().dot(lookVec) < 0.15) {
+            // Giant projection or off-center target: float crisp 3D axis compass 4.5 blocks ahead of camera!
+            center = camPos.add(lookVec.scale(4.5));
+            len = 0.78;
+        } else {
+            len = Math.max(1.0, Math.min(4.2, dist * 0.16));
+        }
+
+        Direction d = nudge.pushAxis();
+        Vec3 dir = new Vec3(d.getStepX(), d.getStepY(), d.getStepZ());
+        Vec3 perp1;
+        Vec3 perp2;
+        if (d.getAxis() == Direction.Axis.Y) {
+            perp1 = new Vec3(1, 0, 0);
+            perp2 = new Vec3(0, 0, 1);
+        } else {
+            perp1 = new Vec3(0, 1, 0);
+            perp2 = dir.cross(perp1).normalize();
+        }
+
+        // Center white anchor cross
+        double cr = len * 0.12;
+        xrayLines.add(new XrayLine(center.x - perp1.x * cr, center.y - perp1.y * cr, center.z - perp1.z * cr,
+                center.x + perp1.x * cr, center.y + perp1.y * cr, center.z + perp1.z * cr, 1.0f, 1.0f, 1.0f, 0.95f));
+        xrayLines.add(new XrayLine(center.x - perp2.x * cr, center.y - perp2.y * cr, center.z - perp2.z * cr,
+                center.x + perp2.x * cr, center.y + perp2.y * cr, center.z + perp2.z * cr, 1.0f, 1.0f, 1.0f, 0.95f));
+
+        // +axis (Scroll UP = Push): bright cyan shaft + 4-barb 3D arrowhead
+        addXrayArrow(xrayLines, center, dir, perp1, perp2, len, 0.22f, 0.96f, 1.0f, 0.98f);
+        // -axis (Scroll DOWN = Pull): warm orange shaft + 4-barb 3D arrowhead
+        addXrayArrow(xrayLines, center, dir.scale(-1.0), perp1, perp2, len * 0.82, 1.0f, 0.62f, 0.20f, 0.92f);
+    }
+
+    private static void addXrayArrow(List<XrayLine> out, Vec3 origin, Vec3 dir, Vec3 p1, Vec3 p2,
+                                     double len, float r, float g, float b, float a) {
+        Vec3 tip = origin.add(dir.scale(len));
+        out.add(new XrayLine(origin.x, origin.y, origin.z, tip.x, tip.y, tip.z, r, g, b, a));
+        Vec3 neck = origin.add(dir.scale(len * 0.72));
+        double w = len * 0.20;
+        Vec3 b1 = neck.add(p1.scale(w));
+        Vec3 b2 = neck.subtract(p1.scale(w));
+        Vec3 b3 = neck.add(p2.scale(w));
+        Vec3 b4 = neck.subtract(p2.scale(w));
+        out.add(new XrayLine(tip.x, tip.y, tip.z, b1.x, b1.y, b1.z, r, g, b, a));
+        out.add(new XrayLine(tip.x, tip.y, tip.z, b2.x, b2.y, b2.z, r, g, b, a));
+        out.add(new XrayLine(tip.x, tip.y, tip.z, b3.x, b3.y, b3.z, r, g, b, a));
+        out.add(new XrayLine(tip.x, tip.y, tip.z, b4.x, b4.y, b4.z, r, g, b, a));
+        out.add(new XrayLine(b1.x, b1.y, b1.z, b3.x, b3.y, b3.z, r, g, b, a * 0.75f));
+        out.add(new XrayLine(b3.x, b3.y, b3.z, b2.x, b2.y, b2.z, r, g, b, a * 0.75f));
+        out.add(new XrayLine(b2.x, b2.y, b2.z, b4.x, b4.y, b4.z, r, g, b, a * 0.75f));
+        out.add(new XrayLine(b4.x, b4.y, b4.z, b1.x, b1.y, b1.z, r, g, b, a * 0.75f));
     }
 
     private record XrayLine(double x0, double y0, double z0, double x1, double y1, double z1,
@@ -1232,7 +1327,7 @@ public final class WorldPreviewRenderer {
      * 3. Supports normal aim, ReplaceMode, Fluid Interact, AND Angel Place in empty air (even on the very first block!).
      * 4. Renders primary block ghost (warm gold wireframe) when placePreviewEnabled is ON + all symmetry copies (cyan wireframe).
      */
-    private static void renderNormalBuildPreviews(PoseStack ps, MultiBufferSource.BufferSource buffers,
+    private static void renderNormalBuildPreviews(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers,
                                                   Minecraft mc, ClientState state, List<OverlayBox> overlayBoxes) {
         if (mc.player == null || mc.level == null) return;
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
@@ -1296,17 +1391,12 @@ public final class WorldPreviewRenderer {
 
         BlockState heldState = (holdingBlock && placeHit != null)
                 ? ClientState.resolvePlacementState(mc, held, placeHit) : null;
-        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
-        VertexConsumer texVc = heldState != null ? buffers.getBuffer(Sheets.translucentCullBlockSheet()) : null;
-        RandomSource rand = RandomSource.create(42L);
-        if (heldState != null) RenderSystem.enableBlend();
+        List<GhostMeshVbo.SingleGhostEntry> ghostDraws = new ArrayList<>();
 
-        // Primary block placement preview (opt-in toggle, warm gold wireframe)
-        if (state.placePreviewEnabled && holdingBlock && heldState != null && texVc != null) {
-            drawWireBox(ps, lines, basePos.getX() - 0.005, basePos.getY() - 0.005, basePos.getZ() - 0.005,
-                    basePos.getX() + 1.005, basePos.getY() + 1.005, basePos.getZ() + 1.005,
-                    1.0f, 0.86f, 0.28f, 0.92f);
-            renderSingleGhostBlock(ps, texVc, dispatcher, mc, heldState, basePos, rand, 0.55f);
+        // Primary block placement preview (opt-in toggle, tight VoxelShape warm-gold wireframe + 2-pass shaded ghost!)
+        if (state.placePreviewEnabled && holdingBlock && heldState != null) {
+            drawShapeWireframe(ps, lines, mc, heldState, basePos, 0.005, 1.0f, 0.86f, 0.28f, 0.92f);
+            ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(basePos, heldState, 1.0f, 0.98f, 0.92f));
         }
 
         // Symmetry companion previews (real directional state transformed per symmetry target!)
@@ -1314,37 +1404,45 @@ public final class WorldPreviewRenderer {
             List<BuilderCapabilities.SymmetryTarget> targets = state.caps.computeSymmetryTargets(basePos);
             for (BuilderCapabilities.SymmetryTarget t : targets) {
                 BlockPos tp = t.pos();
-                drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
-                        tp.getX() + 1.004, tp.getY() + 1.004, tp.getZ() + 1.004,
-                        holdingBlock ? 0.35f : 1.0f, holdingBlock ? 0.96f : 0.45f, holdingBlock ? 1.0f : 0.35f, 0.90f);
-                if (heldState != null && texVc != null) {
+                if (heldState != null) {
                     BlockState symSt = TransformUtil.transformBlockState(heldState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
-                    renderSingleGhostBlock(ps, texVc, dispatcher, mc, symSt, tp, rand, 0.50f);
+                    drawShapeWireframe(ps, lines, mc, symSt, tp, 0.004, 0.35f, 0.96f, 1.0f, 0.90f);
+                    ghostDraws.add(new GhostMeshVbo.SingleGhostEntry(tp, symSt, 0.88f, 0.97f, 1.0f));
                 } else {
+                    drawWireBox(ps, lines, tp.getX() - 0.004, tp.getY() - 0.004, tp.getZ() - 0.004,
+                            tp.getX() + 1.004, tp.getY() + 1.004, tp.getZ() + 1.004,
+                            1.0f, 0.45f, 0.35f, 0.90f);
                     overlayBoxes.add(new OverlayBox(tp.getX(), tp.getY(), tp.getZ(),
                             tp.getX() + 1, tp.getY() + 1, tp.getZ() + 1, 1.0f, 0.40f, 0.35f, 0.18f));
                 }
             }
         }
+
+        if (!ghostDraws.isEmpty()) {
+            GhostMeshVbo.renderSingleGhosts(ps, projMat, ghostDraws, mc, 0.62f);
+        }
     }
 
-    private static void renderSingleGhostBlock(PoseStack ps, VertexConsumer vc, BlockRenderDispatcher dispatcher,
-                                               Minecraft mc, BlockState st, BlockPos pos, RandomSource rand, float alpha) {
-        BakedModel model = dispatcher.getBlockModel(st);
-        ps.pushPose();
-        ps.translate(pos.getX(), pos.getY(), pos.getZ());
-        PoseStack.Pose pose = ps.last();
-        for (Direction dir : Direction.values()) {
-            rand.setSeed(42L);
-            for (BakedQuad q : model.getQuads(st, dir, rand, ModelData.EMPTY, null)) {
-                vc.putBulkData(pose, q, 0.85f, 0.96f, 1.0f, alpha, LightTexture.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, true);
+    private static void drawShapeWireframe(PoseStack ps, VertexConsumer lines, Minecraft mc,
+                                           BlockState st, BlockPos pos, double inflate,
+                                           float r, float g, float b, float a) {
+        try {
+            net.minecraft.world.phys.shapes.VoxelShape shape = st.getShape(mc.level, pos);
+            List<AABB> aabbs = shape.isEmpty() ? List.of() : shape.toAabbs();
+            if (!aabbs.isEmpty()) {
+                for (AABB box : aabbs) {
+                    drawWireBox(ps, lines,
+                            pos.getX() + box.minX - inflate, pos.getY() + box.minY - inflate, pos.getZ() + box.minZ - inflate,
+                            pos.getX() + box.maxX + inflate, pos.getY() + box.maxY + inflate, pos.getZ() + box.maxZ + inflate,
+                            r, g, b, a);
+                }
+                return;
             }
-        }
-        rand.setSeed(42L);
-        for (BakedQuad q : model.getQuads(st, null, rand, ModelData.EMPTY, null)) {
-            vc.putBulkData(pose, q, 0.85f, 0.96f, 1.0f, alpha, LightTexture.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, true);
-        }
-        ps.popPose();
+        } catch (Throwable ignored) {}
+        drawWireBox(ps, lines,
+                pos.getX() - inflate, pos.getY() - inflate, pos.getZ() - inflate,
+                pos.getX() + 1.0 + inflate, pos.getY() + 1.0 + inflate, pos.getZ() + 1.0 + inflate,
+                r, g, b, a);
     }
 
     // ==================== 6. DISPLAY ENTITY HOVER, MULTI-SELECT & 3D PASTE/MOVE PREVIEW ====================

@@ -219,9 +219,25 @@ public final class SculptClipboard {
 
     public List<String> buildMissingSummaryList() {
         List<String> out = new ArrayList<>(missingBlockPositions.size());
+        int strideY = Math.max(1, sizeX * sizeZ);
         for (Map.Entry<String, List<Integer>> e : missingBlockPositions.entrySet()) {
             String rep = remappedMissingBlocks.getOrDefault(e.getKey(), "");
-            out.add(e.getKey() + "|" + e.getValue().size() + "|" + rep);
+            List<Integer> flats = e.getValue();
+            StringBuilder coords = new StringBuilder();
+            int cap = Math.min(64, flats.size());
+            int step = cap > 0 ? Math.max(1, flats.size() / cap) : 1;
+            int added = 0;
+            for (int i = 0; i < flats.size() && added < cap; i += step) {
+                int flat = flats.get(i);
+                int dy = flat / strideY;
+                int rem = flat % strideY;
+                int dz = rem / Math.max(1, sizeX);
+                int dx = rem % Math.max(1, sizeX);
+                if (added > 0) coords.append(';');
+                coords.append(dx).append(',').append(dy).append(',').append(dz);
+                added++;
+            }
+            out.add(e.getKey() + "|" + flats.size() + "|" + rep + "|" + coords);
         }
         return out;
     }

@@ -77,11 +77,14 @@ public final class PaletteStorage {
         public boolean peekToggleMode = false; // false = hold key to peek-hide; true = tap to toggle
         public boolean leftRailCollapsed = false; // v2.3.0 collapsible left quick-rail
         public boolean placePreviewEnabled = false; // v2.1.0 primary block placement preview (default OFF)
+        public boolean compassVisible = true;  // v3.2.0 sleek top cardinal/XYZ compass bar (default ON)
+        public boolean materialMergeByItem = true; // v3.2.0 merge material list rows by real consumed item (default ON)
         public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
         public boolean projectionFarLod = true;
         public int projectionNearTexRadius = 96;
         public SavedProjectionAnchor lastProjection = null;
         public java.util.LinkedHashMap<String, SavedProjectionAnchor> projectionBookmarks = new java.util.LinkedHashMap<>();
+        public java.util.LinkedHashMap<String, String> crossVersionRemaps = new java.util.LinkedHashMap<>();
 
         public List<String> recentBlocks = new ArrayList<>();
         public List<String> recentBiomes = new ArrayList<>();
@@ -123,6 +126,7 @@ public final class PaletteStorage {
                     if (loaded.recentBiomes == null) loaded.recentBiomes = new ArrayList<>();
                     if (loaded.savedPalettes == null) loaded.savedPalettes = new ArrayList<>();
                     if (loaded.projectionBookmarks == null) loaded.projectionBookmarks = new java.util.LinkedHashMap<>();
+                    if (loaded.crossVersionRemaps == null) loaded.crossVersionRemaps = new java.util.LinkedHashMap<>();
                     if (loaded.hudConfigVersion < 2) {
                         loaded.hudVisible = (loaded.hudPosition != 4);
                         loaded.hudUseCustomPos = false;

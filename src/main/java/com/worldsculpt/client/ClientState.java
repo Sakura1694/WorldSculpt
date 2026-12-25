@@ -386,7 +386,124 @@ public final class ClientState {
         }
     }
 
-    public record MissingBlockEntry(String blockId, int count, String replacement) {}
+    public record MissingBlockEntry(String blockId, int count, String replacement, List<BlockPos> sampleLocalPositions) {}
+
+    // v3.2.0 Missing-block X-ray location highlighting
+    public String highlightMissingId = "";
+    public long highlightMissingUntilMs = 0L;
+    public boolean showAllMissingOverlay = false;
+
+    // v3.2.0 Display Entity transform clipboard (copy scale + rotation across entities!)
+    public boolean hasCopiedDisplayTransform = false;
+    public float[] copiedDisplayScale = {1f, 1f, 1f};
+    public float[] copiedDisplayLeftRot = {0f, 0f, 0f, 1f};
+    public float[] copiedDisplayRightRot = {0f, 0f, 0f, 1f};
+
+    /**
+     * Smooth 6-axis look direction for Shift+Scroll nudging & 3D Shift direction arrow.
+     * Uses a 52-degree pitch threshold so slightly looking down at ground builds stays firmly
+     * locked on horizontal N/S/E/W instead of jittering to Y-axis!
+     */
+    public static Direction getLookCardinalDirection(net.minecraft.world.entity.player.Player player) {
+        if (player == null) return Direction.NORTH;
+        float pitch = player.getXRot();
+        if (pitch > 52.0f) return Direction.DOWN;
+        if (pitch < -52.0f) return Direction.UP;
+        return player.getDirection();
+    }
+
+    public static String formatDirectionCN(Direction d) {
+        if (d == null) return "北(-Z)";
+        return switch (d) {
+            case NORTH -> "北(-Z)";
+            case SOUTH -> "南(+Z)";
+            case EAST -> "东(+X)";
+            case WEST -> "西(-X)";
+            case UP -> "上(+Y)";
+            case DOWN -> "下(-Y)";
+        };
+    }
+
+    public record ShiftNudgeTarget(Vec3 center, Direction pushAxis, String targetLabel, String stepDesc) {}
+
+    /**
+     * Single source of truth for Shift+Scroll nudge context, shared by:
+     * - WorldPreviewRenderer (X-ray 3D Direction Arrow Gizmo)
+     * - ClientInit (Crosshair Shift+Scroll direction hint pill)
+     */
+    @Nullable
+    public static ShiftNudgeTarget getActiveShiftNudgeTarget(Minecraft mc) {
+        if (mc == null || mc.player == null || mc.level == null) return null;
+        ClientState state = get();
+        ClientProjection proj = ClientProjection.get();
+        Direction axis = getLookCardinalDirection(mc.player);
+
+        // 1. Display Entity Paste/Move Preview OR Selected Display Entities
+        if (state.displayPreviewActive) {
+            String step = formatCleanStep(state.displayMoveStep);
+            return new ShiftNudgeTarget(state.getCurrentDisplayPreviewTarget(), axis, "展示实体粘贴", "步长 " + step + "格");
+        }
+        if (state.isDisplayWorkshopActive() && state.hasSelectedDisplays()) {
+            double sx = 0, sy = 0, sz = 0;
+            int cnt = 0;
+            for (int id : state.selectedDisplayIds) {
+                Entity e = mc.level.getEntity(id);
+                if (e != null && !e.isRemoved()) {
+                    sx += e.getX();
+                    sy += e.getY() + e.getBbHeight() * 0.5;
+                    sz += e.getZ();
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                String step = formatCleanStep(state.displayMoveStep);
+                return new ShiftNudgeTarget(new Vec3(sx / cnt, sy / cnt, sz / cnt), axis, "展示实体", "步长 " + step + "格");
+            }
+        }
+
+        // 2. Active Blueprint Projection (Positioning OR Unlocked)
+        if (proj.active && (proj.positioningMode
+                || (!proj.positionLocked && proj.visible && state.toolMode == ToolMode.NORMAL))) {
+            BlockPos wMin = proj.getWorldMinCorner();
+            BlockPos wSize = proj.getWorldSize();
+            Vec3 center = new Vec3(wMin.getX() + wSize.getX() * 0.5,
+                    wMin.getY() + wSize.getY() * 0.5,
+                    wMin.getZ() + wSize.getZ() * 0.5);
+            return new ShiftNudgeTarget(center, axis, proj.positioningMode ? "蓝图投影定位" : "蓝图投影", "步长 1格");
+        }
+
+        // 3. Blueprint Paste / Cut-Move Preview
+        if (state.toolMode == ToolMode.BLUEPRINT && state.clipboardPreview != null && state.clipboardPreview.hasData) {
+            BlockPos base = state.getCurrentPasteTarget();
+            Vec3 center;
+            if (state.blueprintMesh != null && state.blueprintMesh.minBound != null && state.blueprintMesh.maxBound != null) {
+                center = new Vec3(
+                        base.getX() + (state.blueprintMesh.minBound.getX() + state.blueprintMesh.maxBound.getX() + 1) * 0.5,
+                        base.getY() + (state.blueprintMesh.minBound.getY() + state.blueprintMesh.maxBound.getY() + 1) * 0.5,
+                        base.getZ() + (state.blueprintMesh.minBound.getZ() + state.blueprintMesh.maxBound.getZ() + 1) * 0.5
+                );
+            } else {
+                center = Vec3.atCenterOf(base);
+            }
+            return new ShiftNudgeTarget(center, axis, state.isMovePreview ? "剪切移动" : "蓝图粘贴", "步长 1格");
+        }
+
+        // 4. Selection Nudge
+        if (state.toolMode == ToolMode.SELECTION && state.hasSelection && state.selMin != null && state.selMax != null) {
+            Vec3 center = new Vec3(
+                    (state.selMin.getX() + state.selMax.getX() + 1) * 0.5,
+                    (state.selMin.getY() + state.selMax.getY() + 1) * 0.5,
+                    (state.selMin.getZ() + state.selMax.getZ() + 1) * 0.5
+            );
+            return new ShiftNudgeTarget(center, axis, "当前选区", "步长 1格");
+        }
+        return null;
+    }
+
+    private static String formatCleanStep(double v) {
+        if (Math.abs(v - Math.rint(v)) < 1e-4) return String.valueOf((int) Math.rint(v));
+        return String.format(java.util.Locale.ROOT, "%.2f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
+    }
 
     public final java.util.Map<Integer, java.util.UUID> groups = new java.util.LinkedHashMap<>();
     public final java.util.Map<Integer,List<AABB>> interactive = new java.util.HashMap<>();
@@ -552,7 +669,21 @@ public final class ClientState {
                     int cnt = 0;
                     try { cnt = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) {}
                     String rep = parts.length >= 3 ? parts[2] : "";
-                    this.missingBlocks.add(new MissingBlockEntry(parts[0], cnt, rep));
+                    List<BlockPos> sampleCoords = List.of();
+                    if (parts.length >= 4 && !parts[3].isEmpty()) {
+                        String[] coordTokens = parts[3].split(";");
+                        List<BlockPos> parsed = new ArrayList<>(coordTokens.length);
+                        for (String ct : coordTokens) {
+                            String[] xyz = ct.split(",");
+                            if (xyz.length == 3) {
+                                try {
+                                    parsed.add(new BlockPos(Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2])));
+                                } catch (NumberFormatException ignored) {}
+                            }
+                        }
+                        sampleCoords = List.copyOf(parsed);
+                    }
+                    this.missingBlocks.add(new MissingBlockEntry(parts[0], cnt, rep, sampleCoords));
                 }
             }
         }
@@ -1285,22 +1416,7 @@ public final class ClientState {
 
         if (requestedDetail == S2CPreviewDataPacket.DETAIL_BOX_ONLY) return mesh;
 
-        if (requestedDetail == S2CPreviewDataPacket.DETAIL_COLOR_BOXES || posToState.size() > 8_000) {
-            mesh.detailLevel = S2CPreviewDataPacket.DETAIL_COLOR_BOXES;
-            List<PreviewVoxel> voxels = new ArrayList<>(posToState.size());
-            for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
-                int col = e.getValue().getBlock().defaultMapColor().col;
-                if (col == 0) col = 0x8FA8C8;
-                voxels.add(new PreviewVoxel(e.getKey().getX(), e.getKey().getY(), e.getKey().getZ(), 0xFF000000 | col));
-            }
-            mesh.colorVoxels = voxels;
-            return mesh;
-        }
-
         Minecraft mc = Minecraft.getInstance();
-        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
-        RandomSource rand = RandomSource.create(42L);
-
         Set<BlockPos> opaqueSet = new HashSet<>(posToState.size());
         for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
             BlockState st = e.getValue();
@@ -1309,8 +1425,39 @@ public final class ClientState {
             }
         }
 
-        List<CachedGhostBlock> full = new ArrayList<>(posToState.size());
+        List<Map.Entry<BlockPos, BlockState>> exposed = new ArrayList<>(Math.min(posToState.size(), 24_576));
         for (Map.Entry<BlockPos, BlockState> e : posToState.entrySet()) {
+            BlockPos pos = e.getKey();
+            if (opaqueSet.contains(pos)) {
+                boolean anyExposed = false;
+                for (Direction dir : Direction.values()) {
+                    if (!opaqueSet.contains(pos.relative(dir))) {
+                        anyExposed = true;
+                        break;
+                    }
+                }
+                if (!anyExposed) continue;
+            }
+            exposed.add(e);
+        }
+
+        if (requestedDetail == S2CPreviewDataPacket.DETAIL_COLOR_BOXES || exposed.size() > 24_000) {
+            mesh.detailLevel = S2CPreviewDataPacket.DETAIL_COLOR_BOXES;
+            List<PreviewVoxel> voxels = new ArrayList<>(exposed.size());
+            for (Map.Entry<BlockPos, BlockState> e : exposed) {
+                int col = e.getValue().getBlock().defaultMapColor().col;
+                if (col == 0) col = 0x8FA8C8;
+                voxels.add(new PreviewVoxel(e.getKey().getX(), e.getKey().getY(), e.getKey().getZ(), 0xFF000000 | col));
+            }
+            mesh.colorVoxels = voxels;
+            return mesh;
+        }
+
+        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
+        RandomSource rand = RandomSource.create(42L);
+
+        List<CachedGhostBlock> full = new ArrayList<>(exposed.size());
+        for (Map.Entry<BlockPos, BlockState> e : exposed) {
             BlockPos pos = e.getKey();
             BlockState st = e.getValue();
             boolean selfOpaque = opaqueSet.contains(pos);

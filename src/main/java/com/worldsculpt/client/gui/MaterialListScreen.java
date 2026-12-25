@@ -2,6 +2,7 @@ package com.worldsculpt.client.gui;
 
 import com.worldsculpt.client.ClientProjection;
 import com.worldsculpt.client.ClientState;
+import com.worldsculpt.client.PaletteStorage;
 import com.worldsculpt.client.PinyinHelper;
 import com.worldsculpt.network.C2SActionPacket;
 import com.worldsculpt.network.SculptNetwork;
@@ -155,22 +156,32 @@ public class MaterialListScreen extends Screen {
             scrollOffset = 0;
             applyFilter();
             init();
-        }).bounds(x, topBarY, 46, 17).build());
-        x += 49;
+        }).bounds(x, topBarY, 44, 17).build());
+        x += 47;
+
+        boolean mergeItem = PaletteStorage.get().materialMergeByItem;
+        addRenderableWidget(Button.builder(Component.literal(mergeItem ? "§a按物合并" : "按块拆开"), b -> {
+            PaletteStorage.get().materialMergeByItem = !PaletteStorage.get().materialMergeByItem;
+            PaletteStorage.save();
+            scrollOffset = 0;
+            recomputeReport();
+            init();
+        }).bounds(x, topBarY, 54, 17).build());
+        x += 57;
 
         addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
             recomputeReport();
             ClientState.get().showToast("已重新扫描建筑进度与全部背包/PocketPages库存", false);
-        }).bounds(x, topBarY, 38, 17).build());
-        x += 41;
+        }).bounds(x, topBarY, 34, 17).build());
+        x += 37;
 
         if (!proj.focusBlockId.isEmpty()) {
             addRenderableWidget(Button.builder(Component.literal("§e消聚焦"), b -> {
                 proj.focusBlockId = "";
                 proj.markDirty();
                 init();
-            }).bounds(x, topBarY, 46, 17).build());
-            x += 49;
+            }).bounds(x, topBarY, 44, 17).build());
+            x += 47;
         }
 
         int boxW = Math.max(66, (px + pw - 10) - x);

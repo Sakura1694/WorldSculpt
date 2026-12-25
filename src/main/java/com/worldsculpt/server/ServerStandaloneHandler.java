@@ -780,6 +780,54 @@ public final class ServerStandaloneHandler {
                 SculptHistory.pushEntityChanges(player, level, "重置变换 (" + count + " 实体)", blockChanges, entityChanges);
                 ServerEvents.syncPlayerState(player, "已重置 " + count + " 个展示实体的缩放与旋转", false);
             }
+            case "apply_transform" -> {
+                float sx = Math.max(0.05f, Math.min(32f, tag.contains("sx") ? tag.getFloat("sx") : 1f));
+                float sy = Math.max(0.05f, Math.min(32f, tag.contains("sy") ? tag.getFloat("sy") : 1f));
+                float sz = Math.max(0.05f, Math.min(32f, tag.contains("sz") ? tag.getFloat("sz") : 1f));
+                float lrx = tag.getFloat("lrx"), lry = tag.getFloat("lry"), lrz = tag.getFloat("lrz"),
+                        lrw = tag.contains("lrw") ? tag.getFloat("lrw") : 1f;
+                float rrx = tag.getFloat("rrx"), rry = tag.getFloat("rry"), rrz = tag.getFloat("rrz"),
+                        rrw = tag.contains("rrw") ? tag.getFloat("rrw") : 1f;
+                for (Display disp : displays) {
+                    CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
+                    CompoundTag nbt = new CompoundTag();
+                    disp.saveWithoutId(nbt);
+                    CompoundTag tr = nbt.getCompound("transformation").copy();
+                    if (!tr.contains("translation", 9)) {
+                        net.minecraft.nbt.ListTag tl = new net.minecraft.nbt.ListTag();
+                        tl.add(net.minecraft.nbt.FloatTag.valueOf(0f));
+                        tl.add(net.minecraft.nbt.FloatTag.valueOf(0f));
+                        tl.add(net.minecraft.nbt.FloatTag.valueOf(0f));
+                        tr.put("translation", tl);
+                    }
+                    net.minecraft.nbt.ListTag sl = new net.minecraft.nbt.ListTag();
+                    sl.add(net.minecraft.nbt.FloatTag.valueOf(sx));
+                    sl.add(net.minecraft.nbt.FloatTag.valueOf(sy));
+                    sl.add(net.minecraft.nbt.FloatTag.valueOf(sz));
+                    tr.put("scale", sl);
+
+                    net.minecraft.nbt.ListTag lrl = new net.minecraft.nbt.ListTag();
+                    lrl.add(net.minecraft.nbt.FloatTag.valueOf(lrx));
+                    lrl.add(net.minecraft.nbt.FloatTag.valueOf(lry));
+                    lrl.add(net.minecraft.nbt.FloatTag.valueOf(lrz));
+                    lrl.add(net.minecraft.nbt.FloatTag.valueOf(lrw));
+                    tr.put("left_rotation", lrl);
+
+                    net.minecraft.nbt.ListTag rrl = new net.minecraft.nbt.ListTag();
+                    rrl.add(net.minecraft.nbt.FloatTag.valueOf(rrx));
+                    rrl.add(net.minecraft.nbt.FloatTag.valueOf(rry));
+                    rrl.add(net.minecraft.nbt.FloatTag.valueOf(rrz));
+                    rrl.add(net.minecraft.nbt.FloatTag.valueOf(rrw));
+                    tr.put("right_rotation", rrl);
+
+                    nbt.put("transformation", tr);
+                    disp.load(nbt);
+                    DisplayCollisionUtil.syncBarriers(level, disp, blockChanges);
+                    entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
+                }
+                SculptHistory.pushEntityChanges(player, level, "套用变换 (" + count + " 实体)", blockChanges, entityChanges);
+                ServerEvents.syncPlayerState(player, "已将复制的缩放与旋转套用到 " + count + " 个展示实体", false);
+            }
             case "billboard" -> {
                 String nextMode = "center";
                 for (Display disp : displays) {

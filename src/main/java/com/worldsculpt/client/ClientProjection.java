@@ -127,6 +127,7 @@ public final class ClientProjection {
     @Nullable private BitSet outerShellMask = null;
     private boolean[] paletteIsDetail = new boolean[0];
     private String[] paletteBlockIds = new String[0];
+    private String[] paletteCanonicalIds = new String[0];
 
     // World placement, transform & rendering settings
     public int originX = 0, originY = 64, originZ = 0;
@@ -460,14 +461,16 @@ public final class ClientProjection {
         if (!repaint) { this.gridCellX=0; this.gridCellZ=0; }
         this.layerY = Math.max(0, Math.min(sizeY - 1, layerY));
 
-        // Precompute detail classification & registry IDs once per palette entry (O(paletteSize))
+        // Precompute detail classification & registry/canonical IDs once per palette entry (O(paletteSize))
         this.paletteIsDetail = new boolean[palette.length];
         this.paletteBlockIds = new String[palette.length];
+        this.paletteCanonicalIds = new String[palette.length];
         for (int i = 0; i < palette.length; i++) {
             BlockState st = palette[i];
             paletteIsDetail[i] = classifyDetailBlock(st);
             ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(st.getBlock());
             paletteBlockIds[i] = rl != null ? rl.toString() : "minecraft:air";
+            paletteCanonicalIds[i] = com.worldsculpt.common.BlockItemResolver.canonicalKey(st.getBlock());
         }
 
         ClientState cs = ClientState.get();
@@ -952,7 +955,9 @@ public final class ClientProjection {
         if (st.isAir()) return st;
 
         // Focus Material filter
-        if (!focusBlockId.isEmpty() && !focusBlockId.equals(paletteBlockIds[pid])) {
+        if (!focusBlockId.isEmpty()
+                && !focusBlockId.equals(paletteBlockIds[pid])
+                && !(pid < paletteCanonicalIds.length && focusBlockId.equals(paletteCanonicalIds[pid]))) {
             return null;
         }
 
@@ -1297,7 +1302,9 @@ public final class ClientProjection {
             maxY = Math.min(maxY, ClientState.get().selMax.getY());
         }
 
-        Map<Block, int[]> counts = new HashMap<>(); // [0]=total, [1]=correct
+        boolean mergeByItem = PaletteStorage.get().materialMergeByItem;
+        Map<String, int[]> counts = new HashMap<>(); // [0]=total, [1]=correct
+        Map<String, Block> keyBlock = new HashMap<>();
         int totalReq = 0, totalCor = 0, totalMis = 0, totalWrongB = 0, totalWrongS = 0;
 
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
@@ -1326,15 +1333,30 @@ public final class ClientProjection {
 
                     totalReq++;
                     Block blk = expected.getBlock();
-                    int[] arr = counts.computeIfAbsent(blk, k -> new int[2]);
-                    arr[0]++;
+                    int unitCost = mergeByItem ? materialUnitCost(expected) : 1;
+                    int[] arr = null;
+                    if (unitCost > 0) {
+                        String key;
+                        if (mergeByItem) {
+                            key = (pid < paletteCanonicalIds.length && paletteCanonicalIds[pid] != null && !paletteCanonicalIds[pid].isEmpty())
+                                    ? paletteCanonicalIds[pid]
+                                    : com.worldsculpt.common.BlockItemResolver.canonicalKey(blk);
+                        } else {
+                            key = (pid < paletteBlockIds.length && paletteBlockIds[pid] != null && !paletteBlockIds[pid].isEmpty())
+                                    ? paletteBlockIds[pid]
+                                    : String.valueOf(BuiltInRegistries.BLOCK.getKey(blk));
+                        }
+                        arr = counts.computeIfAbsent(key, k -> new int[2]);
+                        keyBlock.putIfAbsent(key, blk);
+                        arr[0] += unitCost;
+                    }
 
                     if (level != null) {
                         mpos.set(wx, wy, wz);
                         if (level.isLoaded(mpos)) {
                             BlockState actual = level.getBlockState(mpos);
                             if (statesMatch(actual, expected)) {
-                                arr[1]++;
+                                if (arr != null) arr[1] += unitCost;
                                 totalCor++;
                             } else if (actual.isAir() || actual.canBeReplaced()) {
                                 totalMis++;
@@ -1354,17 +1376,35 @@ public final class ClientProjection {
         }
 
         List<MaterialRow> rows = new ArrayList<>(counts.size());
-        for (Map.Entry<Block, int[]> e : counts.entrySet()) {
-            Block b = e.getKey();
+        for (Map.Entry<String, int[]> e : counts.entrySet()) {
+            String key = e.getKey();
+            Block b = keyBlock.getOrDefault(key, Blocks.AIR);
             int tot = e.getValue()[0];
             int cor = e.getValue()[1];
-            ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(b);
-            String id = rl != null ? rl.toString() : "minecraft:air";
-            rows.add(new MaterialRow(b, id, b.getName().getString(), tot, cor, Math.max(0, tot - cor)));
+            String dispName = mergeByItem
+                    ? com.worldsculpt.common.BlockItemResolver.resolveDisplayName(key)
+                    : b.getName().getString();
+            rows.add(new MaterialRow(b, key, dispName, tot, cor, Math.max(0, tot - cor)));
         }
         rows.sort(Comparator.comparingInt(MaterialRow::missing).reversed()
                 .thenComparingInt(MaterialRow::totalNeeded).reversed());
         return new MaterialReport(totalReq, totalCor, totalMis, totalWrongB, totalWrongS, rows);
+    }
+
+    /** Exact survival item unit cost for Material List (upper door/double-plant half & bed head = 0). */
+    public static int materialUnitCost(BlockState state) {
+        if (state == null || state.isAir()) return 0;
+        if (state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                && state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER) {
+            return 0;
+        }
+        if (state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)
+                && state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)
+                == net.minecraft.world.level.block.state.properties.BedPart.HEAD) {
+            return 0;
+        }
+        return com.worldsculpt.common.BlockItemResolver.cost(state);
     }
 
     public static String formatStackCount(int count) {

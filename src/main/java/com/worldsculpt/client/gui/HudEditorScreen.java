@@ -71,6 +71,7 @@ public final class HudEditorScreen extends Screen {
 
         addRenderableWidget(Button.builder(Component.literal("恢复默认"), b -> {
             cfg.hudVisible = true;
+            cfg.compassVisible = true;
             cfg.hudUseCustomPos = false;
             cfg.hudPosition = 0;
             cfg.hudRelX = 0.22f;
@@ -86,9 +87,9 @@ public final class HudEditorScreen extends Screen {
             Minecraft.getInstance().setScreen(parent);
         }).bounds(barX + 304, barY, 52, 18).build());
 
-        // Quick preset corners row
+        // Quick preset corners row + Top Compass toggle
         int row2Y = barY + 22;
-        String[] presets = {"小地图右侧(默认)", "右上角", "右下角", "左下角"};
+        String[] presets = {"小地图右侧", "右上角", "右下角", "左下角"};
         for (int i = 0; i < presets.length; i++) {
             final int pIdx = i;
             addRenderableWidget(Button.builder(Component.literal(presets[i]), b -> {
@@ -97,8 +98,13 @@ public final class HudEditorScreen extends Screen {
                 cfg.hudVisible = true;
                 PaletteStorage.save();
                 init();
-            }).bounds(barX + i * 89, row2Y, 85, 16).build());
+            }).bounds(barX + i * 66, row2Y, 63, 16).build());
         }
+        addRenderableWidget(Button.builder(Component.literal(cfg.compassVisible ? "§a顶部指南针: 开" : "§7顶部指南针: 关"), b -> {
+            cfg.compassVisible = !cfg.compassVisible;
+            PaletteStorage.save();
+            init();
+        }).bounds(barX + 264, row2Y, 92, 16).build());
     }
 
     private int[] computePreviewRect() {

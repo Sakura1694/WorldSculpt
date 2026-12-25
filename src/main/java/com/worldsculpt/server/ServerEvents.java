@@ -586,6 +586,26 @@ public final class ServerEvents {
         }
     }
 
+    @SubscribeEvent(priority = net.minecraftforge.eventbus.api.EventPriority.LOWEST)
+    public void onBlockToolModify(BlockEvent.BlockToolModificationEvent event) {
+        if (event.isCanceled() || event.isSimulated() || IN_SYMMETRY_OP.get()) return;
+        if (!(event.getPlayer() instanceof ServerPlayer sp)) return;
+        if (!sp.isCreative() || !hasBuilderPermission(sp)) return;
+        BuilderCapabilities caps = getCaps(sp);
+        if (!caps.vanillaUndo) return;
+        if (!(event.getLevel() instanceof ServerLevel level)) return;
+
+        BlockState oldState = event.getState();
+        BlockState newState = event.getFinalState();
+        if (oldState == null || newState == null || oldState.equals(newState)) return;
+
+        BlockPos pos = event.getPos().immutable();
+        CompoundTag oldBe = oldState.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
+        String label = "原版工具修改: " + oldState.getBlock().getName().getString();
+        SculptHistory.pushManualChanges(sp, level, label,
+                List.of(new SculptHistory.BlockChange(pos, oldState, oldBe, newState, oldBe)));
+    }
+
     @javax.annotation.Nullable
     private static BlockPos findDoubleBlockPartner(BlockPos pos, BlockState state) {
         if (state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)) {

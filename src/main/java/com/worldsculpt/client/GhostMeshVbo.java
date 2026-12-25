@@ -62,12 +62,143 @@ public final class GhostMeshVbo {
 
     private static final Entry BLUEPRINT_SLOT = new Entry();
     private static final Entry LIVE_SLOT = new Entry();
+    @Nullable private static VertexBuffer SINGLE_GHOST_VBO = null;
+
+    public record SingleGhostEntry(net.minecraft.core.BlockPos pos, net.minecraft.world.level.block.state.BlockState state, float tintR, float tintG, float tintB) {}
 
     private GhostMeshVbo() {}
 
     public static void clearAll() {
         BLUEPRINT_SLOT.close();
         LIVE_SLOT.close();
+        if (SINGLE_GHOST_VBO != null) {
+            try { SINGLE_GHOST_VBO.close(); } catch (Throwable ignored) {}
+            SINGLE_GHOST_VBO = null;
+        }
+    }
+
+    /**
+     * Renders 1..N placement/symmetry preview ghost blocks with the proven 2-pass Depth-Prepass + GL_LEQUAL
+     * translucent blend pipeline, directional face shading, and BlockColors tint.
+     * Eliminates the "hollow inside-out barrel" self-occlusion bug completely and stays 100% Iris/Oculus shader-safe!
+     */
+    public static void renderSingleGhosts(PoseStack ps, Matrix4f projMat,
+                                          java.util.List<SingleGhostEntry> entries,
+                                          net.minecraft.client.Minecraft mc, float alpha) {
+        if (entries == null || entries.isEmpty() || mc == null || mc.level == null) return;
+        net.minecraft.core.BlockPos anchor = entries.get(0).pos();
+        int baseX = anchor.getX(), baseY = anchor.getY(), baseZ = anchor.getZ();
+
+        net.minecraft.client.renderer.block.BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
+        net.minecraft.util.RandomSource rand = net.minecraft.util.RandomSource.create(42L);
+        BufferBuilder bb = new BufferBuilder(Math.max(2048, entries.size() * 512));
+        bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.NEW_ENTITY);
+        PoseStack bakePs = new PoseStack();
+        boolean anyVertex = false;
+
+        for (SingleGhostEntry entry : entries) {
+            net.minecraft.world.level.block.state.BlockState st = entry.state();
+            net.minecraft.core.BlockPos pos = entry.pos();
+            net.minecraft.client.resources.model.BakedModel model = dispatcher.getBlockModel(st);
+            bakePs.pushPose();
+            bakePs.translate(pos.getX() - baseX, pos.getY() - baseY, pos.getZ() - baseZ);
+            PoseStack.Pose pose = bakePs.last();
+
+            for (Direction dir : Direction.values()) {
+                rand.setSeed(42L);
+                for (net.minecraft.client.renderer.block.model.BakedQuad q : model.getQuads(st, dir, rand, net.minecraftforge.client.model.data.ModelData.EMPTY, null)) {
+                    emitShadedSingleQuad(bb, pose, mc, st, pos, q, dir, entry.tintR(), entry.tintG(), entry.tintB());
+                    anyVertex = true;
+                }
+            }
+            rand.setSeed(42L);
+            for (net.minecraft.client.renderer.block.model.BakedQuad q : model.getQuads(st, null, rand, net.minecraftforge.client.model.data.ModelData.EMPTY, null)) {
+                emitShadedSingleQuad(bb, pose, mc, st, pos, q, q.getDirection(), entry.tintR(), entry.tintG(), entry.tintB());
+                anyVertex = true;
+            }
+            bakePs.popPose();
+        }
+
+        BufferBuilder.RenderedBuffer rendered = bb.end();
+        if (!anyVertex) {
+            rendered.release();
+            return;
+        }
+        if (SINGLE_GHOST_VBO == null) {
+            SINGLE_GHOST_VBO = new VertexBuffer(VertexBuffer.Usage.DYNAMIC);
+        }
+        SINGLE_GHOST_VBO.bind();
+        SINGLE_GHOST_VBO.upload(rendered);
+        VertexBuffer.unbind();
+
+        ps.pushPose();
+        ps.translate(baseX, baseY, baseZ);
+        Matrix4f modelView = ps.last().pose();
+
+        RenderType rt = net.minecraft.client.renderer.Sheets.translucentCullBlockSheet();
+        rt.setupRenderState();
+        RenderSystem.setShader(GameRenderer::getRendertypeEntityTranslucentCullShader);
+        RenderSystem.setShaderTexture(0, net.minecraft.world.inventory.InventoryMenu.BLOCK_ATLAS);
+        mc.gameRenderer.lightTexture().turnOnLightLayer();
+        mc.gameRenderer.overlayTexture().setupOverlayColor();
+        RenderSystem.enableDepthTest();
+        RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+        ShaderInstance shader = RenderSystem.getShader();
+        try {
+            if (shader != null) {
+                SINGLE_GHOST_VBO.bind();
+                // Pass 1: Depth-Only Pre-Pass (records nearest front surface depth so interior/back faces never bleed through!)
+                RenderSystem.colorMask(false, false, false, false);
+                RenderSystem.depthMask(true);
+                RenderSystem.disableBlend();
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+                SINGLE_GHOST_VBO.drawWithShader(modelView, projMat, shader);
+
+                // Pass 2: Clean Single-Layer Translucent Color Pass on nearest front surfaces
+                RenderSystem.colorMask(true, true, true, true);
+                RenderSystem.depthMask(false);
+                RenderSystem.enableBlend();
+                RenderSystem.defaultBlendFunc();
+                RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, alpha);
+                SINGLE_GHOST_VBO.drawWithShader(modelView, projMat, shader);
+                VertexBuffer.unbind();
+            }
+        } finally {
+            RenderSystem.colorMask(true, true, true, true);
+            RenderSystem.setShaderColor(1.0f, 1.0f, 1.0f, 1.0f);
+            RenderSystem.depthMask(true);
+            RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
+            mc.gameRenderer.overlayTexture().teardownOverlayColor();
+            mc.gameRenderer.lightTexture().turnOffLightLayer();
+            rt.clearRenderState();
+        }
+        ps.popPose();
+    }
+
+    private static void emitShadedSingleQuad(BufferBuilder bb, PoseStack.Pose pose, net.minecraft.client.Minecraft mc,
+                                             net.minecraft.world.level.block.state.BlockState st,
+                                             net.minecraft.core.BlockPos pos,
+                                             net.minecraft.client.renderer.block.model.BakedQuad q,
+                                             @Nullable Direction face, float tintR, float tintG, float tintB) {
+        float shade = 1.0f;
+        if (face != null) {
+            shade = switch (face) {
+                case UP -> 1.0f;
+                case NORTH, SOUTH -> 0.86f;
+                case EAST, WEST -> 0.76f;
+                case DOWN -> 0.62f;
+            };
+        }
+        float r = tintR * shade, g = tintG * shade, b = tintB * shade;
+        if (q.isTinted()) {
+            int col = mc.getBlockColors().getColor(st, mc.level, pos, q.getTintIndex());
+            if (col != -1) {
+                r *= ((col >> 16) & 0xFF) / 255.0f;
+                g *= ((col >> 8) & 0xFF) / 255.0f;
+                b *= (col & 0xFF) / 255.0f;
+            }
+        }
+        bb.putBulkData(pose, q, r, g, b, 1.0f, LightTexture.FULL_BRIGHT, OverlayTexture.NO_OVERLAY, true);
     }
 
     public static void renderBlueprintMesh(PoseStack ps, Matrix4f projMat, ClientState.GhostMesh mesh,

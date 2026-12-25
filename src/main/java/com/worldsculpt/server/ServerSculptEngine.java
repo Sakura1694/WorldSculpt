@@ -1002,27 +1002,52 @@ public final class ServerSculptEngine {
             syncState(player, "当前蓝图没有缺失/不支持的方块需要替换", false);
             return;
         }
-        String missingId = d.getString("missingId");
-        if (missingId == null || missingId.isEmpty()) missingId = "*";
-        String replacementSpec = d.getString("replacement");
         boolean refreshProj = d.getBoolean("refreshProjection");
-        BlockState repState = null;
-        if (replacementSpec != null && !replacementSpec.isEmpty() && !"minecraft:air".equals(replacementSpec)) {
-            repState = SchemCodec.parseBlockSpecLenient(replacementSpec);
-            if (repState == null) {
-                syncState(player, "替换目标方块无效: " + replacementSpec, true);
-                return;
+        int updated = 0;
+        String summaryMsg;
+        if (d.contains("batch", 10)) {
+            CompoundTag batch = d.getCompound("batch");
+            int types = 0;
+            for (String mId : batch.getAllKeys()) {
+                String repSpec = batch.getString(mId);
+                BlockState repState = null;
+                if (repSpec != null && !repSpec.isEmpty() && !"minecraft:air".equals(repSpec)) {
+                    repState = SchemCodec.parseBlockSpecLenient(repSpec);
+                    if (repState == null) continue;
+                }
+                int u = session.clipboard.remapMissingBlock(mId, repState, repSpec);
+                if (u > 0) {
+                    updated += u;
+                    types++;
+                }
             }
+            summaryMsg = "已批量替换 " + types + " 种缺失方块（更新 " + updated + " 格）";
+        } else {
+            String missingId = d.getString("missingId");
+            if (missingId == null || missingId.isEmpty()) missingId = "*";
+            String replacementSpec = d.getString("replacement");
+            BlockState repState = null;
+            if (replacementSpec != null && !replacementSpec.isEmpty() && !"minecraft:air".equals(replacementSpec)) {
+                repState = SchemCodec.parseBlockSpecLenient(replacementSpec);
+                if (repState == null) {
+                    syncState(player, "替换目标方块无效: " + replacementSpec, true);
+                    return;
+                }
+            }
+            updated = session.clipboard.remapMissingBlock(missingId, repState, replacementSpec);
+            String targetLabel = "*".equals(missingId) ? "全部缺失方块" : missingId;
+            String repLabel = (repState == null || repState.isAir()) ? "空气（跳过）" : replacementSpec;
+            summaryMsg = "已将「" + targetLabel + "」替换为 " + repLabel + "（更新 " + updated + " 格）";
         }
-        int updated = session.clipboard.remapMissingBlock(missingId, repState, replacementSpec);
-        S2CPreviewDataPacket preview = session.clipboard.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
-        SculptNetwork.sendToPlayer(player, preview);
+
         if (refreshProj) {
-            S2CProjectionSyncPacket.sendClipboard(player, session.clipboardName, session.clipboard);
+            // In-place projection refresh: preserves anchored origin/rotation and NEVER forces [蓝图预览] paste mode!
+            S2CProjectionSyncPacket.sendClipboard(player, session.clipboardName, session.clipboard, true);
+        } else {
+            S2CPreviewDataPacket preview = session.clipboard.buildPreviewPacket(S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE);
+            SculptNetwork.sendToPlayer(player, preview);
         }
-        String targetLabel = "*".equals(missingId) ? "全部缺失方块" : missingId;
-        String repLabel = (repState == null || repState.isAir()) ? "空气（跳过）" : replacementSpec;
-        syncState(player, "已将「" + targetLabel + "」替换为 " + repLabel + "（更新 " + updated + " 格）", false);
+        syncState(player, summaryMsg, false);
     }
 
     private static void handleProjectionFillLayer(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {

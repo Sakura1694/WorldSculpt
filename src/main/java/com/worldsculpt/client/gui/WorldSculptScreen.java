@@ -1060,29 +1060,27 @@ public class WorldSculptScreen extends Screen {
                 int missTypes = state.missingBlocks.size();
                 int missTotal = 0;
                 for (ClientState.MissingBlockEntry me : state.missingBlocks) missTotal += me.count();
-                String curPick = state.activePattern.isEmpty() ? "minecraft:stone" : state.activePattern.get(0).blockId;
-                String curPickName = ClientState.getBlockDisplayName(curPick);
                 ClientState.MissingBlockEntry firstMiss = state.missingBlocks.get(0);
-                String firstShort = font.plainSubstrByWidth(firstMiss.blockId().replace("minecraft:", ""), 72);
+                var firstMeta = com.worldsculpt.client.CrossVersionCatalog.describe(firstMiss.blockId());
+                String firstShort = font.plainSubstrByWidth(firstMeta.zhName(), 60);
                 addTipBtn(lx, ly + 204, 134, 19, "§e⚠缺" + missTypes + "种: " + firstShort,
                         "当前蓝图含 " + missTypes + " 种（共 " + missTotal + " 格）1.20.1 不支持的方块！\n"
-                                + "点击将「" + firstMiss.blockId() + "」(" + firstMiss.count() + "格) 替换为右侧选中的「" + curPickName + "」", b -> {
-                    CompoundTag t = new CompoundTag();
-                    t.putString("missingId", firstMiss.blockId());
-                    t.putString("replacement", curPick);
-                    t.putBoolean("refreshProjection", proj.active);
-                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REMAP_MISSING_BLOCKS, t));
+                                + "点击打开「跨版本缺失方块管理」：查看中文明细、穿墙定位位置，按同品类分别替换不同方块！", b -> {
+                    Minecraft.getInstance().setScreen(new MissingBlocksScreen(this));
                 });
-                addTipBtn(lx + 136, ly + 204, 58, 19, "§a全部替换",
-                        "一键将蓝图里全部 " + missTypes + " 种缺失方块统一替换为右侧选中的「" + curPickName + "」", b -> {
+                addTipBtn(lx + 136, ly + 204, 58, 19, "§a推荐平替",
+                        "按已保存偏好与同品类推荐，一键分别替换全部 " + missTypes + " 种缺失方块（不切粘贴预览）", b -> {
+                    CompoundTag batch = new CompoundTag();
+                    for (ClientState.MissingBlockEntry me : state.missingBlocks) {
+                        batch.putString(me.blockId(), com.worldsculpt.client.CrossVersionCatalog.getBestRecommended(me.blockId()));
+                    }
                     CompoundTag t = new CompoundTag();
-                    t.putString("missingId", "*");
-                    t.putString("replacement", curPick);
+                    t.put("batch", batch);
                     t.putBoolean("refreshProjection", proj.active);
                     SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REMAP_MISSING_BLOCKS, t));
                 });
                 addTipBtn(lx + 196, ly + 204, 44, 19, "§7跳过",
-                        "将全部缺失方块恢复为空气（粘贴/投影时跳过）", b -> {
+                        "将全部缺失方块设为空气跳过（仅刷新当前投影，不再弹出粘贴预览）", b -> {
                     CompoundTag t = new CompoundTag();
                     t.putString("missingId", "*");
                     t.putString("replacement", "minecraft:air");
@@ -2595,6 +2593,15 @@ public class WorldSculptScreen extends Screen {
             });
             addTipBtn(lx+174,dy+100,66,16,"切换交互","门、活板门、栅栏门、拉杆、红石灯或营火。退出编辑后右键开关",b->sendDispSimple("use_toggle"));
             buildBoxEditor(lx,dy+122,state);
+            int cty = dy + 183;
+            addTipBtn(lx, cty, 118, 16, "§b存主实体变换", "记录首个选中展示实体的缩放比例与三维旋转角度，方便一键复制到其他实体", b -> {
+                copyPrimaryDisplayTransform(state);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 122, cty, 118, 16, state.hasCopiedDisplayTransform ? "§a套用已存变换" : "§7套用已存变换",
+                    "将已保存的缩放与旋转一键套用到所有当前选中的展示实体（保留各自坐标，支持撤销）", b -> {
+                applyCopiedDisplayTransform(state);
+            });
         } else {
             // Palette Library
             EditBox palBox = new EditBox(font, lx, ly + 25, 154, 16, Component.literal("色板名"));
@@ -3027,6 +3034,93 @@ public class WorldSculptScreen extends Screen {
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
     }
 
+    @javax.annotation.Nullable
+    private static net.minecraft.world.entity.Display findPrimarySelectedDisplay(ClientState state) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || !state.hasSelectedDisplays()) return null;
+        for (int id : state.selectedDisplayIds) {
+            net.minecraft.world.entity.Entity e = mc.level.getEntity(id);
+            if (e instanceof net.minecraft.world.entity.Display d && !d.isRemoved()) return d;
+        }
+        return null;
+    }
+
+    private static void copyPrimaryDisplayTransform(ClientState state) {
+        net.minecraft.world.entity.Display primary = findPrimarySelectedDisplay(state);
+        if (primary == null) {
+            state.showToast("请先选中至少一个展示实体再保存变换", true);
+            return;
+        }
+        CompoundTag nbt = new CompoundTag();
+        primary.saveWithoutId(nbt);
+        CompoundTag tr = nbt.getCompound("transformation");
+        float[] sc = readFloatList(tr, "scale", new float[]{1f, 1f, 1f});
+        float[] lr = readFloatList(tr, "left_rotation", new float[]{0f, 0f, 0f, 1f});
+        float[] rr = readFloatList(tr, "right_rotation", new float[]{0f, 0f, 0f, 1f});
+        state.copiedDisplayScale = sc;
+        state.copiedDisplayLeftRot = lr;
+        state.copiedDisplayRightRot = rr;
+        state.hasCopiedDisplayTransform = true;
+        state.showToast(String.format(Locale.ROOT, "已保存变换: 缩放 %.2f×%.2f×%.2f（可选中其他实体后点「套用已存变换」）",
+                sc[0], sc[1], sc[2]), false);
+    }
+
+    private static void applyCopiedDisplayTransform(ClientState state) {
+        if (!state.hasCopiedDisplayTransform) {
+            state.showToast("请先点击「存主实体变换」记录一套缩放与旋转", true);
+            return;
+        }
+        if (!state.hasSelectedDisplays()) {
+            state.showToast("请先选中要套用变换的展示实体", true);
+            return;
+        }
+        CompoundTag t = new CompoundTag();
+        t.putString("op", "modify");
+        t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+        t.putString("sub", "apply_transform");
+        t.putFloat("sx", state.copiedDisplayScale[0]);
+        t.putFloat("sy", state.copiedDisplayScale[1]);
+        t.putFloat("sz", state.copiedDisplayScale[2]);
+        t.putFloat("lrx", state.copiedDisplayLeftRot[0]);
+        t.putFloat("lry", state.copiedDisplayLeftRot[1]);
+        t.putFloat("lrz", state.copiedDisplayLeftRot[2]);
+        t.putFloat("lrw", state.copiedDisplayLeftRot[3]);
+        t.putFloat("rrx", state.copiedDisplayRightRot[0]);
+        t.putFloat("rry", state.copiedDisplayRightRot[1]);
+        t.putFloat("rrz", state.copiedDisplayRightRot[2]);
+        t.putFloat("rrw", state.copiedDisplayRightRot[3]);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+    }
+
+    private static float[] readFloatList(CompoundTag parent, String key, float[] fallback) {
+        float[] out = fallback.clone();
+        if (parent != null && parent.contains(key, 9)) {
+            net.minecraft.nbt.ListTag list = parent.getList(key, 5);
+            for (int i = 0; i < Math.min(out.length, list.size()); i++) {
+                out[i] = list.getFloat(i);
+            }
+        }
+        return out;
+    }
+
+    private static String formatPrimaryTransformSummary(ClientState state) {
+        net.minecraft.world.entity.Display d = findPrimarySelectedDisplay(state);
+        if (d == null) return "§7未选中实体 — 对准按实体选中键可选中查看缩放与角度";
+        CompoundTag nbt = new CompoundTag();
+        d.saveWithoutId(nbt);
+        CompoundTag tr = nbt.getCompound("transformation");
+        float[] sc = readFloatList(tr, "scale", new float[]{1f, 1f, 1f});
+        float[] lr = readFloatList(tr, "left_rotation", new float[]{0f, 0f, 0f, 1f});
+        org.joml.Quaternionf q = new org.joml.Quaternionf(lr[0], lr[1], lr[2], lr[3]);
+        org.joml.Vector3f euler = new org.joml.Vector3f();
+        q.getEulerAnglesXYZ(euler);
+        int rx = Math.round((float) Math.toDegrees(euler.x));
+        int ry = Math.round((float) Math.toDegrees(euler.y));
+        int rz = Math.round((float) Math.toDegrees(euler.z));
+        return String.format(Locale.ROOT, "§b主实体: §f缩放 %.2f×%.2f×%.2f §7| §e角 %d°/%d°/%d°",
+                sc[0], sc[1], sc[2], rx, ry, rz);
+    }
+
     private void adjustSelectedMixWeight(double delta) {
         ClientState s = ClientState.get();
         if (s.activePattern.size() <= 1) {
@@ -3242,6 +3336,16 @@ public class WorldSculptScreen extends Screen {
             if (state.entityTemplates.isEmpty()) {
                 gg.drawString(font, "§7暂无 .wsent 模板（选中实体后输入名称点「保存选中」）", centerX + 4, top + 168, 0xFF8899AA, false);
             }
+        } else if (activeTab == 6 && state.lastBuildSubTab == 1 && state.displaySubMode == 2) {
+            String summary = formatPrimaryTransformSummary(state);
+            net.minecraft.world.entity.Display prim = findPrimarySelectedDisplay(state);
+            String line2 = prim != null
+                    ? String.format(Locale.ROOT, "§7坐标 %.2f, %.2f, %.2f %s",
+                            prim.getX(), prim.getY(), prim.getZ(),
+                            state.hasCopiedDisplayTransform ? "§a| 已存变换" : "§7| Shift+滚轮微调")
+                    : (state.hasCopiedDisplayTransform ? "§a已存变换 — 选中其他实体后可点「套用已存变换」" : "§7Shift+滚轮按视线微调 · Alt+滚轮批量缩放");
+            gg.drawString(font, font.plainSubstrByWidth(summary, CENTER_W - 6), centerX + 3, top + PANEL_H - 27, 0xFFE0EEFF, false);
+            gg.drawString(font, font.plainSubstrByWidth(line2, CENTER_W - 6), centerX + 3, top + PANEL_H - 16, 0xFF8EA4C0, false);
         }
 
         MatTileHover hoveredMatTile = null;
