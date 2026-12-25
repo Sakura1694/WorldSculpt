@@ -278,6 +278,34 @@ public final class ProjectionLoanStorage extends SavedData {
         return paid;
     }
 
+    /**
+     * Clears ALL outstanding debts, unpaid block markers, and any stuck transaction for `owner`.
+     * Intended for OP / Admin / Creative management (e.g. clearing legacy unpayable debt or testing).
+     * Returns total debt units cleared.
+     */
+    public synchronized int clearPlayerDebt(UUID owner) {
+        int cleared = getTotalDebt(owner);
+        boolean changed = false;
+        if (playerDebts.remove(owner) != null) changed = true;
+        if (activeTxByPlayer.remove(owner) != null) changed = true;
+        for (var dim : unpaidWorldBlocks.entrySet()) {
+            var it = dim.getValue().entrySet().iterator();
+            Map<Long, Long> dimPartners = partners.get(dim.getKey());
+            while (it.hasNext()) {
+                LoanedBlock lb = it.next().getValue();
+                if (lb.owner().equals(owner)) {
+                    it.remove();
+                    if (lb.partner() != null && dimPartners != null) {
+                        dimPartners.remove(lb.partner().asLong());
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if (changed) setDirty();
+        return cleared;
+    }
+
     @Override
     public synchronized CompoundTag save(CompoundTag tag) {
         tag.putInt("CreditLimit", creditLimit);

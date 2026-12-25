@@ -253,7 +253,7 @@ public class MaterialListScreen extends Screen {
                 gg.fill(listX + 1, ry, listX + listW - 1, ry + ROW_H, 0x22FFFFFF);
             }
 
-            ItemStack icon = new ItemStack(row.block());
+            ItemStack icon = com.worldsculpt.common.BlockItemResolver.resolveDisplayStack(row.blockId());
             if (!icon.isEmpty()) {
                 gg.renderFakeItem(icon, listX + 4, ry + 2);
             }

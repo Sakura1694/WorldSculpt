@@ -301,6 +301,33 @@ public final class WorldSculptV3Test {
         }
         check(goldHits > 0 && goldHits < 50, "0.1% decimal weight sampling: goldHits=" + goldHits);
 
+        // v3.1.2: BlockItemResolver mappings, unobtainable guards, break ledger matching, and BuilderCapabilities.vanillaUndo
+        check(BlockItemResolver.resolveItem(Blocks.TWISTING_VINES_PLANT) == net.minecraft.world.item.Items.TWISTING_VINES, "twisting_vines_plant");
+        check(BlockItemResolver.resolveItem(Blocks.WEEPING_VINES_PLANT) == net.minecraft.world.item.Items.WEEPING_VINES, "weeping_vines_plant");
+        check(BlockItemResolver.resolveItem(Blocks.KELP_PLANT) == net.minecraft.world.item.Items.KELP, "kelp_plant");
+        check(BlockItemResolver.resolveItem(Blocks.CAVE_VINES_PLANT) == net.minecraft.world.item.Items.GLOW_BERRIES, "cave_vines_plant");
+        check(BlockItemResolver.resolveItem(Blocks.BIG_DRIPLEAF_STEM) == net.minecraft.world.item.Items.BIG_DRIPLEAF, "big_dripleaf_stem");
+        check(BlockItemResolver.resolveItem(Blocks.WALL_TORCH) == net.minecraft.world.item.Items.TORCH, "wall_torch");
+        check(BlockItemResolver.resolveItem(Blocks.REDSTONE_WIRE) == net.minecraft.world.item.Items.REDSTONE, "redstone_wire");
+        check(BlockItemResolver.resolveItem(Blocks.TRIPWIRE) == net.minecraft.world.item.Items.STRING, "tripwire");
+        check("minecraft:twisting_vines".equals(BlockItemResolver.canonicalKey(Blocks.TWISTING_VINES_PLANT)), "canonical twisting_vines");
+        check("minecraft:torch".equals(BlockItemResolver.canonicalKey(Blocks.WALL_TORCH)), "canonical wall_torch");
+        check(BlockItemResolver.matchesLedgerKey(Blocks.TWISTING_VINES_PLANT, "minecraft:twisting_vines")
+                && BlockItemResolver.matchesLedgerKey(Blocks.TWISTING_VINES_PLANT, "minecraft:twisting_vines_plant"), "ledger match");
+        check(BlockItemResolver.resolveSurvivalItem(Blocks.BEDROCK, null) == net.minecraft.world.item.Items.AIR, "bedrock forbidden");
+        check(BlockItemResolver.resolveSurvivalItem(Blocks.COMMAND_BLOCK, null) == net.minecraft.world.item.Items.AIR, "cmd forbidden");
+        check(BlockItemResolver.resolveSurvivalItem(Blocks.WATER, null) == net.minecraft.world.item.Items.AIR, "water forbidden");
+        check(BlockItemResolver.resolveSurvivalItem(Blocks.POTTED_POPPY, null) == net.minecraft.world.item.Items.AIR, "potted flower forbidden");
+        var capsDefault = new BuilderCapabilities();
+        check(capsDefault.vanillaUndo, "vanillaUndo default ON");
+        var oldCaps = new BuilderCapabilities();
+        oldCaps.readFromTag(new CompoundTag()); // legacy NBT without vanUndo key
+        check(oldCaps.vanillaUndo, "vanillaUndo legacy NBT defaults ON");
+        capsDefault.vanillaUndo = false;
+        var rtCaps = new BuilderCapabilities();
+        rtCaps.readFromTag(capsDefault.toTag());
+        check(!rtCaps.vanillaUndo, "vanillaUndo NBT roundtrip false");
+
         System.out.println("WorldSculpt v3 tests passed");
     }
 }

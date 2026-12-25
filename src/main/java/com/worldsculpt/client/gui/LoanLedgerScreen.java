@@ -34,6 +34,7 @@ public class LoanLedgerScreen extends Screen {
     private int scrollOffset = 0;
     private String limitInputText;
     private boolean lastHasUnresolvedTx = false;
+    private boolean confirmClearDebt = false;
     private static final int ROW_H = 22;
 
     public LoanLedgerScreen(Screen parent) {
@@ -43,10 +44,15 @@ public class LoanLedgerScreen extends Screen {
         SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC));
     }
 
+    private boolean canClearDebt(ClientProjection proj) {
+        Minecraft mc = Minecraft.getInstance();
+        return proj.loanCanEditLimit || (mc.player != null && mc.player.isCreative());
+    }
+
     @Override
     protected void init() {
         clearWidgets();
-        pw = Math.min(390, width - 28);
+        pw = Math.min(410, width - 24);
         ph = Math.min(316, height - 28);
         px = (width - pw) / 2;
         py = (height - ph) / 2;
@@ -56,24 +62,27 @@ public class LoanLedgerScreen extends Screen {
 
         int barY = py + 36;
         addRenderableWidget(Button.builder(Component.literal("§a★ 一键用背包材料还款"), b -> {
+            confirmClearDebt = false;
             CompoundTag t = new CompoundTag();
             t.putString("reqId", UUID.randomUUID().toString());
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY, t));
-        }).bounds(px + 10, barY, 134, 18).build());
+        }).bounds(px + 10, barY, 124, 18).build());
 
         addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
+            confirmClearDebt = false;
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC));
-        }).bounds(px + 148, barY, 38, 18).build());
+        }).bounds(px + 137, barY, 34, 18).build());
 
         if (proj.loanCanEditLimit) {
-            EditBox limBox = new EditBox(font, px + 194, barY + 1, 56, 16, Component.literal("额度"));
+            EditBox limBox = new EditBox(font, px + 175, barY + 1, 48, 16, Component.literal("额度"));
             limBox.setValue(limitInputText);
             limBox.setMaxLength(6);
             limBox.setFilter(s -> s.isEmpty() || s.matches("\\d+"));
             limBox.setResponder(s -> limitInputText = s);
             addRenderableWidget(limBox);
 
-            addRenderableWidget(Button.builder(Component.literal("§e设额度(0不限)"), b -> {
+            addRenderableWidget(Button.builder(Component.literal("§e设额度"), b -> {
+                confirmClearDebt = false;
                 try {
                     int val = limitInputText.isEmpty() ? 0 : Integer.parseInt(limitInputText);
                     CompoundTag t = new CompoundTag();
@@ -82,7 +91,26 @@ public class LoanLedgerScreen extends Screen {
                 } catch (NumberFormatException ignored) {
                     ClientState.get().showToast("请输入有效的非负整数额度", true);
                 }
-            }).bounds(px + 254, barY, 86, 18).build());
+            }).bounds(px + 226, barY, 46, 18).build());
+        }
+
+        if (canClearDebt(proj)) {
+            int clearX = proj.loanCanEditLimit ? (px + 276) : (px + 175);
+            int clearW = Math.min(124, (px + pw - 10) - clearX);
+            String clearLbl = confirmClearDebt ? "§c确认清空欠款?" : "§c清空欠款";
+            addRenderableWidget(Button.builder(Component.literal(clearLbl), b -> {
+                if (!confirmClearDebt) {
+                    confirmClearDebt = true;
+                    ClientState.get().showToast("再次点击「确认清空欠款」将清零当前欠款并解除锁定（OP/创造可用）", false);
+                    init();
+                    return;
+                }
+                confirmClearDebt = false;
+                CompoundTag t = new CompoundTag();
+                t.putBoolean("clearAll", true);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.PROJECTION_LOAN_RECONCILE, t));
+                init();
+            }).bounds(clearX, barY, clearW, 18).build());
         }
 
         int listTopOffset = 60;
@@ -163,11 +191,10 @@ public class LoanLedgerScreen extends Screen {
                 gg.fill(listX + 1, ry, listX + listW - 1, ry + ROW_H, 0x1EFFFFFF);
             }
 
-            Block b = ClientState.getBlockById(blockId);
-            ItemStack icon = new ItemStack(b.asItem());
+            ItemStack icon = com.worldsculpt.common.BlockItemResolver.resolveDisplayStack(blockId);
             if (!icon.isEmpty()) gg.renderFakeItem(icon, listX + 4, ry + 3);
 
-            String disp = font.plainSubstrByWidth(b.getName().getString(), 130);
+            String disp = font.plainSubstrByWidth(com.worldsculpt.common.BlockItemResolver.resolveDisplayName(blockId), 145);
             gg.drawString(font, disp, listX + 24, ry + 7, 0xFFFFFFFF, false);
 
             String owedTxt = "§e欠 " + owed + " §7(" + ClientProjection.formatStackCount(owed) + ")";
@@ -187,8 +214,8 @@ public class LoanLedgerScreen extends Screen {
             gg.drawString(font, "§a目前无欠款！按投影贷款键可优先扣背包、缺料自动赊账。", listX + 10, listY + 14, 0xFF88E8A8, false);
         }
 
-        String tip1 = "§7防刷保护: 挖掉未还清的贷款方块不掉落物品，并自动核销 1 格欠款";
-        String tip2 = "§7已原生支持 PocketPages 3.1.0+ API v1 跨页扣料（自动保护锁定格与冻结页）";
+        String tip1 = "§7防刷保护: 挖掉未还清的贷款方块不掉落物品，并自动核销欠款（OP/创造可用「清空欠款」或 /ws loan clear）";
+        String tip2 = "§7已支持 PocketPages 跨页扣料及植株/墙挂方块自动对应物品还款";
         gg.drawString(font, font.plainSubstrByWidth(tip1, pw - 90), px + 10, py + ph - 32, 0xFF8FA6C0, false);
         gg.drawString(font, font.plainSubstrByWidth(tip2, pw - 90), px + 10, py + ph - 20, 0xFF748CA6, false);
 

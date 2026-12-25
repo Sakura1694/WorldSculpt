@@ -114,11 +114,7 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
     }
 
     static int cost(BlockState state) {
-        if (state.hasProperty(SlabBlock.TYPE) && state.getValue(SlabBlock.TYPE)==SlabType.DOUBLE) return 2;
-        for (var property:List.of(BlockStateProperties.LAYERS,BlockStateProperties.CANDLES,
-                BlockStateProperties.PICKLES,BlockStateProperties.EGGS,BlockStateProperties.FLOWER_AMOUNT))
-            if (state.hasProperty(property)) return state.getValue(property);
-        return 1;
+        return com.worldsculpt.common.BlockItemResolver.cost(state);
     }
 
     private Cell cell(int x,int y,int z) {
@@ -146,8 +142,8 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
             var first=cell(x,y,z);
             var block=first.state.getBlock();
             if (level.isLoaded(first.pos) && level.getBlockState(first.pos).equals(first.state)) continue;
-            if (!(block.asItem() instanceof BlockItem item) || item.getBlock()!=block || block instanceof GameMasterBlock
-                    || !item.isEnabled(level.enabledFeatures()) || !free(first)
+            var item=com.worldsculpt.common.BlockItemResolver.resolveSurvivalItem(block,level.enabledFeatures());
+            if (item==net.minecraft.world.item.Items.AIR || !free(first)
                     || first.state.hasProperty(BlockStateProperties.WATERLOGGED) && first.state.getValue(BlockStateProperties.WATERLOGGED)) {
                 bill.skipped++;
                 continue;
@@ -190,12 +186,17 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
                       List<Target> group,boolean borrow,java.util.function.Predicate<Target> place) {
             var owner=player.getUUID();
             var block=group.get(0).first.state.getBlock();
-            String key=BuiltInRegistries.BLOCK.getKey(block).toString();
+            var resolvedItem=com.worldsculpt.common.BlockItemResolver.resolveItem(block);
+            if (resolvedItem==net.minecraft.world.item.Items.AIR) {
+                skipped+=group.size();
+                return null;
+            }
+            String key=com.worldsculpt.common.BlockItemResolver.canonicalKey(block);
             int wanted=group.stream().mapToInt(Target::cost).sum();
             var tx=loans.beginTransaction(owner,null,"FILL",key,wanted);
             if (tx==null) return "存在未结事务，已暂停";
             try {
-                var res=PlayerInventoryHelper.consumeForLoan(player,block.asItem(),wanted,true);
+                var res=PlayerInventoryHelper.consumeForLoan(player,resolvedItem,wanted,true);
                 if (res.status()==PlayerInventoryHelper.Status.INCOMPLETE) {
                     loans.abortIncompleteTransaction(owner,tx.txId());
                     String detail=(res.message()==null || res.message().isBlank()) ? "库存检测未完成" : res.message();
@@ -226,7 +227,7 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
                     paid+=fromStock;
                 }
                 surplus.put(key,remaining);
-                ServerSculptEngine.refundPlayerItems(player,block.asItem(),remaining);
+                ServerSculptEngine.refundPlayerItems(player,resolvedItem,remaining);
                 loans.completeTransaction(owner,tx.txId(),null);
                 return null;
             } catch (RuntimeException error) {

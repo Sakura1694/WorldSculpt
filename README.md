@@ -1,8 +1,18 @@
-# WorldSculpt（塑界工坊）v3.1.1
+# WorldSculpt（塑界工坊）v3.1.2
 
-适用于 Minecraft 1.20.1、Forge 47.3.0、Java 17。无需 WorldEdit，不注册额外方块、物品或实体。PocketPages 为可选依赖（推荐同步升级至 **PocketPages 3.1.2**）。
+适用于 Minecraft 1.20.1、Forge 47.3.0、Java 17。无需 WorldEdit，不注册额外方块、物品或实体。PocketPages 为可选依赖（推荐同步使用 **PocketPages 3.1.2**）。
 
-**联机升级请先备份世界，并将服务器和所有客户端一起更新至 3.1.1。** 协议 7 要求两端均安装模组（与 3.1.0 协议兼容，仍建议双端统一至 3.1.1）。服务端生成的展示实体碰撞数据会同步到客户端，玩家在移动预测与服务端校验时使用相同的几何形状。
+**联机升级请先备份世界，并将服务器和所有客户端一起更新至 3.1.2。** 协议 7 与 3.1.0 / 3.1.1 保持网络协议兼容，仍建议双端统一版本。
+
+## 3.1.2 贷款物品映射修复、清空欠款与创造原版撤销
+
+- **修复植株/墙挂/红石等特殊方块无法还款的死账漏洞**：新增统一解析器 [`BlockItemResolver`](src/main/java/com/worldsculpt/common/BlockItemResolver.java)，自动将 `twisting_vines_plant`（缠怨藤植株）→ `twisting_vines`、`weeping_vines_plant` → `weeping_vines`、`kelp_plant` → `kelp`、`cave_vines_plant` → `glow_berries`、`big_dripleaf_stem` → `big_dripleaf`、`bamboo_sapling` → `bamboo`、`tall_seagrass` → `seagrass`、`redstone_wire` → `redstone`、`tripwire` → `string` 及墙上火把/告示牌/旗帜/头颅/珊瑚扇统一映射到真实可获取物品，贯通材料清单库存、单格/连锁补缺、生存一键填充、账本还款与拆除核销；**旧存档残留的 `twisting_vines_plant` 等历史欠款也可直接用对应物品还清**。
+- **同类生存防刷与防死账加固**：单格/连锁补缺现已拦截基岩/命令方块/屏障/刷怪笼/液体/盆栽等不可直接获取方块，补齐双层台阶/蜡烛/积雪的数量计费与含水去除保护，并提示门/床/高花使用「生存一键填充」或手放。
+- **清空投影贷款（OP / 管理员 / 创造模式可用）**：贷款账本新增二次确认的 **「清空欠款」** 按钮，并新增 `/ws loan clear [玩家]` 命令（清零欠款、释放锁定方块标记并解除未结事务）。
+- **创造模式原版撤销（默认开启，鼠标侧键 / Ctrl+Z 全通用）**：自动按时间顺序将创造模式下的原版拆方块（完整保留箱子/告示牌等 NBT 与门/床双格）、放方块（含双格合并）及水/岩浆/细雪桶倒收纳入统一 100 步历史栈，与模组操作自由交叉撤回重做；左侧「操作优化」新增「原版撤销」开关可随时启停。
+- **修复 `mods.toml` 版本号显示**：改为 `${file.jarVersion}` 动态同步，启动器与模组列表准确显示版本号。
+
+---
 
 ## 3.1.1 稳定性修复与交互体验升级
 

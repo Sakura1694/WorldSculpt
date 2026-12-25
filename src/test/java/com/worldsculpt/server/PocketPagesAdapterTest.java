@@ -386,6 +386,29 @@ public final class PocketPagesAdapterTest {
         check(issuesRes != null && issuesRes.size() == 1
                 && "oldmod:mystic_brick".equals(issuesRes.get(0).itemId()), "inspectRecoveryIssues mismatch: " + issuesRes);
 
+        // 9. v3.1.2: Legacy unpayable plant debt (twisting_vines_plant) auto-repays with twisting_vines + clearPlayerDebt
+        MockApiV12.reset();
+        player.getInventory().clearContent();
+        ProjectionLoanStorage plantLoans = new ProjectionLoanStorage();
+        // Simulate legacy debt recorded under minecraft:twisting_vines_plant (asItem() == AIR!)
+        plantLoans.recordLoan(pid, Level.OVERWORLD, new BlockPos(10, 64, 10), "minecraft:twisting_vines_plant", 3, 0, null);
+        // Simulate new canonical debt under minecraft:glow_berries (from cave_vines_plant)
+        plantLoans.recordLoan(pid, Level.OVERWORLD, new BlockPos(11, 64, 10), "minecraft:glow_berries", 2, 0, null);
+        // Player holds twisting_vines in PocketPages -> must repay the legacy twisting_vines_plant debt!
+        MockApiV12.STORE.add(new MockApiV1.MutableSlot(0, 9, false, new ItemStack(Items.TWISTING_VINES, 5)));
+        ServerSculptEngine.RepayOutcome plantRepay = ServerSculptEngine.executeRepaySettlement(player, plantLoans, "", "req-plant-1");
+        check(!plantRepay.paused() && plantRepay.totalPaid() == 3 && plantLoans.getTotalDebt(pid) == 2,
+                "Legacy twisting_vines_plant debt must be repaid using Items.TWISTING_VINES: " + plantRepay);
+        check(!plantLoans.outstanding(Level.OVERWORLD, new BlockPos(10, 64, 10)), "Repaid twisting_vines_plant block must be released");
+
+        // OP / Creative clearPlayerDebt clears remaining debts, block markers & stuck transactions
+        plantLoans.beginTransaction(pid, "tx-stuck", "REPAY", "minecraft:glow_berries", 2);
+        int clearedUnits = plantLoans.clearPlayerDebt(pid);
+        check(clearedUnits == 2 && plantLoans.getTotalDebt(pid) == 0
+                && !plantLoans.outstanding(Level.OVERWORLD, new BlockPos(11, 64, 10))
+                && plantLoans.getUnresolvedTransaction(pid) == null,
+                "clearPlayerDebt failed: cleared=" + clearedUnits);
+
         PocketPagesAdapter.resetTestHooks();
         System.out.println("POCKETPAGES_ADAPTER_TEST_PASSED");
     }

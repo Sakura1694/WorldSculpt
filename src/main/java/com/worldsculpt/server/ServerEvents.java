@@ -97,8 +97,43 @@ public final class ServerEvents {
                                             .requires(src -> src.hasPermission(2))
                                             .executes(ctx -> runInventoryCheck(ctx.getSource(),
                                                     net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "player")))))
+                            .then(net.minecraft.commands.Commands.literal("loan")
+                                    .then(net.minecraft.commands.Commands.literal("clear")
+                                            .executes(ctx -> runLoanClear(ctx.getSource(), ctx.getSource().getPlayerOrException(), false))
+                                            .then(net.minecraft.commands.Commands.argument("player",
+                                                            net.minecraft.commands.arguments.EntityArgument.player())
+                                                    .requires(src -> src.hasPermission(2))
+                                                    .executes(ctx -> runLoanClear(ctx.getSource(),
+                                                            net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "player"), true)))))
             );
         }
+    }
+
+    private static int runLoanClear(net.minecraft.commands.CommandSourceStack source, ServerPlayer target, boolean targetingOther) {
+        if (targetingOther) {
+            if (!source.hasPermission(2)) {
+                source.sendFailure(net.minecraft.network.chat.Component.literal("§c[塑界工坊] 清空其他玩家的贷款需要 OP / 管理员权限"));
+                return 0;
+            }
+        } else {
+            ServerPlayer caller = source.getPlayer();
+            boolean allowed = source.hasPermission(2) || (caller != null && caller.isCreative());
+            if (!allowed) {
+                source.sendFailure(net.minecraft.network.chat.Component.literal("§c[塑界工坊] 清空投影贷款欠款需要 OP / 管理员权限或创造模式"));
+                return 0;
+            }
+        }
+        if (target.getServer() == null) return 0;
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(target.getServer());
+        int cleared = loans.clearPlayerDebt(target.getUUID());
+        ServerSculptEngine.syncLoanState(target, loans);
+        String targetName = target.getName().getString();
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                "§a[塑界工坊] 已清空玩家 " + targetName + " 的投影贷款欠款（共 " + cleared + " 件）并解除全部锁定。"), true);
+        if (source.getPlayer() != target) {
+            ServerEvents.syncPlayerState(target, "管理员已清空你的投影贷款欠款（共 " + cleared + " 件）", false);
+        }
+        return Math.max(1, cleared);
     }
 
     private static int runInventoryCheck(net.minecraft.commands.CommandSourceStack source, ServerPlayer target) {
@@ -218,6 +253,7 @@ public final class ServerEvents {
             LargeEditScheduler.cleanupPlayer(sp.getUUID(), sp.getServer());
             PLAYER_CAPS.remove(sp.getUUID());
             PLAYER_HISTORY.remove(sp.getUUID());
+            PENDING_BUCKET_OPS.remove(sp.getUUID());
             ServerSculptEngine.cleanupPlayer(sp.getUUID());
             ServerStandaloneHandler.cleanupPlayer(sp.getUUID());
         }
@@ -267,10 +303,66 @@ public final class ServerEvents {
         }
     }
 
+    private record PendingBucketOp(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim,
+                                   String itemName, BlockPos posA, BlockState stateA,
+                                   @javax.annotation.Nullable BlockPos posB, @javax.annotation.Nullable BlockState stateB) {}
+
+    private static final Map<UUID, List<PendingBucketOp>> PENDING_BUCKET_OPS = new ConcurrentHashMap<>();
+
+    @SubscribeEvent(priority = net.minecraftforge.eventbus.api.EventPriority.LOWEST)
+    public void onFillBucket(net.minecraftforge.event.entity.player.FillBucketEvent event) {
+        if (event.isCanceled() || IN_SYMMETRY_OP.get()) return;
+        if (!(event.getEntity() instanceof ServerPlayer sp) || !sp.isCreative()) return;
+        if (!(event.getLevel() instanceof ServerLevel level)) return;
+        BuilderCapabilities caps = getCaps(sp);
+        if (!caps.vanillaUndo) return;
+        if (!(event.getTarget() instanceof net.minecraft.world.phys.BlockHitResult bhr)) return;
+        net.minecraft.world.item.ItemStack bucket = event.getEmptyBucket();
+        if (bucket.isEmpty()) return;
+        net.minecraft.world.item.Item item = bucket.getItem();
+        if (!(item instanceof net.minecraft.world.item.BucketItem)
+                && !(item instanceof net.minecraft.world.item.SolidBucketItem)) {
+            return;
+        }
+        BlockPos pA = bhr.getBlockPos().immutable();
+        BlockPos pB = pA.relative(bhr.getDirection()).immutable();
+        BlockState sA = level.isLoaded(pA) ? level.getBlockState(pA) : null;
+        BlockState sB = level.isLoaded(pB) ? level.getBlockState(pB) : null;
+        if (sA == null && sB == null) return;
+        String label = bucket.getHoverName().getString();
+        PENDING_BUCKET_OPS.computeIfAbsent(sp.getUUID(), k -> new ArrayList<>())
+                .add(new PendingBucketOp(level.dimension(), label, pA, sA, pB, sB));
+    }
+
     @SubscribeEvent
     public void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (!(event.player instanceof ServerPlayer sp)) return;
+
+        // Flush any creative vanilla bucket pour/pickup snapshots recorded this tick
+        List<PendingBucketOp> bucketOps = PENDING_BUCKET_OPS.remove(sp.getUUID());
+        if (bucketOps != null && !bucketOps.isEmpty() && sp.isCreative()) {
+            ServerLevel level = sp.serverLevel();
+            for (PendingBucketOp op : bucketOps) {
+                if (!level.dimension().equals(op.dim())) continue;
+                List<SculptHistory.BlockChange> changes = new ArrayList<>(2);
+                if (op.stateA() != null && level.isLoaded(op.posA())) {
+                    BlockState nowA = level.getBlockState(op.posA());
+                    if (!nowA.equals(op.stateA())) {
+                        changes.add(new SculptHistory.BlockChange(op.posA(), op.stateA(), null, nowA, null));
+                    }
+                }
+                if (op.posB() != null && op.stateB() != null && level.isLoaded(op.posB())) {
+                    BlockState nowB = level.getBlockState(op.posB());
+                    if (!nowB.equals(op.stateB())) {
+                        changes.add(new SculptHistory.BlockChange(op.posB(), op.stateB(), null, nowB, null));
+                    }
+                }
+                if (!changes.isEmpty()) {
+                    SculptHistory.pushManualChanges(sp, level, "原版桶操作: " + op.itemName(), changes);
+                }
+            }
+        }
 
         BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
         if (caps == null) return;
@@ -310,14 +402,14 @@ public final class ServerEvents {
         }
     }
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = net.minecraftforge.eventbus.api.EventPriority.LOWEST)
     public void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
-        if (IN_SYMMETRY_OP.get()) return;
+        if (event.isCanceled() || IN_SYMMETRY_OP.get()) return;
         if (!(event.getEntity() instanceof ServerPlayer sp)) return;
         if (!(event.getLevel() instanceof ServerLevel level)) return;
 
-        BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
-        if (caps == null || !hasBuilderPermission(sp)) return;
+        BuilderCapabilities caps = getCaps(sp);
+        if (!hasBuilderPermission(sp)) return;
 
         BlockPos placedPos = event.getPos();
         BlockState placedState = event.getPlacedBlock();
@@ -343,13 +435,40 @@ public final class ServerEvents {
                 } finally {
                     IN_SYMMETRY_OP.set(false);
                 }
+                return;
+            }
+        }
+
+        // Creative Vanilla Undo (enabled by default; shared timeline with mod Undo/Redo & mouse side buttons!)
+        if (sp.isCreative() && caps.vanillaUndo) {
+            List<SculptHistory.BlockChange> changes = new ArrayList<>();
+            if (event instanceof BlockEvent.EntityMultiPlaceEvent multi) {
+                for (net.minecraftforge.common.util.BlockSnapshot snap : multi.getReplacedBlockSnapshots()) {
+                    BlockPos bp = snap.getPos().immutable();
+                    BlockState oldSt = snap.getReplacedBlock();
+                    BlockState newSt = level.getBlockState(bp);
+                    if (oldSt.equals(newSt)) continue;
+                    CompoundTag newBe = newSt.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, bp) : null;
+                    changes.add(new SculptHistory.BlockChange(bp, oldSt, null, newSt, newBe));
+                }
+            } else {
+                BlockState oldSt = event.getBlockSnapshot().getReplacedBlock();
+                if (!oldSt.equals(placedState)) {
+                    CompoundTag newBe = placedState.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, placedPos) : null;
+                    changes.add(new SculptHistory.BlockChange(placedPos, oldSt, null, placedState, newBe));
+                }
+            }
+            if (!changes.isEmpty()) {
+                String name = placedState.getBlock().getName().getString();
+                String label = "原版放置: " + name + (changes.size() > 1 ? (" (" + changes.size() + " 格)") : "");
+                SculptHistory.pushManualChanges(sp, level, label, changes);
             }
         }
     }
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = net.minecraftforge.eventbus.api.EventPriority.LOWEST)
     public void onBlockBreak(BlockEvent.BreakEvent event) {
-        if (IN_SYMMETRY_OP.get()) return;
+        if (event.isCanceled() || IN_SYMMETRY_OP.get()) return;
         if (!(event.getPlayer() instanceof ServerPlayer sp)) return;
         if (!(event.getLevel() instanceof ServerLevel level)) return;
 
@@ -359,8 +478,8 @@ public final class ServerEvents {
         if (level.getServer() != null) {
             ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
             var marker=loans.lookup(level.dimension(),brokenPos);
-            if (marker!=null && !marker.blockId().equals(net.minecraft.core.registries.BuiltInRegistries.BLOCK
-                    .getKey(event.getState().getBlock()).toString())) return;
+            if (marker!=null && !com.worldsculpt.common.BlockItemResolver.matchesLedgerKey(
+                    event.getState().getBlock(), marker.blockId())) return;
             if (marker!=null && marker.partner()!=null &&
                     (!level.isLoaded(marker.primary()) || !level.isLoaded(marker.partner())
                      || !level.mayInteract(sp,marker.primary()) || !level.mayInteract(sp,marker.partner()))) {
@@ -377,8 +496,10 @@ public final class ServerEvents {
                 }
                 SculptHistory.setBlockRaw(level, brokenPos, Blocks.AIR.defaultBlockState(), null, Block.UPDATE_ALL);
                 if (unpaid.paid()>0) {
-                    var block=net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(new net.minecraft.resources.ResourceLocation(unpaid.blockId()));
-                    Block.popResource(level,brokenPos,new net.minecraft.world.item.ItemStack(block,unpaid.paid()));
+                    var refundItem=com.worldsculpt.common.BlockItemResolver.resolveItemFromKey(unpaid.blockId());
+                    if (refundItem != net.minecraft.world.item.Items.AIR) {
+                        Block.popResource(level,brokenPos,new net.minecraft.world.item.ItemStack(refundItem,unpaid.paid()));
+                    }
                 }
                 ServerPlayer ownerPlayer = level.getServer().getPlayerList().getPlayer(unpaid.owner());
                 if (ownerPlayer != null) {
@@ -391,8 +512,8 @@ public final class ServerEvents {
             }
         }
 
-        BuilderCapabilities caps = PLAYER_CAPS.get(sp.getUUID());
-        if (caps == null || !hasBuilderPermission(sp)) return;
+        BuilderCapabilities caps = getCaps(sp);
+        if (!hasBuilderPermission(sp)) return;
 
         int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
         BlockState air = Blocks.AIR.defaultBlockState();
@@ -437,7 +558,48 @@ public final class ServerEvents {
                 } finally {
                     IN_SYMMETRY_OP.set(false);
                 }
+                return;
             }
         }
+
+        // Creative Vanilla Undo: capture full BlockState + BlockEntity NBT (and double-block partner half) before break!
+        if (sp.isCreative() && caps.vanillaUndo) {
+            BlockState oldMain = event.getState();
+            if (!oldMain.isAir()) {
+                List<SculptHistory.BlockChange> changes = new ArrayList<>(2);
+                CompoundTag oldMainBe = oldMain.hasBlockEntity()
+                        ? SculptHistory.captureBlockEntityNbt(level, brokenPos) : null;
+                changes.add(new SculptHistory.BlockChange(brokenPos, oldMain, oldMainBe, air, null));
+
+                BlockPos partner = findDoubleBlockPartner(brokenPos, oldMain);
+                if (partner != null && level.isLoaded(partner)) {
+                    BlockState pState = level.getBlockState(partner);
+                    if (pState.is(oldMain.getBlock())) {
+                        CompoundTag pBe = pState.hasBlockEntity()
+                                ? SculptHistory.captureBlockEntityNbt(level, partner) : null;
+                        changes.add(new SculptHistory.BlockChange(partner, pState, pBe, air, null));
+                    }
+                }
+                String label = "原版破坏: " + oldMain.getBlock().getName().getString();
+                SculptHistory.pushManualChanges(sp, level, label, changes);
+            }
+        }
+    }
+
+    @javax.annotation.Nullable
+    private static BlockPos findDoubleBlockPartner(BlockPos pos, BlockState state) {
+        if (state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+            var half = state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF);
+            return half == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER ? pos.above() : pos.below();
+        }
+        if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                && state.hasProperty(net.minecraft.world.level.block.BedBlock.PART)
+                && state.hasProperty(net.minecraft.world.level.block.BedBlock.FACING)) {
+            var dir = state.getValue(net.minecraft.world.level.block.BedBlock.FACING);
+            var part = state.getValue(net.minecraft.world.level.block.BedBlock.PART);
+            return part == net.minecraft.world.level.block.state.properties.BedPart.FOOT
+                    ? pos.relative(dir) : pos.relative(dir.getOpposite());
+        }
+        return null;
     }
 }

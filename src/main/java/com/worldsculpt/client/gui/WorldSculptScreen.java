@@ -459,7 +459,7 @@ public class WorldSculptScreen extends Screen {
         int rx = left + 4;
         int ry = top + 27;
         int listTop = ry;
-        int step = 17;
+        int step = 16;
         String noclipK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_NOCLIP);
         String repK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_REPLACE);
         String attrK = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
@@ -518,17 +518,22 @@ public class WorldSculptScreen extends Screen {
             PaletteStorage.save();
             s.showToast(s.placePreviewEnabled ? "已开启主位放置方块预览（暖金线框）" : "已关闭主位放置方块预览", false);
         });
-        addRailToggle(rx, listTop + 12 * step, "光照检测", s.lightOverlayEnabled,
+        addRailToggle(rx, listTop + 12 * step, "原版撤销", s.caps.vanillaUndo,
+                "创造原版撤销（默认开启）：自动记录创造模式下的原版拆方块（含箱子/告示牌 NBT）、放方块（含门/床双格）及水/岩浆桶倒收，直接用鼠标侧键或 Ctrl+Z 与模组操作按时间顺序共同撤销！", () -> {
+            s.caps.vanillaUndo = !s.caps.vanillaUndo;
+            s.pushCapabilitiesToServer(s.caps.vanillaUndo ? "已开启创造原版撤销（侧键/Ctrl+Z 通用）" : "已关闭创造原版撤销");
+        });
+        addRailToggle(rx, listTop + 13 * step, "光照检测", s.lightOverlayEnabled,
                 "刷怪光照检测" + (lightK.isEmpty() ? "" : " [" + lightK + "]") + "：周围 16 格可刷怪表面实时绘制红 X（全天刷怪）与黄 X（夜晚刷怪）", () -> {
             s.lightOverlayEnabled = !s.lightOverlayEnabled;
             s.showToast(s.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
         });
-        addRailToggle(rx, listTop + 13 * step, "群系边界", s.biomeOverlayEnabled,
+        addRailToggle(rx, listTop + 14 * step, "群系边界", s.biomeOverlayEnabled,
                 "3D 群系边界显示：以青绿竖直面与金色水平分层标出周围群系分界，并在 HUD 显示脚下与准星群系（范围可在群系笔刷页调节）", () -> {
             s.biomeOverlayEnabled = !s.biomeOverlayEnabled;
             s.showToast(s.biomeOverlayEnabled ? "已开启 3D 群系边界显示" : "已关闭群系边界显示", false);
         });
-        addRailToggle(rx, listTop + 14 * step, "方块属性", false,
+        addRailToggle(rx, listTop + 15 * step, "方块属性", false,
                 "优先编辑选中实体，未选实体时编辑方块或选区" + (attrK.isEmpty() ? "" : " [" + attrK + "]"), () -> {
             if (s.hasSelectedDisplays()) { openSelectedProperties(); return; }
             BlockHitResult hit = ClientState.raytraceBlock(32.0);

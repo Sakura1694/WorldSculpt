@@ -180,7 +180,7 @@ public final class ServerSculptEngine {
                     }
                     case PROJECTION_LOAN_REPAY -> handleProjectionLoanRepay(player, pkt.data);
                     case PROJECTION_LOAN_SET_LIMIT -> handleProjectionLoanSetLimit(player, pkt.data);
-                    case PROJECTION_LOAN_RECONCILE -> handleProjectionLoanReconcile(player);
+                    case PROJECTION_LOAN_RECONCILE -> handleProjectionLoanReconcile(player, pkt.data);
                     case PROJECTION_COUNT_STOCK -> handleProjectionCountStock(player, pkt.data);
                     case PROJECTION_SHARE -> handleProjectionShare(player, player.serverLevel(), pkt.data);
                     default -> {}
@@ -1148,10 +1148,7 @@ public final class ServerSculptEngine {
             if (owed <= 0) continue;
             if (specificId != null && !specificId.isEmpty() && !specificId.equals(blockId)) continue;
 
-            ResourceLocation rl = ResourceLocation.tryParse(blockId);
-            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
-            net.minecraft.world.level.block.Block b = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl);
-            net.minecraft.world.item.Item item = b.asItem();
+            net.minecraft.world.item.Item item = com.worldsculpt.common.BlockItemResolver.resolveItemFromKey(blockId);
             if (item == net.minecraft.world.item.Items.AIR) continue;
 
             // Server generates a unique persisted txId before touching inventory
@@ -1320,21 +1317,35 @@ public final class ServerSculptEngine {
             return;
         }
 
-        // Case D: Survival mode -> transactional debit from inventory/PocketPagesAPI v1 first;
-        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(targetState.getBlock());
-        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
+        // Case D: Survival mode -> validate obtainable item, compute exact multi-unit cost, debit first then loan deficit
+        Block targetBlock = targetState.getBlock();
+        net.minecraft.world.item.Item blockItem = com.worldsculpt.common.BlockItemResolver.resolveSurvivalItem(
+                targetBlock, level.enabledFeatures());
+        if (blockItem == net.minecraft.world.item.Items.AIR) {
+            syncState(player, "「" + targetBlock.getName().getString()
+                    + "」在生存模式下不可直接获取或需多件组合，请手动放置（未产生贷款）", true);
+            return;
+        }
+        if (targetBlock instanceof net.minecraft.world.level.block.DoorBlock
+                || targetBlock instanceof net.minecraft.world.level.block.BedBlock
+                || targetBlock instanceof net.minecraft.world.level.block.DoublePlantBlock) {
+            syncState(player, "双格方块（门/床/高花）请使用「生存一键填充」或手动放置，避免只放出一半", true);
+            return;
+        }
 
-        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE", blockId, 1);
+        BlockState placeState = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(targetState);
+        int unitCost = com.worldsculpt.common.BlockItemResolver.cost(placeState);
+        String blockId = com.worldsculpt.common.BlockItemResolver.canonicalKey(targetBlock);
+        String itemDisp = blockItem.getDescription().getString();
+
+        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE", blockId, unitCost);
         if (tx == null) {
             syncLoanState(player, loans);
             syncState(player, "检测到重复或并发事务，已暂停放置", true);
             return;
         }
 
-        net.minecraft.world.item.Item blockItem = targetState.getBlock().asItem();
-        PlayerInventoryHelper.ConsumeResult res = (blockItem != net.minecraft.world.item.Items.AIR)
-                ? PlayerInventoryHelper.consumeForLoan(player, blockItem, 1, true)
-                : PlayerInventoryHelper.ConsumeResult.ok(0, 0L, 0L);
+        PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, blockItem, unitCost, true);
 
         if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
             loans.abortIncompleteTransaction(pid, tx.txId());
@@ -1351,28 +1362,17 @@ public final class ServerSculptEngine {
             return;
         }
 
-        if (res.consumed() == 1) {
-            if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
-                // Placement failed after inventory debit -> refund the deducted item and abort tx!
-                refundPlayerItems(player, blockItem, 1);
-                loans.abortIncompleteTransaction(pid, tx.txId());
-                syncLoanState(player, loans);
-                syncState(player, "方块放置失败（可能受保护区或权限限制），已自动退还 1 个「"
-                        + targetState.getBlock().getName().getString() + "」", true);
-                return;
-            }
-            loans.completeTransaction(pid, tx.txId(), reqId);
-            syncState(player, "已消耗背包放置: " + targetState.getBlock().getName().getString(), false);
-            return;
-        }
-        if (res.consumed() != 0) {
-            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + res.consumed());
+        int consumed = res.consumed();
+        if (consumed < 0 || consumed > unitCost) {
+            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + consumed + "/" + unitCost);
             syncLoanState(player, loans);
             syncState(player, "扣款数量异常（事务 " + tx.txId() + "），已暂停放置等待对账", true);
             return;
         }
 
-        if (!loans.canBorrow(pid, 1)) {
+        int deficit = unitCost - consumed;
+        if (deficit > 0 && !loans.canBorrow(pid, deficit)) {
+            if (consumed > 0) refundPlayerItems(player, blockItem, consumed);
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
             String extra = res.lockedMatchedHint() > 0 ? "（你有匹配材料被锁定在槽位/冻结页中）"
@@ -1382,19 +1382,28 @@ public final class ServerSculptEngine {
             return;
         }
 
-        if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
+        if (!level.setBlock(pos, placeState, Block.UPDATE_ALL)) {
+            if (consumed > 0) refundPlayerItems(player, blockItem, consumed);
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
-            syncState(player, "方块放置失败（可能受保护区或权限限制），未产生贷款", true);
+            syncState(player, "方块放置失败（可能受保护区或权限限制）"
+                    + (consumed > 0 ? ("，已自动退还 " + consumed + " 个「" + itemDisp + "」") : "，未产生贷款"), true);
             return;
         }
-        loans.recordLoan(pid, level.dimension(), pos, blockId);
+
+        if (deficit > 0) {
+            loans.recordLoan(pid, level.dimension(), pos, blockId, deficit, consumed, null);
+        }
         loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
 
-        String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
-        syncState(player, "§e贷款放置 " + targetState.getBlock().getName().getString()
-                + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
+        if (deficit == 0) {
+            syncState(player, "已消耗背包放置: " + itemDisp + (unitCost > 1 ? (" ×" + unitCost) : ""), false);
+        } else {
+            String limStr = loans.getCreditLimit() <= 0 ? "不限" : String.valueOf(loans.getCreditLimit());
+            syncState(player, "§e已贷款放置 " + itemDisp + (consumed > 0 ? ("（背包 " + consumed + " + 贷 " + deficit + "）") : (" ×" + deficit))
+                    + "（总欠款 " + loans.getTotalDebt(pid) + "/" + limStr + "）", false);
+        }
     }
 
     static void refundPlayerItems(ServerPlayer player, net.minecraft.world.item.Item item, int count) {
@@ -1472,21 +1481,38 @@ public final class ServerSculptEngine {
             return;
         }
 
-        ResourceLocation blockKey = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(requiredBlock);
-        String blockId = blockKey != null ? blockKey.toString() : "minecraft:stone";
-        int totalNeed = validPos.size();
+        net.minecraft.world.item.Item blockItem = com.worldsculpt.common.BlockItemResolver.resolveSurvivalItem(
+                requiredBlock, level.enabledFeatures());
+        if (blockItem == net.minecraft.world.item.Items.AIR) {
+            syncState(player, "「" + dispName + "」在生存模式下不可直接获取或需多件组合，请手动放置（未产生贷款）", true);
+            return;
+        }
+        if (requiredBlock instanceof net.minecraft.world.level.block.DoorBlock
+                || requiredBlock instanceof net.minecraft.world.level.block.BedBlock
+                || requiredBlock instanceof net.minecraft.world.level.block.DoublePlantBlock) {
+            syncState(player, "双格方块（门/床/高花）请使用「生存一键填充」或手动放置，不支持单格连锁", true);
+            return;
+        }
 
-        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE_CHAIN", blockId, totalNeed);
+        String blockId = com.worldsculpt.common.BlockItemResolver.canonicalKey(requiredBlock);
+        String itemDisp = blockItem.getDescription().getString();
+        int[] cellCosts = new int[validStates.size()];
+        int totalUnitsNeed = 0;
+        for (int i = 0; i < validStates.size(); i++) {
+            BlockState clean = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(validStates.get(i));
+            validStates.set(i, clean);
+            cellCosts[i] = com.worldsculpt.common.BlockItemResolver.cost(clean);
+            totalUnitsNeed += cellCosts[i];
+        }
+
+        ProjectionLoanStorage.SettlementTx tx = loans.beginTransaction(pid, reqId, "PLACE_CHAIN", blockId, totalUnitsNeed);
         if (tx == null) {
             syncLoanState(player, loans);
             syncState(player, "检测到重复或并发事务，已暂停连锁补齐", true);
             return;
         }
 
-        net.minecraft.world.item.Item blockItem = requiredBlock.asItem();
-        PlayerInventoryHelper.ConsumeResult res = (blockItem != net.minecraft.world.item.Items.AIR)
-                ? PlayerInventoryHelper.consumeForLoan(player, blockItem, totalNeed, true)
-                : PlayerInventoryHelper.ConsumeResult.ok(0, 0L, 0L);
+        PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, blockItem, totalUnitsNeed, true);
 
         if (res.status() == PlayerInventoryHelper.Status.INCOMPLETE) {
             loans.abortIncompleteTransaction(pid, tx.txId());
@@ -1497,77 +1523,79 @@ public final class ServerSculptEngine {
         if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN) {
             loans.markTransactionUncertain(pid, tx.txId(), res.message());
             WorldSculptMod.LOGGER.error("Projection chain place UNCERTAIN tx={} player={} block={} need={}: {}",
-                    tx.txId(), pid, blockId, totalNeed, res.message());
+                    tx.txId(), pid, blockId, totalUnitsNeed, res.message());
             syncLoanState(player, loans);
             syncState(player, "扣款结果不明（事务 " + tx.txId() + "），已暂停连锁补齐等待对账", true);
             return;
         }
 
         int consumed = res.consumed();
-        if (consumed < 0 || consumed > totalNeed) {
-            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + consumed + "/" + totalNeed);
+        if (consumed < 0 || consumed > totalUnitsNeed) {
+            loans.markTransactionUncertain(pid, tx.txId(), "异常扣除返回值: " + consumed + "/" + totalUnitsNeed);
             syncLoanState(player, loans);
             syncState(player, "扣款数量异常（事务 " + tx.txId() + "），已暂停等待对账", true);
             return;
         }
 
-        int deficit = totalNeed - consumed;
         int creditLim = loans.getCreditLimit();
-        int curDebt = loans.getTotalDebt(pid);
-        int availCredit = (creditLim <= 0) ? deficit : Math.max(0, creditLim - curDebt);
-        int toBorrow = Math.min(deficit, availCredit);
-        int toPlace = consumed + toBorrow;
-
-        if (toPlace <= 0) {
-            loans.abortIncompleteTransaction(pid, tx.txId());
-            syncLoanState(player, loans);
-            syncState(player, "背包无可用「" + dispName + "」且信用额度已满 (" + curDebt + "/" + creditLim + ")，请先还款", true);
-            return;
-        }
-
+        int remainingInv = consumed;
         int actualPlaced = 0;
-        int actualBorrowed = 0;
+        int actualPaidUnits = 0;
+        int actualBorrowedUnits = 0;
         int failedCount = 0;
-        for (int i = 0; i < toPlace; i++) {
+        int skippedCredit = 0;
+
+        for (int i = 0; i < validPos.size(); i++) {
+            int cost = cellCosts[i];
+            int fromInv = Math.min(remainingInv, cost);
+            int deficit = cost - fromInv;
+            if (deficit > 0 && !loans.canBorrow(pid, deficit)) {
+                skippedCredit++;
+                continue;
+            }
             BlockPos bp = validPos.get(i);
             if (!level.setBlock(bp, validStates.get(i), Block.UPDATE_ALL)) {
                 failedCount++;
                 continue;
             }
             actualPlaced++;
-            if (actualPlaced > consumed) {
-                loans.recordLoan(pid, level.dimension(), bp, blockId);
-                actualBorrowed++;
+            remainingInv -= fromInv;
+            actualPaidUnits += fromInv;
+            if (deficit > 0) {
+                loans.recordLoan(pid, level.dimension(), bp, blockId, deficit, fromInv, null);
+                actualBorrowedUnits += deficit;
             }
         }
 
-        int refunded = 0;
-        if (actualPlaced < consumed) {
-            refunded = consumed - actualPlaced;
+        int refunded = remainingInv;
+        if (refunded > 0) {
             refundPlayerItems(player, blockItem, refunded);
         }
 
         if (actualPlaced == 0) {
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
-            syncState(player, "连锁补齐全部放置失败（可能受保护区或权限限制）"
-                    + (refunded > 0 ? ("，已自动退还 " + refunded + " 个「" + dispName + "」") : "，未产生贷款"), true);
+            if (skippedCredit > 0 && failedCount == 0) {
+                syncState(player, "背包无可用「" + itemDisp + "」且信用额度已满 (" + loans.getTotalDebt(pid) + "/" + creditLim + ")，请先还款", true);
+            } else {
+                syncState(player, "连锁补齐全部放置失败（可能受保护区或权限限制）"
+                        + (refunded > 0 ? ("，已自动退还 " + refunded + " 个「" + itemDisp + "」") : "，未产生贷款"), true);
+            }
             return;
         }
 
         loans.completeTransaction(pid, tx.txId(), reqId);
         syncLoanState(player, loans);
 
-        int usedFromInv = Math.min(consumed, actualPlaced);
         String limStr = creditLim <= 0 ? "不限" : String.valueOf(creditLim);
-        String msg = "连锁补齐 " + dispName + " × " + actualPlaced + "（扣背包 " + usedFromInv
-                + (actualBorrowed > 0 ? (" + §e贷款 " + actualBorrowed + "§r") : "") + "，总欠款 "
+        String msg = "连锁补齐 " + itemDisp + " × " + actualPlaced + " 格（扣背包 " + actualPaidUnits
+                + (actualBorrowedUnits > 0 ? (" + §e贷款 " + actualBorrowedUnits + "§r") : "") + "，总欠款 "
                 + loans.getTotalDebt(pid) + "/" + limStr + "）";
         if (failedCount > 0) {
             msg += " §6[失败 " + failedCount + " 格" + (refunded > 0 ? ("，已退还 " + refunded) : "") + "]";
         }
-        if (toPlace < totalNeed) {
-            msg += " §c[额度达上限，余 " + (totalNeed - toPlace) + " 格未放]";
+        if (skippedCredit > 0) {
+            msg += " §c[额度达上限，余 " + skippedCredit + " 格未放]";
         }
         syncState(player, msg, false);
     }
@@ -1580,9 +1608,7 @@ public final class ServerSculptEngine {
         Map<net.minecraft.world.item.Item, List<String>> itemToBlockIds = new java.util.LinkedHashMap<>();
         for (int i = 0; i < lim; i++) {
             String blockId = idsTag.getString(i);
-            ResourceLocation rl = ResourceLocation.tryParse(blockId);
-            if (rl == null || !net.minecraft.core.registries.BuiltInRegistries.BLOCK.containsKey(rl)) continue;
-            net.minecraft.world.item.Item item = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(rl).asItem();
+            net.minecraft.world.item.Item item = com.worldsculpt.common.BlockItemResolver.resolveItemFromKey(blockId);
             if (item == net.minecraft.world.item.Items.AIR) continue;
             itemToBlockIds.computeIfAbsent(item, k -> new ArrayList<>(1)).add(blockId);
         }
@@ -1927,13 +1953,27 @@ public final class ServerSculptEngine {
         syncState(player, "已将服务器投影贷款额度调整为: " + desc, false);
     }
 
-    private static void handleProjectionLoanReconcile(ServerPlayer player) {
+    private static void handleProjectionLoanReconcile(ServerPlayer player, CompoundTag d) {
         if (player.getServer() == null) return;
+        ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
+        if (d != null && d.getBoolean("clearAll")) {
+            if (!player.hasPermissions(2) && !player.isCreative()) {
+                syncState(player, "清空投影贷款欠款需要 OP / 管理员权限或创造模式", true);
+                return;
+            }
+            int cleared = loans.clearPlayerDebt(player.getUUID());
+            syncLoanState(player, loans);
+            WorldSculptMod.LOGGER.info("Player {} (op={}, creative={}) cleared own projection loan debt ({} units)",
+                    player.getScoreboardName(), player.hasPermissions(2), player.isCreative(), cleared);
+            syncState(player, cleared > 0
+                    ? ("已清空投影贷款欠款（共 " + cleared + " 件）并解除全部锁定")
+                    : "当前欠款已清空（无残留欠款或未结事务）", false);
+            return;
+        }
         if (!player.hasPermissions(2)) {
             syncState(player, "解除未对账结算锁定需要 OP 权限（请先核对服务端日志与背包库存）", true);
             return;
         }
-        ProjectionLoanStorage loans = ProjectionLoanStorage.get(player.getServer());
         ProjectionLoanStorage.SettlementTx cleared = loans.reconcileClearTransaction(player.getUUID());
         syncLoanState(player, loans);
         if (cleared != null) {
