@@ -1606,7 +1606,7 @@ public final class ServerSculptEngine {
                 stock.put(bid, entry);
             }
         }
-        SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(append, false, "", stock));
+        SculptNetwork.sendToPlayer(player, new S2CMaterialStockPacket(append, false, batchRes.advisory(), stock));
     }
 
     private static void handleProjectionShare(ServerPlayer player, ServerLevel level, CompoundTag d) {
@@ -1712,27 +1712,35 @@ public final class ServerSculptEngine {
 
     private static void handleFloodFillApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
         BlockPos start = BlockPos.of(d.getLong("pos"));
-        int mode = d.getInt("mode"); // 0 = Flood Fill Water, 1 = Drain Water & Kelp
+        int mode = d.getInt("mode"); // 0 = Flood Fill Water, 1 = Connected Drain Water
         int radius = Math.max(4, Math.min(64, d.getInt("radius")));
+        int depth = d.contains("depth") ? Math.max(1, Math.min(32, d.getInt("depth"))) : (mode == 0 ? 8 : 16);
+        boolean clearPlants = !d.contains("clearPlants") || d.getBoolean("clearPlants");
+        boolean clearWaterlogged = d.getBoolean("clearWaterlogged");
         int maxRadSq = radius * radius;
         int maxBlocks = 25_000;
 
         SculptHistory.EditBatch batch = newBatch(player, level);
         ArrayDeque<BlockPos> queue = new ArrayDeque<>();
         Set<BlockPos> visited = new HashSet<>();
-        queue.add(start);
-        visited.add(start);
 
         if (mode == 0) {
-            // Horizontal + downward flood fill water capped at start.getY()
+            // Horizontal + downward flood fill water capped at start.getY() and depth
+            queue.add(start);
+            visited.add(start);
             int waterY = start.getY();
+            int minY = Math.max(level.getMinBuildHeight(), waterY - depth + 1);
             BlockState water = Blocks.WATER.defaultBlockState();
             int filled = 0;
+            boolean hitBoundary = false;
             while (!queue.isEmpty() && filled < maxBlocks) {
                 BlockPos cur = queue.poll();
-                if (!level.isInWorldBounds(cur) || cur.getY() > waterY) continue;
+                if (!level.isInWorldBounds(cur) || cur.getY() > waterY || cur.getY() < minY) continue;
                 int dx = cur.getX() - start.getX(), dz = cur.getZ() - start.getZ();
-                if (dx * dx + dz * dz > maxRadSq) continue;
+                if (dx * dx + dz * dz > maxRadSq) {
+                    hitBoundary = true;
+                    continue;
+                }
                 BlockState st = level.getBlockState(cur);
                 if (!st.isAir() && !st.canBeReplaced() && st.getBlock() != Blocks.WATER) continue;
 
@@ -1742,39 +1750,80 @@ public final class ServerSculptEngine {
                 }
                 BlockPos[] nexts = {cur.north(), cur.south(), cur.east(), cur.west(), cur.below()};
                 for (BlockPos n : nexts) {
-                    if (n.getY() >= waterY - 24 && visited.add(n)) queue.add(n);
+                    if (n.getY() >= minY && visited.add(n)) queue.add(n);
                 }
             }
-            int committed = batch.commit(player, "一键注水 (水位 Y=" + waterY + ")");
-            syncState(player, "一键注水完成：填充 " + committed + " 格水源（半径上限 " + radius + "，支持撤销）", false);
+            int committed = batch.commit(player, "注水 (" + filled + " 格, Y=" + waterY + ")");
+            String warn = hitBoundary ? "（已达半径边界截断，若需撤销可一键回退）" : "（支持撤销）";
+            syncState(player, "注水完成：填充 " + committed + " 格水源，深度上限 " + depth + " 格" + warn, false);
         } else {
-            // Drain all water, kelp, seagrass, and clear WATERLOGGED blocks in radius
+            // Connected-domain 6-neighbor BFS drain: ONLY drains the connected water body clicked!
+            // Never jumps through walls into neighboring pools, aquariums, or unrelated waterlogged decor!
+            BlockPos seed = findDrainSeed(level, start, clearPlants, clearWaterlogged);
+            if (seed == null) {
+                syncState(player, "准星处及相邻格未检测到可抽取的水域，未修改任何方块", true);
+                return;
+            }
+            queue.add(seed);
+            visited.add(seed);
             BlockState air = Blocks.AIR.defaultBlockState();
             int drained = 0;
-            int minY = Math.max(level.getMinBuildHeight(), start.getY() - 24);
-            int maxY = Math.min(level.getMaxBuildHeight() - 1, start.getY() + 24);
-            for (int y = maxY; y >= minY && drained < maxBlocks; y--) {
-                for (int dz = -radius; dz <= radius && drained < maxBlocks; dz++) {
-                    for (int dx = -radius; dx <= radius && drained < maxBlocks; dx++) {
-                        if (dx * dx + dz * dz > maxRadSq) continue;
-                        BlockPos p = new BlockPos(start.getX() + dx, y, start.getZ() + dz);
-                        BlockState st = level.getBlockState(p);
-                        if (st.getBlock() == Blocks.WATER || st.getBlock() == Blocks.KELP
-                                || st.getBlock() == Blocks.KELP_PLANT || st.getBlock() == Blocks.SEAGRASS
-                                || st.getBlock() == Blocks.TALL_SEAGRASS) {
-                            batch.setBlock(p, air);
-                            drained++;
-                        } else if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
-                                && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
-                            batch.setBlock(p, st.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false));
-                            drained++;
-                        }
+            int minY = Math.max(level.getMinBuildHeight(), seed.getY() - depth);
+            int maxY = Math.min(level.getMaxBuildHeight() - 1, seed.getY() + depth);
+            while (!queue.isEmpty() && drained < maxBlocks) {
+                BlockPos cur = queue.poll();
+                if (!level.isInWorldBounds(cur) || cur.getY() < minY || cur.getY() > maxY) continue;
+                int dx = cur.getX() - seed.getX(), dz = cur.getZ() - seed.getZ();
+                if (dx * dx + dz * dz > maxRadSq) continue;
+                BlockState st = level.getBlockState(cur);
+                if (!isDrainableBlock(st, clearPlants, clearWaterlogged)) continue;
+
+                if (st.getBlock() == Blocks.WATER || isWaterPlant(st)) {
+                    batch.setBlock(cur, air);
+                    drained++;
+                } else if (clearWaterlogged
+                        && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                        && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
+                    batch.setBlock(cur, st.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false));
+                    drained++;
+                }
+
+                BlockPos[] nexts = {cur.north(), cur.south(), cur.east(), cur.west(), cur.above(), cur.below()};
+                for (BlockPos n : nexts) {
+                    if (n.getY() >= minY && n.getY() <= maxY && visited.add(n)) {
+                        queue.add(n);
                     }
                 }
             }
-            int committed = batch.commit(player, "一键抽水 (" + drained + " 格)");
-            syncState(player, "一键抽水完成：清除 " + committed + " 格水域与含水状态（支持撤销）", false);
+            int committed = batch.commit(player, "连通抽水 (" + drained + " 格)");
+            syncState(player, "连通抽水完成：清除 " + committed + " 格连通水域"
+                    + (clearWaterlogged ? "（含解水）" : "（已保护含水装饰方块）") + "，支持撤销", false);
         }
+    }
+
+    private static boolean isWaterPlant(BlockState st) {
+        Block b = st.getBlock();
+        return b == Blocks.KELP || b == Blocks.KELP_PLANT || b == Blocks.SEAGRASS || b == Blocks.TALL_SEAGRASS;
+    }
+
+    private static boolean isDrainableBlock(BlockState st, boolean clearPlants, boolean clearWaterlogged) {
+        if (st.getBlock() == Blocks.WATER) return true;
+        if (clearPlants && isWaterPlant(st)) return true;
+        return clearWaterlogged
+                && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+    }
+
+    @javax.annotation.Nullable
+    private static BlockPos findDrainSeed(ServerLevel level, BlockPos start, boolean clearPlants, boolean clearWaterlogged) {
+        if (isDrainableBlock(level.getBlockState(start), clearPlants, clearWaterlogged)) return start;
+        for (Direction dir : Direction.values()) {
+            BlockPos n = start.relative(dir);
+            if (level.isInWorldBounds(n) && isDrainableBlock(level.getBlockState(n), clearPlants, clearWaterlogged)) {
+                return n;
+            }
+        }
+        return null;
     }
 
     private static void handleNatureGenApply(ServerPlayer player, ServerLevel level, CompoundTag d) {
@@ -2350,7 +2399,7 @@ public final class ServerSculptEngine {
         String[] bNames = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂色", "坡度涂色", "噪点岩石", "灌填", "表面撒点"};
         String bn = (brushType >= 0 && brushType < bNames.length) ? bNames[brushType] : "笔刷";
         int cleanedOrSettled = applyBrushIllegalPostProcess(level, batch, illegalMode);
-        int affected = batch.commit(player, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
+        int affected = batch.commitBrushStroke(player, "brush:" + brushType, bn + "笔刷 (" + batch.getChangedCount() + " 格)");
         String extra = cleanedOrSettled > 0
                 ? (illegalMode == 1 ? ("，沉降/处理 " + cleanedOrSettled + " 格") : ("，自动清理悬空 " + cleanedOrSettled + " 格"))
                 : "";

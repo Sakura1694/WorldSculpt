@@ -1098,6 +1098,118 @@ public final class ClientProjection {
         hoveredBlock = (visible && !positioningMode) ? raytraceProjection(mc, 10.0) : null;
     }
 
+    public boolean lenientStateCheck = true;
+
+    /**
+     * Compares actual world BlockState against expected blueprint BlockState.
+     * In lenient mode (default ON), ignores interactive/transient/auto-connected properties such as
+     * door/trapdoor/fence-gate OPEN & POWERED, leaf DISTANCE & PERSISTENT, bed OCCUPIED, crop/vine AGE & STAGE,
+     * and auto-connecting horizontal/wall edges on fences/walls/panes — while strictly checking facing/half/hinge/type/axis/shape.
+     */
+    public static boolean statesMatch(BlockState actual, BlockState expected, boolean lenient) {
+        if (actual == expected || actual.equals(expected)) return true;
+        if (!lenient || actual.getBlock() != expected.getBlock()) return false;
+        Block blk = expected.getBlock();
+        boolean isConnector = blk instanceof net.minecraft.world.level.block.CrossCollisionBlock
+                || blk instanceof net.minecraft.world.level.block.WallBlock;
+        for (var prop : expected.getProperties()) {
+            if (isIgnoredLenientProperty(prop, isConnector)) continue;
+            if (!actual.hasProperty(prop)) return false;
+            if (!actual.getValue(prop).equals(expected.getValue(prop))) return false;
+        }
+        return true;
+    }
+
+    private static boolean isIgnoredLenientProperty(net.minecraft.world.level.block.state.properties.Property<?> prop, boolean isConnector) {
+        if (prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.POWERED
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.OCCUPIED
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.PERSISTENT
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.STAGE
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_1
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_2
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_3
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_4
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_5
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_7
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_15
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.AGE_25) {
+            return true;
+        }
+        if (isConnector && (prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.SOUTH
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.EAST
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.WEST
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.UP
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH_WALL
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.SOUTH_WALL
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.EAST_WALL
+                || prop == net.minecraft.world.level.block.state.properties.BlockStateProperties.WEST_WALL)) {
+            return true;
+        }
+        return false;
+    }
+
+    public boolean statesMatch(BlockState actual, BlockState expected) {
+        return statesMatch(actual, expected, this.lenientStateCheck);
+    }
+
+    public record IssueEntry(BlockPos pos, int status, double distSq) {}
+
+    public record IssueSummary(List<IssueEntry> wrongBlocks, List<IssueEntry> wrongStates, List<IssueEntry> missing) {}
+
+    public IssueSummary collectIssuesSorted(Minecraft mc, int maxPerCategory) {
+        if (!active || mc.player == null || mc.level == null) {
+            return new IssueSummary(List.of(), List.of(), List.of());
+        }
+        rebuildTransformedPalette();
+        int minX = getActiveZoneMinX(), maxX = getActiveZoneMaxX();
+        int minZ = getActiveZoneMinZ(), maxZ = getActiveZoneMaxZ();
+        int minY = originY + getActiveMinLocalY();
+        int maxY = originY + getActiveMaxLocalY();
+        double px = mc.player.getX(), py = mc.player.getY() + 1.0, pz = mc.player.getZ();
+
+        List<IssueEntry> wb = new ArrayList<>();
+        List<IssueEntry> ws = new ArrayList<>();
+        List<IssueEntry> ms = new ArrayList<>();
+        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+        int stepLimit = 350_000;
+        int checked = 0;
+        for (int wy = minY; wy <= maxY && checked < stepLimit; wy++) {
+            int dy = wy - originY;
+            if (dy < 0 || dy >= sizeY) continue;
+            for (int wz = minZ; wz <= maxZ && checked < stepLimit; wz++) {
+                for (int wx = minX; wx <= maxX && checked < stepLimit; wx++) {
+                    checked++;
+                    BlockState expected = getExpectedStateFiltered(wx, wy, wz);
+                    if (expected == null || expected.isAir()) continue;
+                    mpos.set(wx, wy, wz);
+                    if (!mc.level.isLoaded(mpos)) continue;
+                    BlockState actual = mc.level.getBlockState(mpos);
+                    if (statesMatch(actual, expected)) continue;
+                    double dx = wx + 0.5 - px, ddy = wy + 0.5 - py, dz = wz + 0.5 - pz;
+                    double d2 = dx * dx + ddy * ddy + dz * dz;
+                    if (actual.isAir() || actual.canBeReplaced()) {
+                        ms.add(new IssueEntry(mpos.immutable(), STATUS_MISSING, d2));
+                    } else if (actual.getBlock() == expected.getBlock()) {
+                        ws.add(new IssueEntry(mpos.immutable(), STATUS_WRONG_STATE, d2));
+                    } else {
+                        wb.add(new IssueEntry(mpos.immutable(), STATUS_WRONG_BLOCK, d2));
+                    }
+                }
+            }
+        }
+        Comparator<IssueEntry> byDist = Comparator.comparingDouble(IssueEntry::distSq);
+        wb.sort(byDist);
+        ws.sort(byDist);
+        ms.sort(byDist);
+        if (wb.size() > maxPerCategory) wb = new ArrayList<>(wb.subList(0, maxPerCategory));
+        if (ws.size() > maxPerCategory) ws = new ArrayList<>(ws.subList(0, maxPerCategory));
+        if (ms.size() > maxPerCategory) ms = new ArrayList<>(ms.subList(0, maxPerCategory));
+        return new IssueSummary(wb, ws, ms);
+    }
+
     @Nullable
     private HoverInfo raytraceProjection(Minecraft mc, double reach) {
         if (mc.player == null || mc.level == null) return null;
@@ -1111,7 +1223,7 @@ public final class ClientProjection {
                 BlockState hitActual = mc.level.getBlockState(hitPos);
                 // 1) Check if the aimed real block itself is wrong/misoriented in the projection
                 BlockState hitExpected = getExpectedStateFiltered(hitPos.getX(), hitPos.getY(), hitPos.getZ());
-                if (hitExpected != null && !hitExpected.isAir() && !hitActual.equals(hitExpected)) {
+                if (hitExpected != null && !hitExpected.isAir() && !statesMatch(hitActual, hitExpected)) {
                     int st = (hitActual.getBlock() == hitExpected.getBlock()) ? STATUS_WRONG_STATE : STATUS_WRONG_BLOCK;
                     return new HoverInfo(hitPos.immutable(), hitExpected, hitActual, st);
                 }
@@ -1122,7 +1234,7 @@ public final class ClientProjection {
                     BlockState adjActual = mc.level.getBlockState(adj);
                     if (adjActual.isAir() || adjActual.canBeReplaced()) {
                         return new HoverInfo(adj.immutable(), adjExpected, adjActual, STATUS_MISSING);
-                    } else if (!adjActual.equals(adjExpected)) {
+                    } else if (!statesMatch(adjActual, adjExpected)) {
                         int st = (adjActual.getBlock() == adjExpected.getBlock()) ? STATUS_WRONG_STATE : STATUS_WRONG_BLOCK;
                         return new HoverInfo(adj.immutable(), adjExpected, adjActual, st);
                     }
@@ -1150,7 +1262,7 @@ public final class ClientProjection {
             if (expected != null && !expected.isAir()) {
                 if (actual.isAir() || actual.canBeReplaced()) {
                     return new HoverInfo(mpos.immutable(), expected, actual, STATUS_MISSING);
-                } else if (!actual.equals(expected)) {
+                } else if (!statesMatch(actual, expected)) {
                     int st = (actual.getBlock() == expected.getBlock()) ? STATUS_WRONG_STATE : STATUS_WRONG_BLOCK;
                     return new HoverInfo(mpos.immutable(), expected, actual, st);
                 }
@@ -1221,7 +1333,7 @@ public final class ClientProjection {
                         mpos.set(wx, wy, wz);
                         if (level.isLoaded(mpos)) {
                             BlockState actual = level.getBlockState(mpos);
-                            if (actual.equals(expected)) {
+                            if (statesMatch(actual, expected)) {
                                 arr[1]++;
                                 totalCor++;
                             } else if (actual.isAir() || actual.canBeReplaced()) {

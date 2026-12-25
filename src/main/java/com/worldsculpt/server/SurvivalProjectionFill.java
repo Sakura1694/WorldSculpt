@@ -198,11 +198,13 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
                 var res=PlayerInventoryHelper.consumeForLoan(player,block.asItem(),wanted,true);
                 if (res.status()==PlayerInventoryHelper.Status.INCOMPLETE) {
                     loans.abortIncompleteTransaction(owner,tx.txId());
-                    return "库存读取失败，已停止，未自动借款";
+                    String detail=(res.message()==null || res.message().isBlank()) ? "库存检测未完成" : res.message();
+                    return "库存读取失败，已停止（未自动借款）：" + detail;
                 }
                 if (res.status()!=PlayerInventoryHelper.Status.OK || res.consumed()<0 || res.consumed()>wanted) {
                     loans.markTransactionUncertain(owner,tx.txId(),res.message());
-                    return "扣款待对账，已停止";
+                    String detail=(res.message()==null || res.message().isBlank()) ? "请打开贷款账本对账" : res.message();
+                    return "扣款待对账，已停止：" + detail;
                 }
                 int remaining=res.consumed();
                 for (var target:group) {

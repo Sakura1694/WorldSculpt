@@ -160,21 +160,25 @@ public final class WorldPreviewRenderer {
             renderBlueprintProjection(poseStack, projMat, frustum, camPos, buffers, mc, proj, overlayBoxes);
         }
 
-        // 7.5 Nearest Projection Missing/Error Block Beacon Pointer (v2.3.0)
+        // 7.5 Projection Error Locator: X-Ray See-Through Single Target Beacon & Show-All Error Mode (v3.1.1)
+        List<OverlayBox> xrayBoxes = new ArrayList<>();
+        List<XrayLine> xrayLines = new ArrayList<>();
         if (state.nearestProjectionTarget != null) {
             if (System.currentTimeMillis() > state.nearestProjectionTargetUntilMs) {
                 state.nearestProjectionTarget = null;
             } else {
                 BlockPos tp = state.nearestProjectionTarget;
-                VertexConsumer lines = buffers.getBuffer(RenderType.lines());
                 float pulse = 0.65f + 0.35f * (float) Math.sin(System.currentTimeMillis() * 0.01);
-                drawWireBox(poseStack, lines, tp.getX() - 0.03, tp.getY() - 0.03, tp.getZ() - 0.03,
+                addXrayWireBox(xrayLines, tp.getX() - 0.03, tp.getY() - 0.03, tp.getZ() - 0.03,
                         tp.getX() + 1.03, tp.getY() + 1.03, tp.getZ() + 1.03, 1.0f, 0.90f, 0.15f, pulse);
-                drawLine(poseStack, lines, tp.getX() + 0.5, tp.getY() + 1.0, tp.getZ() + 0.5,
-                        tp.getX() + 0.5, tp.getY() + 28.0, tp.getZ() + 0.5, 1.0f, 0.92f, 0.25f, pulse);
-                overlayBoxes.add(new OverlayBox(tp.getX() - 0.01f, tp.getY() - 0.01f, tp.getZ() - 0.01f,
-                        tp.getX() + 1.01f, tp.getY() + 1.01f, tp.getZ() + 1.01f, 1.0f, 0.85f, 0.12f, 0.35f * pulse));
+                xrayLines.add(new XrayLine(tp.getX() + 0.5, tp.getY() + 1.0, tp.getZ() + 0.5,
+                        tp.getX() + 0.5, tp.getY() + 28.0, tp.getZ() + 0.5, 1.0f, 0.94f, 0.25f, pulse));
+                xrayBoxes.add(new OverlayBox(tp.getX() - 0.01f, tp.getY() - 0.01f, tp.getZ() - 0.01f,
+                        tp.getX() + 1.01f, tp.getY() + 1.01f, tp.getZ() + 1.01f, 1.0f, 0.85f, 0.12f, 0.32f * pulse));
             }
+        }
+        if (state.projectionShowAllErrors && proj.active && proj.visible && !proj.positioningMode) {
+            renderXrayAllProjectionIssues(mc, proj, xrayBoxes, xrayLines);
         }
 
         // 8. Mob-Spawn Light Level Overlay
@@ -187,8 +191,112 @@ public final class WorldPreviewRenderer {
             flushNoDepthWriteOverlays(poseStack, overlayBoxes, overlayTris);
         }
 
-        poseStack.popPose();
         buffers.endBatch();
+
+        // Flush X-Ray see-through overlays LAST (depthTest=OFF) so located projection errors are visible through walls!
+        if (!xrayBoxes.isEmpty() || !xrayLines.isEmpty()) {
+            flushXrayOverlays(poseStack, xrayBoxes, xrayLines);
+        }
+
+        poseStack.popPose();
+    }
+
+    private record XrayLine(double x0, double y0, double z0, double x1, double y1, double z1,
+                            float r, float g, float b, float a) {}
+
+    private static void addXrayWireBox(List<XrayLine> out, double x0, double y0, double z0,
+                                       double x1, double y1, double z1, float r, float g, float b, float a) {
+        out.add(new XrayLine(x0, y0, z0, x1, y0, z0, r, g, b, a));
+        out.add(new XrayLine(x1, y0, z0, x1, y0, z1, r, g, b, a));
+        out.add(new XrayLine(x1, y0, z1, x0, y0, z1, r, g, b, a));
+        out.add(new XrayLine(x0, y0, z1, x0, y0, z0, r, g, b, a));
+        out.add(new XrayLine(x0, y1, z0, x1, y1, z0, r, g, b, a));
+        out.add(new XrayLine(x1, y1, z0, x1, y1, z1, r, g, b, a));
+        out.add(new XrayLine(x1, y1, z1, x0, y1, z1, r, g, b, a));
+        out.add(new XrayLine(x0, y1, z1, x0, y1, z0, r, g, b, a));
+        out.add(new XrayLine(x0, y0, z0, x0, y1, z0, r, g, b, a));
+        out.add(new XrayLine(x1, y0, z0, x1, y1, z0, r, g, b, a));
+        out.add(new XrayLine(x1, y0, z1, x1, y1, z1, r, g, b, a));
+        out.add(new XrayLine(x0, y0, z1, x0, y1, z1, r, g, b, a));
+    }
+
+    private static long xrayIssuesCachedAtMs = 0L;
+    private static ClientProjection.IssueSummary xrayIssuesCache =
+            new ClientProjection.IssueSummary(List.of(), List.of(), List.of());
+
+    public static void invalidateXrayIssues() {
+        xrayIssuesCachedAtMs = 0L;
+    }
+
+    private static void renderXrayAllProjectionIssues(Minecraft mc, ClientProjection proj,
+                                                      List<OverlayBox> xrayBoxes, List<XrayLine> xrayLines) {
+        long now = System.currentTimeMillis();
+        if (now - xrayIssuesCachedAtMs >= 450L) {
+            xrayIssuesCache = proj.collectIssuesSorted(mc, 200);
+            xrayIssuesCachedAtMs = now;
+        }
+        float pulse = 0.72f + 0.28f * (float) Math.sin(now * 0.008);
+        for (var e : xrayIssuesCache.wrongBlocks()) {
+            BlockPos p = e.pos();
+            addXrayWireBox(xrayLines, p.getX() - 0.015, p.getY() - 0.015, p.getZ() - 0.015,
+                    p.getX() + 1.015, p.getY() + 1.015, p.getZ() + 1.015, 1.0f, 0.22f, 0.22f, 0.95f * pulse);
+            xrayBoxes.add(new OverlayBox(p.getX() - 0.005f, p.getY() - 0.005f, p.getZ() - 0.005f,
+                    p.getX() + 1.005f, p.getY() + 1.005f, p.getZ() + 1.005f, 1.0f, 0.18f, 0.18f, 0.22f * pulse));
+        }
+        for (var e : xrayIssuesCache.wrongStates()) {
+            BlockPos p = e.pos();
+            addXrayWireBox(xrayLines, p.getX() - 0.015, p.getY() - 0.015, p.getZ() - 0.015,
+                    p.getX() + 1.015, p.getY() + 1.015, p.getZ() + 1.015, 1.0f, 0.62f, 0.10f, 0.92f * pulse);
+            xrayBoxes.add(new OverlayBox(p.getX() - 0.005f, p.getY() - 0.005f, p.getZ() - 0.005f,
+                    p.getX() + 1.005f, p.getY() + 1.005f, p.getZ() + 1.005f, 1.0f, 0.58f, 0.10f, 0.18f * pulse));
+        }
+        boolean hasErrors = !xrayIssuesCache.wrongBlocks().isEmpty() || !xrayIssuesCache.wrongStates().isEmpty();
+        int missingLimit = hasErrors ? Math.min(60, xrayIssuesCache.missing().size()) : Math.min(200, xrayIssuesCache.missing().size());
+        for (int i = 0; i < missingLimit; i++) {
+            BlockPos p = xrayIssuesCache.missing().get(i).pos();
+            addXrayWireBox(xrayLines, p.getX() - 0.01, p.getY() - 0.01, p.getZ() - 0.01,
+                    p.getX() + 1.01, p.getY() + 1.01, p.getZ() + 1.01, 0.25f, 0.92f, 1.0f, 0.78f * pulse);
+            if (i < 60) {
+                xrayBoxes.add(new OverlayBox(p.getX(), p.getY(), p.getZ(),
+                        p.getX() + 1f, p.getY() + 1f, p.getZ() + 1f, 0.22f, 0.85f, 1.0f, 0.12f * pulse));
+            }
+        }
+    }
+
+    private static void flushXrayOverlays(PoseStack ps, List<OverlayBox> boxes, List<XrayLine> lines) {
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.disableDepthTest();
+        RenderSystem.depthMask(false);
+        RenderSystem.disableCull();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+
+        Tesselator tess = Tesselator.getInstance();
+        BufferBuilder bb = tess.getBuilder();
+        Matrix4f mat = ps.last().pose();
+
+        if (!boxes.isEmpty()) {
+            bb.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+            for (OverlayBox b : boxes) {
+                emitShadedCube(mat, bb, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, b.r, b.g, b.b, b.a);
+            }
+            tess.end();
+        }
+        if (!lines.isEmpty()) {
+            RenderSystem.lineWidth(2.0f);
+            bb.begin(VertexFormat.Mode.DEBUG_LINES, DefaultVertexFormat.POSITION_COLOR);
+            for (XrayLine l : lines) {
+                bb.vertex(mat, (float) l.x0, (float) l.y0, (float) l.z0).color(l.r, l.g, l.b, l.a).endVertex();
+                bb.vertex(mat, (float) l.x1, (float) l.y1, (float) l.z1).color(l.r, l.g, l.b, l.a).endVertex();
+            }
+            tess.end();
+            RenderSystem.lineWidth(1.0f);
+        }
+
+        RenderSystem.enableDepthTest();
+        RenderSystem.depthMask(true);
+        RenderSystem.enableCull();
+        RenderSystem.disableBlend();
     }
 
     /**
@@ -571,50 +679,58 @@ public final class WorldPreviewRenderer {
 
         ClientState.GhostMesh mesh = state.getLiveGhostMesh();
 
-        boolean geometry=state.liveSubMode==ClientState.LiveSubMode.GEOMETRY;
-        if (geometry && (showWire || mesh.minBound==null)) drawSurface(ps,lines,state.geoParams,triangles,
-                q==2 || mesh.minBound==null);
-        if (showWire && !mesh.outline.isEmpty()) {
-            boolean carve=state.liveSubMode==ClientState.LiveSubMode.EXTRUDE && state.extrudeDepth<0;
-            int stride=(mesh.outline.size()+23999)/24000;
-            for (int i=0;i<mesh.outline.size();i+=stride) {
-                var edge=mesh.outline.get(i);
-                var a=edge.start();
-                var b=edge.end();
-                drawLine(ps,lines,a.getX(),a.getY(),a.getZ(),b.getX(),b.getY(),b.getZ(),
-                        carve?1f:.3f,carve?.36f:.95f,carve?.32f:1f,.88f);
-            }
-        }
-
+        // Render translucent ghost blocks FIRST, then draw crisp geometry/outline wireframe ON TOP
+        // so GhostMeshVbo's Z-prepass NEVER slices or hides the 3D skeleton wireframe!
         if (showTex) {
             GhostMeshVbo.renderLiveMesh(ps, projMat, mesh, 0, 0, 0, 0.58f);
+        }
+
+        List<XrayLine> wireOverlay = new ArrayList<>();
+        boolean geometry = state.liveSubMode == ClientState.LiveSubMode.GEOMETRY;
+        if (geometry && (showWire || mesh.minBound == null)) {
+            drawSurfaceOverlay(wireOverlay, state.geoParams, triangles, q == 2 || mesh.minBound == null);
+        }
+        if (showWire && !mesh.outline.isEmpty()) {
+            boolean carve = state.liveSubMode == ClientState.LiveSubMode.EXTRUDE && state.extrudeDepth < 0;
+            int stride = (mesh.outline.size() + 23999) / 24000;
+            for (int i = 0; i < mesh.outline.size(); i += stride) {
+                var edge = mesh.outline.get(i);
+                var a = edge.start();
+                var b = edge.end();
+                wireOverlay.add(new XrayLine(a.getX(), a.getY(), a.getZ(), b.getX(), b.getY(), b.getZ(),
+                        carve ? 1f : .3f, carve ? .36f : .95f, carve ? .32f : 1f, .86f));
+            }
+        }
+        if (!wireOverlay.isEmpty()) {
+            flushXrayOverlays(ps, List.of(), wireOverlay);
         }
     }
 
     private static net.minecraft.nbt.CompoundTag surfaceKey;
     private static com.worldsculpt.common.GeometrySurface surface;
 
-    private static void drawSurface(PoseStack ps,VertexConsumer lines,GeometryParams p,List<OverlayTri> triangles,boolean fill) {
-        var key=p.toTag();
+    private static void drawSurfaceOverlay(List<XrayLine> lines, GeometryParams p, List<OverlayTri> triangles, boolean fill) {
+        var key = p.toTag();
         key.remove("origin");
-        key.putLong("endPos",p.shapeType==GeometryParams.SHAPE_LINE_CURVE?p.endPos.subtract(p.origin).asLong():0);
+        key.putLong("endPos", p.shapeType == GeometryParams.SHAPE_LINE_CURVE ? p.endPos.subtract(p.origin).asLong() : 0);
         if (!key.equals(surfaceKey)) {
-            surface=new com.worldsculpt.common.GeometrySurface(p);
-            surfaceKey=key;
+            surface = new com.worldsculpt.common.GeometrySurface(p);
+            surfaceKey = key;
         }
-        var base=Vec3.atCenterOf(p.origin);
-        boolean hug=p.shapeType==GeometryParams.SHAPE_LINE_CURVE && p.terrainHug;
-        for (var e:surface.edges) {
-            var a=surfacePoint(e.a(),base,hug);
-            var b=surfacePoint(e.b(),base,hug);
-            drawLine(ps,lines,a.x,a.y,a.z,b.x,b.y,b.z,e.accent()?.88f:.22f,.95f,1f,e.accent()?.98f:.68f);
+        var base = Vec3.atCenterOf(p.origin);
+        boolean hug = p.shapeType == GeometryParams.SHAPE_LINE_CURVE && p.terrainHug;
+        for (var e : surface.edges) {
+            var a = surfacePoint(e.a(), base, hug);
+            var b = surfacePoint(e.b(), base, hug);
+            lines.add(new XrayLine(a.x, a.y, a.z, b.x, b.y, b.z,
+                    e.accent() ? .88f : .22f, .95f, 1f, e.accent() ? .96f : .72f));
         }
-        if (fill) for (var f:surface.faces) {
-            var a=surfacePoint(f.a(),base,hug);
-            var b=surfacePoint(f.b(),base,hug);
-            var c=surfacePoint(f.c(),base,hug);
-            triangles.add(new OverlayTri((float)a.x,(float)a.y,(float)a.z,(float)b.x,(float)b.y,(float)b.z,
-                    (float)c.x,(float)c.y,(float)c.z,.12f,.54f+.4f*f.light(),1f,.055f+.085f*f.light()));
+        if (fill) for (var f : surface.faces) {
+            var a = surfacePoint(f.a(), base, hug);
+            var b = surfacePoint(f.b(), base, hug);
+            var c = surfacePoint(f.c(), base, hug);
+            triangles.add(new OverlayTri((float) a.x, (float) a.y, (float) a.z, (float) b.x, (float) b.y, (float) b.z,
+                    (float) c.x, (float) c.y, (float) c.z, .12f, .54f + .4f * f.light(), 1f, .055f + .085f * f.light()));
         }
     }
 
@@ -629,18 +745,53 @@ public final class WorldPreviewRenderer {
 
     // ==================== 4. TERRAIN BRUSH & SHATTER PROJECTION ====================
 
+    private static long brushPreviewKey = 0L;
+    private static List<BlockPos> brushPreviewCells = List.of();
+    private static boolean brushPreviewOverflow = false;
+
     private static void renderBrushPreview(PoseStack ps, MultiBufferSource.BufferSource buffers, ClientState state,
                                            List<OverlayBox> overlayBoxes) {
         if (PaletteStorage.get().previewQuality == 3) return;
-        BlockHitResult hit = ClientState.raytraceBlock(72.0);
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) return;
+        BlockHitResult hit = state.waterToolActive
+                ? raytraceIncludingFluid(mc, 72.0, state.floodMode == 1)
+                : ClientState.raytraceBlock(72.0);
         if (hit == null) return;
         BlockPos center = hit.getBlockPos();
         double cx = center.getX() + 0.5, cy = center.getY() + 0.5, cz = center.getZ() + 0.5;
-        double r = state.brushRadius + 0.5;
-
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
 
-        if (state.brushType == ClientState.BRUSH_BIOME && PaletteStorage.get().shape==0) {
+        // Safe Water Tool Mode (注水 / 连通抽水) real-time BFS volume preview!
+        if (state.waterToolActive) {
+            BlockPos start = state.floodMode == 0 ? center.relative(hit.getDirection()) : center;
+            int rad = Math.max(4, Math.min(64, state.floodRadius));
+            int depth = Math.max(1, Math.min(32, state.floodDepth));
+            long key = 0x574154L ^ start.asLong() * 31L
+                    ^ (state.floodMode * 131L) ^ (rad * 997L) ^ (depth * 4099L)
+                    ^ (state.drainClearPlants ? 17L : 0L) ^ (state.drainClearWaterlogged ? 37L : 0L)
+                    ^ ((System.currentTimeMillis() / 350L) * 7L);
+            if (key != brushPreviewKey) {
+                brushPreviewKey = key;
+                computeWaterPreview(mc.level, start, state.floodMode, rad, depth,
+                        state.drainClearPlants, state.drainClearWaterlogged);
+            }
+            float wr = state.floodMode == 0 ? (brushPreviewOverflow ? 1.0f : 0.16f) : 1.0f;
+            float wg = state.floodMode == 0 ? (brushPreviewOverflow ? 0.42f : 0.68f) : 0.48f;
+            float wb = state.floodMode == 0 ? (brushPreviewOverflow ? 0.25f : 1.0f) : 0.16f;
+            drawWireBox(ps, lines, start.getX() - 0.02, start.getY() - 0.02, start.getZ() - 0.02,
+                    start.getX() + 1.02, start.getY() + 1.02, start.getZ() + 1.02, wr, wg, wb, 0.98f);
+            drawHorizontalEllipse(ps, lines, start.getX() + 0.5, start.getY() + 0.98, start.getZ() + 0.5,
+                    rad + 0.5, rad + 0.5, 48, wr, wg, wb, brushPreviewOverflow ? 0.95f : 0.52f);
+            for (BlockPos p : brushPreviewCells) {
+                overlayBoxes.add(new OverlayBox(p.getX() + 0.02f, p.getY() + 0.02f, p.getZ() + 0.02f,
+                        p.getX() + 0.98f, p.getY() + 0.98f, p.getZ() + 0.98f, wr, wg, wb, 0.28f));
+            }
+            return;
+        }
+
+        double r = state.brushRadius + 0.5;
+        if (state.brushType == ClientState.BRUSH_BIOME && PaletteStorage.get().shape == 0) {
             drawWireBox(ps, lines, center.getX() - 0.01, center.getY() - 0.01, center.getZ() - 0.01,
                     center.getX() + 1.01, center.getY() + 1.01, center.getZ() + 1.01, 0.35f, 1.0f, 0.78f, 0.95f);
             if (state.biomeBrush3D) {
@@ -704,27 +855,23 @@ public final class WorldPreviewRenderer {
         drawWireBox(ps, lines, center.getX() - 0.01, center.getY() - 0.01, center.getZ() - 0.01,
                 center.getX() + 1.01, center.getY() + 1.01, center.getZ() + 1.01, 1f, 1f, 1f, 0.9f);
 
-        var prefs=PaletteStorage.get();
-        if (state.brushType==10) {
-            var start=center.relative(hit.getDirection());
-            drawHorizontalEllipse(ps,lines,start.getX()+.5,start.getY()+1,start.getZ()+.5,r,r,48,cr,cg,cb,.9f);
-            drawHorizontalEllipse(ps,lines,start.getX()+.5,start.getY()+1-prefs.floodDepth,start.getZ()+.5,r,r,48,cr,cg,cb,.4f);
-            return;
-        }
-        if (prefs.shape!=0) {
-            int size=state.brushRadius;
-            var brush=new com.worldsculpt.common.BrushShape(prefs.shape,center.getX(),center.getZ(),size);
-            for(int i=-size;i<=size;i++) for(int j=-size;j<=size;j++) {
-                if (!brush.contains(i,0,j)) continue;
-                double x=cx+i-.5,z=cz+j-.5;
-                if (!brush.contains(i-1,0,j)) drawLine(ps,lines,x,cy,z,x,cy,z+1,cr,cg,cb,.95f);
-                if (!brush.contains(i+1,0,j)) drawLine(ps,lines,x+1,cy,z,x+1,cy,z+1,cr,cg,cb,.95f);
-                if (!brush.contains(i,0,j-1)) drawLine(ps,lines,x,cy,z,x+1,cy,z,cr,cg,cb,.95f);
-                if (!brush.contains(i,0,j+1)) drawLine(ps,lines,x,cy,z+1,x+1,cy,z+1,cr,cg,cb,.95f);
+        var prefs = PaletteStorage.get();
+        if (state.brushType == 10) {
+            var start = center.relative(hit.getDirection());
+            drawHorizontalEllipse(ps, lines, start.getX() + .5, start.getY() + 1, start.getZ() + .5, r, r, 48, cr, cg, cb, .9f);
+            drawHorizontalEllipse(ps, lines, start.getX() + .5, start.getY() + 1 - prefs.floodDepth, start.getZ() + .5, r, r, 48, cr, cg, cb, .4f);
+        } else if (prefs.shape != 0) {
+            int size = state.brushRadius;
+            var brush = new com.worldsculpt.common.BrushShape(prefs.shape, center.getX(), center.getZ(), size);
+            for (int i = -size; i <= size; i++) for (int j = -size; j <= size; j++) {
+                if (!brush.contains(i, 0, j)) continue;
+                double x = cx + i - .5, z = cz + j - .5;
+                if (!brush.contains(i - 1, 0, j)) drawLine(ps, lines, x, cy, z, x, cy, z + 1, cr, cg, cb, .95f);
+                if (!brush.contains(i + 1, 0, j)) drawLine(ps, lines, x + 1, cy, z, x + 1, cy, z + 1, cr, cg, cb, .95f);
+                if (!brush.contains(i, 0, j - 1)) drawLine(ps, lines, x, cy, z, x + 1, cy, z, cr, cg, cb, .95f);
+                if (!brush.contains(i, 0, j + 1)) drawLine(ps, lines, x, cy, z + 1, x + 1, cy, z + 1, cr, cg, cb, .95f);
             }
-            return;
-        }
-        if (state.brushType == 1 || state.brushType == 3 || state.brushType == 4 || state.brushType == 6 || state.brushType == 11) {
+        } else if (state.brushType == 1 || state.brushType == 3 || state.brushType == 4 || state.brushType == 6 || state.brushType == 11) {
             drawHorizontalEllipse(ps, lines, cx, cy, cz, r, r, 36, cr, cg, cb, 0.92f);
             drawHorizontalEllipse(ps, lines, cx, cy + 1.0, cz, r * 0.5, r * 0.5, 24, cr, cg, cb, 0.45f);
         } else {
@@ -732,6 +879,210 @@ public final class WorldPreviewRenderer {
             drawVerticalEllipseXY(ps, lines, cx, cy, cz, r, r, 36, cr, cg, cb, 0.72f);
             drawVerticalEllipseZY(ps, lines, cx, cy, cz, r, r, 36, cr, cg, cb, 0.72f);
         }
+
+        // Real-time 3D cached affected-cell preview for terrain brushes (v3.1.1)!
+        if (prefs.previewQuality != 2) {
+            long bKey = center.asLong() * 37L ^ (hit.getDirection().ordinal() * 131L)
+                    ^ (state.brushType * 997L) ^ (state.brushRadius * 4099L)
+                    ^ (state.brushStrength * 7919L) ^ (prefs.shape * 104729L)
+                    ^ (state.brushMaskMode * 13L) ^ (state.brushMaskSteep ? 29L : 0L)
+                    ^ (prefs.floodDepth * 53L) ^ (prefs.overlay * 97L)
+                    ^ ((System.currentTimeMillis() / 300L) * 3L);
+            if (bKey != brushPreviewKey) {
+                brushPreviewKey = bKey;
+                computeBrushPreview(mc.level, center, hit.getDirection(), state, prefs);
+            }
+            for (BlockPos p : brushPreviewCells) {
+                overlayBoxes.add(new OverlayBox(p.getX() + 0.01f, p.getY() + 0.01f, p.getZ() + 0.01f,
+                        p.getX() + 0.99f, p.getY() + 0.99f, p.getZ() + 0.99f, cr, cg, cb, 0.22f));
+            }
+        }
+    }
+
+    @javax.annotation.Nullable
+    private static BlockHitResult raytraceIncludingFluid(Minecraft mc, double reach, boolean hitFluids) {
+        if (mc.player == null || mc.level == null) return null;
+        Vec3 eye = mc.player.getEyePosition(1.0f);
+        Vec3 end = eye.add(mc.player.getViewVector(1.0f).scale(reach));
+        net.minecraft.world.level.ClipContext.Fluid mode = hitFluids
+                ? net.minecraft.world.level.ClipContext.Fluid.ANY
+                : net.minecraft.world.level.ClipContext.Fluid.NONE;
+        BlockHitResult res = mc.level.clip(new net.minecraft.world.level.ClipContext(
+                eye, end, net.minecraft.world.level.ClipContext.Block.OUTLINE, mode, mc.player));
+        return res.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK ? res : null;
+    }
+
+    private static void computeWaterPreview(net.minecraft.world.level.Level level, BlockPos start,
+                                            int mode, int radius, int depth,
+                                            boolean clearPlants, boolean clearWaterlogged) {
+        final int maxCells = 1200;
+        List<BlockPos> cells = new ArrayList<>();
+        boolean overflow = false;
+        int maxRadSq = radius * radius;
+        java.util.ArrayDeque<BlockPos> q = new java.util.ArrayDeque<>();
+        java.util.HashSet<BlockPos> vis = new java.util.HashSet<>();
+
+        if (mode == 0) {
+            int waterY = start.getY();
+            int minY = Math.max(level.getMinBuildHeight(), waterY - depth + 1);
+            q.add(start);
+            vis.add(start);
+            while (!q.isEmpty() && cells.size() < maxCells) {
+                BlockPos cur = q.poll();
+                if (!level.isInWorldBounds(cur) || cur.getY() > waterY || cur.getY() < minY) continue;
+                int dx = cur.getX() - start.getX(), dz = cur.getZ() - start.getZ();
+                if (dx * dx + dz * dz > maxRadSq) { overflow = true; continue; }
+                BlockState st = level.getBlockState(cur);
+                if (!st.isAir() && !st.canBeReplaced() && st.getBlock() != net.minecraft.world.level.block.Blocks.WATER) continue;
+                if (st.getBlock() != net.minecraft.world.level.block.Blocks.WATER) cells.add(cur);
+                for (BlockPos n : new BlockPos[]{cur.north(), cur.south(), cur.east(), cur.west(), cur.below()}) {
+                    if (n.getY() >= minY && vis.add(n)) q.add(n);
+                }
+            }
+        } else {
+            BlockPos seed = null;
+            if (isClientDrainable(level.getBlockState(start), clearPlants, clearWaterlogged)) seed = start;
+            else {
+                for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
+                    BlockPos n = start.relative(d);
+                    if (isClientDrainable(level.getBlockState(n), clearPlants, clearWaterlogged)) { seed = n; break; }
+                }
+            }
+            if (seed != null) {
+                int minY = Math.max(level.getMinBuildHeight(), seed.getY() - depth);
+                int maxY = Math.min(level.getMaxBuildHeight() - 1, seed.getY() + depth);
+                q.add(seed);
+                vis.add(seed);
+                while (!q.isEmpty() && cells.size() < maxCells) {
+                    BlockPos cur = q.poll();
+                    if (!level.isInWorldBounds(cur) || cur.getY() < minY || cur.getY() > maxY) continue;
+                    int dx = cur.getX() - seed.getX(), dz = cur.getZ() - seed.getZ();
+                    if (dx * dx + dz * dz > maxRadSq) continue;
+                    BlockState st = level.getBlockState(cur);
+                    if (!isClientDrainable(st, clearPlants, clearWaterlogged)) continue;
+                    cells.add(cur);
+                    for (BlockPos n : new BlockPos[]{cur.north(), cur.south(), cur.east(), cur.west(), cur.above(), cur.below()}) {
+                        if (n.getY() >= minY && n.getY() <= maxY && vis.add(n)) q.add(n);
+                    }
+                }
+            }
+        }
+        brushPreviewCells = cells;
+        brushPreviewOverflow = overflow;
+    }
+
+    private static boolean isClientDrainable(BlockState st, boolean clearPlants, boolean clearWaterlogged) {
+        var b = st.getBlock();
+        if (b == net.minecraft.world.level.block.Blocks.WATER) return true;
+        if (clearPlants && (b == net.minecraft.world.level.block.Blocks.KELP
+                || b == net.minecraft.world.level.block.Blocks.KELP_PLANT
+                || b == net.minecraft.world.level.block.Blocks.SEAGRASS
+                || b == net.minecraft.world.level.block.Blocks.TALL_SEAGRASS)) return true;
+        return clearWaterlogged
+                && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+    }
+
+    private static void computeBrushPreview(net.minecraft.world.level.Level level, BlockPos center,
+                                            net.minecraft.core.Direction face, ClientState state,
+                                            PaletteStorage.StorageData prefs) {
+        final int maxCells = 900;
+        List<BlockPos> out = new ArrayList<>();
+        int r = Math.min(18, state.brushRadius);
+        var shape = new com.worldsculpt.common.BrushShape(prefs.shape, center.getX(), center.getZ(), r);
+
+        if (state.brushType == 10) {
+            // Flood fill brush exact cavity preview
+            BlockPos start = center.relative(face);
+            int maxRadSq = state.brushRadius * state.brushRadius;
+            int minY = Math.max(level.getMinBuildHeight(), start.getY() - prefs.floodDepth + 1);
+            java.util.ArrayDeque<BlockPos> q = new java.util.ArrayDeque<>();
+            java.util.HashSet<BlockPos> vis = new java.util.HashSet<>();
+            q.add(start);
+            vis.add(start);
+            while (!q.isEmpty() && out.size() < maxCells) {
+                BlockPos cur = q.poll();
+                if (!level.isInWorldBounds(cur) || cur.getY() > start.getY() || cur.getY() < minY) continue;
+                int dx = cur.getX() - start.getX(), dz = cur.getZ() - start.getZ();
+                if (dx * dx + dz * dz > maxRadSq) continue;
+                BlockState st = level.getBlockState(cur);
+                boolean ok = st.getFluidState().isEmpty()
+                        ? (st.isAir() || st.canBeReplaced())
+                        : (prefs.floodLiquids && st.is(net.minecraft.world.level.block.Blocks.WATER));
+                if (!ok) continue;
+                out.add(cur);
+                for (BlockPos n : new BlockPos[]{cur.north(), cur.south(), cur.east(), cur.west(), cur.below()}) {
+                    if (n.getY() >= minY && vis.add(n)) q.add(n);
+                }
+            }
+        } else if (state.brushType == 0 || state.brushType == 9) {
+            // Sphere / Rock 3D shell preview
+            int step = r > 10 ? 2 : 1;
+            for (int dy = -r; dy <= r && out.size() < maxCells; dy += step) {
+                for (int dz = -r; dz <= r && out.size() < maxCells; dz += step) {
+                    for (int dx = -r; dx <= r && out.size() < maxCells; dx += step) {
+                        if (!shape.contains(dx, dy, dz)) continue;
+                        // Keep outer shell visible for readability
+                        boolean inner = Math.abs(dx) < r && Math.abs(dy) < r && Math.abs(dz) < r
+                                && shape.contains(dx + 1, dy, dz) && shape.contains(dx - 1, dy, dz)
+                                && shape.contains(dx, dy + 1, dz) && shape.contains(dx, dy - 1, dz)
+                                && shape.contains(dx, dy, dz + 1) && shape.contains(dx, dy, dz - 1);
+                        if (inner) continue;
+                        BlockPos p = center.offset(dx, dy, dz);
+                        BlockState cur = level.getBlockState(p);
+                        if (state.brushMaskMode == 1 && !cur.isAir()) continue;
+                        if (state.brushMaskMode == 2 && cur.isAir()) continue;
+                        out.add(p);
+                    }
+                }
+            }
+        } else if (state.brushType == 1) {
+            // Cylinder preview
+            int halfH = Math.max(1, state.brushStrength);
+            for (int dy = -halfH; dy <= halfH && out.size() < maxCells; dy++) {
+                for (int dz = -r; dz <= r && out.size() < maxCells; dz++) {
+                    for (int dx = -r; dx <= r && out.size() < maxCells; dx++) {
+                        if (!shape.contains(dx, 0, dz)) continue;
+                        boolean inner = dy > -halfH && dy < halfH
+                                && shape.contains(dx + 1, 0, dz) && shape.contains(dx - 1, 0, dz)
+                                && shape.contains(dx, 0, dz + 1) && shape.contains(dx, 0, dz - 1);
+                        if (inner) continue;
+                        BlockPos p = center.offset(dx, dy, dz);
+                        BlockState cur = level.getBlockState(p);
+                        if (state.brushMaskMode == 1 && !cur.isAir()) continue;
+                        if (state.brushMaskMode == 2 && cur.isAir()) continue;
+                        out.add(p);
+                    }
+                }
+            }
+        } else {
+            // Terrain surface brushes (Smooth/Raise/Lower/Erode/Flatten/SurfacePaint/SlopePaint/Scatter)
+            int step = r > 12 ? 2 : 1;
+            for (int dz = -r; dz <= r && out.size() < maxCells; dz += step) {
+                for (int dx = -r; dx <= r && out.size() < maxCells; dx += step) {
+                    if (!shape.contains(dx, 0, dz)) continue;
+                    int wx = center.getX() + dx, wz = center.getZ() + dz;
+                    int topY = Integer.MIN_VALUE;
+                    for (int y = Math.min(level.getMaxBuildHeight() - 1, center.getY() + r + 4);
+                         y >= Math.max(level.getMinBuildHeight(), center.getY() - r - 4); y--) {
+                        BlockPos p = new BlockPos(wx, y, wz);
+                        BlockState s = level.getBlockState(p);
+                        if (!s.isAir() && !s.canBeReplaced() && s.getFluidState().isEmpty()) {
+                            topY = y;
+                            break;
+                        }
+                    }
+                    if (topY == Integer.MIN_VALUE) continue;
+                    if (state.brushType == 3 || state.brushType == 11 || (state.brushType == 7 && prefs.overlay == 1)) {
+                        out.add(new BlockPos(wx, topY + 1, wz));
+                    } else {
+                        out.add(new BlockPos(wx, topY, wz));
+                    }
+                }
+            }
+        }
+        brushPreviewCells = out;
+        brushPreviewOverflow = false;
     }
 
     private record Seam(int x,int y,int z,int dx,int dy,int dz) {}

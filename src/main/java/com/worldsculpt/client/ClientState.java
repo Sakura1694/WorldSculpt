@@ -278,6 +278,7 @@ public final class ClientState {
     // Persistent UI memory (prevents sub-tabs from resetting on screen reopen!)
     public int lastTab = 0;
     public int lastBlueprintSubTab = 0;
+    public int lastProjectionSubTab = 0; // 0=施工控制, 1=定位与分区
     public int lastBuildSubTab = 0;
     public int displaySubMode = 0;
     public int lastArraySubTab = 0;
@@ -288,6 +289,12 @@ public final class ClientState {
     public int adjustAmount = 1;
     public int smoothIterations = 2;
     public String selectedBiome = "minecraft:plains";
+    public boolean materialListSortAscending = false; // false=多→少(默认), true=少→多
+    public double mixWeightStep = 5.0; // Weight scroll step: 0.1, 0.5, 1, 5, 10
+    public int floodDepth = 8; // Safe default flood water max depth (1..32)
+    public boolean drainClearPlants = true; // Drain kelp/seagrass
+    public boolean drainClearWaterlogged = false; // Protect decorative waterlogged blocks by default
+    public boolean waterToolActive = false; // Active 3D water flood/drain preview & click mode
 
     // Cached Ghost Meshes & OBBs
     private GhostMesh blueprintMesh = new GhostMesh();
@@ -363,6 +370,7 @@ public final class ClientState {
     /** Closes the active display paste preview; if keepClipboard=true (copy mode), Ctrl+V can re-summon it anytime. */
     public void exitToolMode() {
         toolMode=ToolMode.NORMAL;
+        waterToolActive = false;
         dismissDisplayPreview(false);
         showToast("已回到常规建造模式",false);
     }
@@ -411,6 +419,9 @@ public final class ClientState {
     public final List<MissingBlockEntry> missingBlocks = new ArrayList<>();
     @Nullable public BlockPos nearestProjectionTarget = null;
     public long nearestProjectionTargetUntilMs = 0L;
+    public boolean projectionShowAllErrors = false;
+    public int projectionLocateCycleIdx = 0;
+    public long projectionLocateLastClickMs = 0L;
 
     public void applyDisplayState(S2CDisplayStatePacket pkt) {
         if (pkt.kind == S2CDisplayStatePacket.KIND_SELECT_IDS) {
@@ -636,14 +647,14 @@ public final class ClientState {
         if (blockId == null || blockId.isEmpty()) return;
         for (PaletteStorage.WeightedBlock wb : activePattern) {
             if (wb.blockId.equals(blockId)) {
-                wb.weight = Math.min(200, wb.weight + 25);
+                wb.weight = Math.min(200.0, Math.round((wb.weight + mixWeightStep) * 10.0) / 10.0);
                 PaletteStorage.recordRecent(blockId);
                 markLiveDirty();
                 return;
             }
         }
         if (activePattern.size() < 8) {
-            activePattern.add(new PaletteStorage.WeightedBlock(blockId, 50));
+            activePattern.add(new PaletteStorage.WeightedBlock(blockId, 50.0));
             PaletteStorage.recordRecent(blockId);
             markLiveDirty();
         }
@@ -661,14 +672,14 @@ public final class ClientState {
     public String buildPatternString() {
         if (activePattern.isEmpty()) return "minecraft:stone";
         if (activePattern.size() == 1) return activePattern.get(0).blockId;
-        int totalWeight = 0;
-        for (PaletteStorage.WeightedBlock wb : activePattern) totalWeight += Math.max(1, wb.weight);
+        double totalWeight = 0.0;
+        for (PaletteStorage.WeightedBlock wb : activePattern) totalWeight += Math.max(0.1, wb.weight);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < activePattern.size(); i++) {
             PaletteStorage.WeightedBlock wb = activePattern.get(i);
             if (i > 0) sb.append(',');
-            double pct = (Math.max(1, wb.weight) * 100.0) / totalWeight;
-            sb.append(String.format(java.util.Locale.ROOT, "%.1f%%%s", pct, wb.blockId));
+            double pct = (Math.max(0.1, wb.weight) * 100.0) / totalWeight;
+            sb.append(String.format(java.util.Locale.ROOT, "%.2f%%%s", pct, wb.blockId));
         }
         return sb.toString();
     }
@@ -682,13 +693,14 @@ public final class ClientState {
     public BlockState sampleActivePatternState(BlockPos pos) {
         if (activePattern.isEmpty()) return Blocks.STONE_BRICKS.defaultBlockState();
         if (activePattern.size() == 1) return parseBlockState(activePattern.get(0).blockId);
-        int total = 0;
-        for (PaletteStorage.WeightedBlock wb : activePattern) total += Math.max(1, wb.weight);
+        double total = 0.0;
+        for (PaletteStorage.WeightedBlock wb : activePattern) total += Math.max(0.1, wb.weight);
         long h = pos.getX() * 73428767L ^ pos.getY() * 912931L ^ pos.getZ() * 19349663L;
-        int r = Math.floorMod((int) (h ^ (h >>> 16)), Math.max(1, total));
-        int acc = 0;
+        int totalTenths = Math.max(1, (int) Math.round(total * 10.0));
+        double r = Math.floorMod((int) (h ^ (h >>> 16)), totalTenths) / 10.0;
+        double acc = 0.0;
         for (PaletteStorage.WeightedBlock wb : activePattern) {
-            acc += Math.max(1, wb.weight);
+            acc += Math.max(0.1, wb.weight);
             if (r < acc) return parseBlockState(wb.blockId);
         }
         return parseBlockState(activePattern.get(0).blockId);

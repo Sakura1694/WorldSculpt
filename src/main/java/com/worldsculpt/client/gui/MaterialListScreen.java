@@ -88,52 +88,93 @@ public class MaterialListScreen extends Screen {
             }
             out.add(r);
         }
+        boolean asc = ClientState.get().materialListSortAscending;
+        out.sort((a, b) -> {
+            int pa = missingOnly ? a.missing() : a.totalNeeded();
+            int pb = missingOnly ? b.missing() : b.totalNeeded();
+            int cmp = asc ? Integer.compare(pa, pb) : Integer.compare(pb, pa);
+            if (cmp != 0) return cmp;
+            int cmp2 = asc ? Integer.compare(a.totalNeeded(), b.totalNeeded()) : Integer.compare(b.totalNeeded(), a.totalNeeded());
+            if (cmp2 != 0) return cmp2;
+            return a.displayName().compareTo(b.displayName());
+        });
         this.filteredRows = out;
         int maxScroll = Math.max(0, filteredRows.size() - visibleRows());
         if (scrollOffset > maxScroll) scrollOffset = maxScroll;
     }
 
+    private List<net.minecraft.util.FormattedCharSequence> currentBannerLines(ClientProjection proj) {
+        if (proj.materialStockWarning == null || proj.materialStockWarning.isEmpty()) return List.of();
+        String prefix = proj.materialStockIncomplete ? "§c⚠ " : "§eℹ ";
+        return font.split(Component.literal(prefix + proj.materialStockWarning), Math.max(80, pw - 28));
+    }
+
+    private int updateDynamicListBounds(ClientProjection proj) {
+        List<net.minecraft.util.FormattedCharSequence> lines = currentBannerLines(proj);
+        int bannerH = lines.isEmpty() ? 0 : (lines.size() * 10 + 8);
+        listX = px + 10;
+        listY = py + (bannerH > 0 ? (60 + bannerH + 4) : 60);
+        listW = pw - 20;
+        listH = Math.max(ROW_H * 2, (py + ph - 30) - listY);
+        int maxScroll = Math.max(0, filteredRows.size() - visibleRows());
+        if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+        return bannerH;
+    }
+
     @Override
     protected void init() {
         clearWidgets();
-        pw = Math.min(440, width - 24);
-        ph = Math.min(324, height - 24);
+        pw = Math.min(460, width - 20);
+        ph = Math.min(336, height - 20);
         px = (width - pw) / 2;
         py = (height - ph) / 2;
 
         ClientProjection proj = ClientProjection.get();
         int topBarY = py + 38;
+        int x = px + 10;
         addRenderableWidget(Button.builder(Component.literal(
-                        currentLayerOnly ? ("§e范围:仅第" + (proj.layerY + 1) + "层") : "§b范围:整座建筑"), b -> {
+                        currentLayerOnly ? ("§e第" + (proj.layerY + 1) + "层") : "§b整座建筑"), b -> {
             currentLayerOnly = !currentLayerOnly;
             scrollOffset = 0;
             recomputeReport();
             init();
-        }).bounds(px + 10, topBarY, 96, 17).build());
+        }).bounds(x, topBarY, 58, 17).build());
+        x += 61;
 
-        addRenderableWidget(Button.builder(Component.literal(missingOnly ? "§a仅看缺料" : "显示全部"), b -> {
+        addRenderableWidget(Button.builder(Component.literal(missingOnly ? "§a仅缺料" : "全部"), b -> {
             missingOnly = !missingOnly;
             scrollOffset = 0;
             applyFilter();
             init();
-        }).bounds(px + 110, topBarY, 60, 17).build());
+        }).bounds(x, topBarY, 46, 17).build());
+        x += 49;
 
-        addRenderableWidget(Button.builder(Component.literal("刷新库存"), b -> {
+        boolean asc = ClientState.get().materialListSortAscending;
+        addRenderableWidget(Button.builder(Component.literal(asc ? "§e少→多" : "§b多→少"), b -> {
+            ClientState.get().materialListSortAscending = !ClientState.get().materialListSortAscending;
+            scrollOffset = 0;
+            applyFilter();
+            init();
+        }).bounds(x, topBarY, 46, 17).build());
+        x += 49;
+
+        addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
             recomputeReport();
             ClientState.get().showToast("已重新扫描建筑进度与全部背包/PocketPages库存", false);
-        }).bounds(px + 174, topBarY, 54, 17).build());
+        }).bounds(x, topBarY, 38, 17).build());
+        x += 41;
 
         if (!proj.focusBlockId.isEmpty()) {
-            addRenderableWidget(Button.builder(Component.literal("§e取消聚焦"), b -> {
+            addRenderableWidget(Button.builder(Component.literal("§e消聚焦"), b -> {
                 proj.focusBlockId = "";
                 proj.markDirty();
                 init();
-            }).bounds(px + 232, topBarY, 54, 17).build());
+            }).bounds(x, topBarY, 46, 17).build());
+            x += 49;
         }
 
-        int searchX = proj.focusBlockId.isEmpty() ? (px + 232) : (px + 290);
-        int boxW = Math.max(70, (px + pw - 10) - searchX);
-        EditBox searchBox = new EditBox(font, searchX, topBarY, boxW, 17, Component.literal("搜索材料"));
+        int boxW = Math.max(66, (px + pw - 10) - x);
+        EditBox searchBox = new EditBox(font, x, topBarY, boxW, 17, Component.literal("搜索材料"));
         searchBox.setValue(searchQuery);
         searchBox.setHint(Component.literal(font.plainSubstrByWidth("搜材料(中文/拼音)", Math.max(30, boxW - 10))));
         searchBox.setResponder(s -> {
@@ -143,10 +184,7 @@ public class MaterialListScreen extends Screen {
         });
         addRenderableWidget(searchBox);
 
-        listX = px + 10;
-        listY = py + (proj.materialStockIncomplete ? 76 : 62);
-        listW = pw - 20;
-        listH = ph - (proj.materialStockIncomplete ? 106 : 92);
+        updateDynamicListBounds(proj);
 
         addRenderableWidget(Button.builder(Component.literal("返回面板"), b -> onClose())
                 .bounds(px + pw - 74, py + ph - 24, 64, 18).build());
@@ -178,11 +216,18 @@ public class MaterialListScreen extends Screen {
         int barW = (int) ((pw - 2) * (pct / 100.0));
         if (barW > 0) gg.fill(px + 1, py + 33, px + 1 + barW, py + 35, 0xFF55FF88);
 
-        if (proj.materialStockIncomplete && !proj.materialStockWarning.isEmpty()) {
-            gg.fill(px + 10, py + 58, px + pw - 10, py + 73, 0xCC442B0B);
-            gg.renderOutline(px + 10, py + 58, pw - 20, 15, 0xFFFFB84D);
-            gg.drawString(font, "§e⚠ " + font.plainSubstrByWidth(proj.materialStockWarning, pw - 36),
-                    px + 14, py + 62, 0xFFFFE5B8, false);
+        // Dynamically recompute list bounds every frame so async stock responses NEVER overlap row 1!
+        int bannerH = updateDynamicListBounds(proj);
+        List<net.minecraft.util.FormattedCharSequence> bannerLines = currentBannerLines(proj);
+        if (bannerH > 0 && !bannerLines.isEmpty()) {
+            int bx0 = px + 10, by0 = py + 58, bw = pw - 20;
+            int bg = proj.materialStockIncomplete ? 0xDD4B1C16 : 0xCC3E2B0D;
+            int bd = proj.materialStockIncomplete ? 0xFFFF6E5E : 0xFFFFC14D;
+            gg.fill(bx0, by0, bx0 + bw, by0 + bannerH, bg);
+            gg.renderOutline(bx0, by0, bw, bannerH, bd);
+            for (int li = 0; li < bannerLines.size(); li++) {
+                gg.drawString(font, bannerLines.get(li), bx0 + 5, by0 + 4 + li * 10, 0xFFFFEED0, false);
+            }
         }
 
         // List container

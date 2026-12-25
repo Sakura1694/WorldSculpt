@@ -328,7 +328,153 @@ public final class PocketPagesAdapterTest {
         check(safeWarn.contains("第 6 页") && safeWarn.contains("备份存档") && !safeWarn.contains("切回即可清理"),
                 "Unreadable warning must advise backup/mod-check instead of blind cleanup: " + safeWarn);
 
+        // 8. PocketPages 3.1.2 isolation, countBatch, inspectRecoveryIssues & SurvivalProjectionFill error propagation
+        MockApiV12.reset();
+        PocketPagesAdapter.configureForTest(() -> true, MockApiV12.class.getName(), PocketPagesAdapterTest.class.getClassLoader(), true);
+        player.getInventory().clearContent();
+        // Player has 1 isolated uninstalled-mod entry (non-blocking) + 5 healthy unlocked stone + 4 locked stone
+        MockApiV12.ISSUES.add(new MockApiV12.RecoveryIssue("unreadableStacks", 4, 12, "oldmod:mystic_brick", 32, false,
+                "未注册物品（可能已卸载模组）", "安装原模组后自动恢复，正常材料不受影响"));
+        MockApiV12.STORE.add(new MockApiV1.MutableSlot(0, 9, false, new ItemStack(Items.STONE, 5)));
+        MockApiV12.STORE.add(new MockApiV1.MutableSlot(2, 9, true, new ItemStack(Items.STONE, 4)));
+
+        PlayerInventoryHelper.BatchCountResult isoBatch = PlayerInventoryHelper.countPlainItemsBatch(
+                player, java.util.Set.of(Items.STONE));
+        check(isoBatch.status() == PlayerInventoryHelper.Status.OK, "Isolated missing-mod entry must NOT fail batch count: " + isoBatch);
+        check(isoBatch.stockByItem().get(Items.STONE).available() == 5
+                && isoBatch.stockByItem().get(Items.STONE).locked() == 4
+                && isoBatch.stockByItem().get(Items.STONE).total() == 9, "Isolated batch stock mismatch: " + isoBatch.stockByItem());
+        check(isoBatch.advisory() != null && isoBatch.advisory().contains("隔离") && isoBatch.advisory().contains("/ws invcheck"),
+                "Expected non-blocking isolation advisory, got: " + isoBatch.advisory());
+
+        // Survival fill with anomalous isolated backpack: healthy 5 stone used first, remaining 3 borrowed within credit limit!
+        ProjectionLoanStorage isoLoans = new ProjectionLoanStorage();
+        isoLoans.setCreditLimit(2); // credit cap 2 -> 5 paid + 2 borrowed + 1 missing
+        List<SurvivalProjectionFill.Target> isoTargets = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            isoTargets.add(new SurvivalProjectionFill.Target(
+                    new SurvivalProjectionFill.Cell(new BlockPos(i, 72, 0), net.minecraft.world.level.block.Blocks.STONE.defaultBlockState()), null, 1));
+        }
+        SurvivalProjectionFill.Bill isoBill = new SurvivalProjectionFill.Bill();
+        String isoErr = isoBill.settle(player, isoLoans, Level.OVERWORLD, isoTargets, true, t -> true);
+        check(isoErr == null, "Healthy items must fill despite isolated missing-mod entry: " + isoErr);
+        check(isoBill.paid == 5 && isoBill.borrowed == 2 && isoBill.placed == 7 && isoBill.missing("minecraft:stone") == 1,
+                "Unexpected isolated fill counts: paid=" + isoBill.paid + " borrowed=" + isoBill.borrowed + " placed=" + isoBill.placed);
+
+        // Empty stock with no loan vs loan
+        SurvivalProjectionFill.Bill emptyNoLoan = new SurvivalProjectionFill.Bill();
+        check(emptyNoLoan.settle(player, isoLoans, Level.OVERWORLD, List.of(isoTargets.get(7)), false, t -> true) == null, "Empty no-loan should not error");
+        check(emptyNoLoan.placed == 0 && emptyNoLoan.missing("minecraft:stone") == 1, "Empty no-loan must report 1 missing");
+
+        // Blocking valid pending recovery item -> fail-closed with full readable reason (zero false loan!)
+        MockApiV12.blockingPending = true;
+        SurvivalProjectionFill.Bill blockedBill = new SurvivalProjectionFill.Bill();
+        String blockedErr = blockedBill.settle(player, isoLoans, Level.OVERWORLD, List.of(isoTargets.get(7)), true, t -> true);
+        check(blockedErr != null && blockedErr.contains("待恢复") && blockedErr.contains("/ws invcheck"),
+                "Blocking pending recovery must return detailed Chinese error: " + blockedErr);
+        check(blockedBill.placed == 0 && blockedBill.borrowed == 0, "Blocking recovery must not place or create false loans!");
+
+        // Post-recovery settlement: once blocking clears and player gets stone, repayment settles cleanly!
+        MockApiV12.blockingPending = false;
+        MockApiV12.STORE.add(new MockApiV1.MutableSlot(1, 9, false, new ItemStack(Items.STONE, 10)));
+        ServerSculptEngine.RepayOutcome postRecOut = ServerSculptEngine.executeRepaySettlement(player, isoLoans, "", "req-post-rec");
+        check(!postRecOut.paused() && postRecOut.totalPaid() == 2 && isoLoans.getTotalDebt(pid) == 0,
+                "Post-recovery repayment failed: " + postRecOut);
+
+        // Inspect recovery issues API reflection check
+        var issuesRes = PocketPagesAdapter.inspectRecoveryIssues(player);
+        check(issuesRes != null && issuesRes.size() == 1
+                && "oldmod:mystic_brick".equals(issuesRes.get(0).itemId()), "inspectRecoveryIssues mismatch: " + issuesRes);
+
         PocketPagesAdapter.resetTestHooks();
         System.out.println("POCKETPAGES_ADAPTER_TEST_PASSED");
+    }
+
+    public static final class MockApiV12 {
+        public record Slot(int page, int slot, boolean locked, ItemStack stack) {}
+        public record Stock(long total, long available, long unavailable) {}
+        public record RecoveryIssue(String source, int page, int slot, String itemId, int count, boolean blocking, String reason, String hint) {}
+
+        static final List<MockApiV1.MutableSlot> STORE = new ArrayList<>();
+        static final List<RecoveryIssue> ISSUES = new ArrayList<>();
+        static boolean blockingPending = false;
+
+        static void reset() {
+            STORE.clear();
+            ISSUES.clear();
+            blockingPending = false;
+        }
+
+        public static int getApiVersion() { return 1; }
+        public static int getPageCount(ServerPlayer p) { return 20; }
+
+        public static List<Slot> snapshot(ServerPlayer p) {
+            if (blockingPending) throw new IllegalStateException("Pending item recovery");
+            List<Slot> out = new ArrayList<>();
+            for (var ms : STORE) {
+                if (!ms.stack.isEmpty()) out.add(new Slot(ms.page, ms.slot, ms.locked, ms.stack.copy()));
+            }
+            return List.copyOf(out);
+        }
+
+        public static void forEachStack(ServerPlayer p, Consumer<ItemStack> action) {
+            for (Slot s : snapshot(p)) action.accept(s.stack());
+        }
+
+        public static long count(ServerPlayer p, Predicate<ItemStack> filter) {
+            if (blockingPending) throw new IllegalStateException("Pending item recovery");
+            long sum = 0;
+            for (var ms : STORE) if (!ms.stack.isEmpty() && filter.test(ms.stack.copy())) sum += ms.stack.getCount();
+            return sum;
+        }
+
+        public static <K> java.util.Map<K, Stock> countBatch(
+                ServerPlayer p, java.util.function.Function<ItemStack, K> classifier) {
+            if (blockingPending) throw new IllegalStateException("Pending item recovery");
+            java.util.Map<K, long[]> acc = new java.util.LinkedHashMap<>();
+            for (var ms : STORE) {
+                if (ms.stack.isEmpty()) continue;
+                K key = classifier.apply(ms.stack.copy());
+                if (key == null) continue;
+                long[] c = acc.computeIfAbsent(key, k -> new long[2]);
+                if (ms.locked) c[1] += ms.stack.getCount(); else c[0] += ms.stack.getCount();
+            }
+            java.util.Map<K, Stock> out = new java.util.LinkedHashMap<>();
+            acc.forEach((k, c) -> out.put(k, new Stock(c[0] + c[1], c[0], c[1])));
+            return out;
+        }
+
+        public static List<RecoveryIssue> inspectRecoveryIssues(ServerPlayer p) {
+            return List.copyOf(ISSUES);
+        }
+
+        public static int simulateExtract(ServerPlayer p, Predicate<ItemStack> filter, int amount) {
+            if (blockingPending) throw new IllegalStateException("Pending item recovery");
+            int left = amount;
+            for (var ms : STORE) {
+                if (ms.locked || ms.stack.isEmpty()) continue;
+                if (!filter.test(ms.stack.copy())) continue;
+                int take = Math.min(left, ms.stack.getCount());
+                left -= take;
+                if (left == 0) break;
+            }
+            return amount - left;
+        }
+
+        public static int extract(ServerPlayer p, Predicate<ItemStack> filter, int amount) {
+            if (blockingPending) throw new IllegalStateException("Pending item recovery");
+            if (simulateExtract(p, filter, amount) < amount) return 0;
+            int left = amount;
+            for (var ms : STORE) {
+                if (ms.locked || ms.stack.isEmpty()) continue;
+                if (!filter.test(ms.stack.copy())) continue;
+                int take = Math.min(left, ms.stack.getCount());
+                if (take == ms.stack.getCount()) ms.stack = ItemStack.EMPTY;
+                else ms.stack = ms.stack.copyWithCount(ms.stack.getCount() - take);
+                left -= take;
+                if (left == 0) break;
+            }
+            return amount;
+        }
     }
 }

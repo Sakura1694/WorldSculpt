@@ -4,8 +4,11 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.worldsculpt.client.ClientProjection;
 import com.worldsculpt.client.ClientState;
 import com.worldsculpt.client.PaletteStorage;
+import com.worldsculpt.client.PinyinHelper;
 import com.worldsculpt.client.SculptKeybinds;
+import com.worldsculpt.client.WorldPreviewRenderer;
 import com.worldsculpt.common.DeformUtil;
+import javax.annotation.Nullable;
 import com.worldsculpt.common.GeometryParams;
 import com.worldsculpt.common.NatureGenUtil;
 import com.worldsculpt.common.ShatterUtil;
@@ -214,61 +217,44 @@ public class WorldSculptScreen extends Screen {
             state.showToast("请先开启一个蓝图投影", true);
             return;
         }
-        BlockPos pPos = mc.player.blockPosition();
-        BlockPos bestPos = null;
-        String bestKind = "";
-        double bestDistSq = Double.POSITIVE_INFINITY;
-
-        // 1. Prioritize wrong blocks & wrong states from loaded chunks
-        for (com.worldsculpt.client.ChunkedProjectionVbo.ChunkRenderData c : proj.chunkedVbo.getLoadedChunks()) {
-            for (BlockPos bp : c.wrongBlocks) {
-                double d = bp.distSqr(pPos);
-                if (d < bestDistSq) { bestDistSq = d; bestPos = bp; bestKind = "错放方块"; }
-            }
-            for (BlockPos bp : c.wrongStates) {
-                double d = bp.distSqr(pPos);
-                if (d < bestDistSq) { bestDistSq = d; bestPos = bp; bestKind = "朝向错误"; }
-            }
+        ClientProjection.IssueSummary summary = proj.collectIssuesSorted(mc, 128);
+        List<ClientProjection.IssueEntry> combined = new ArrayList<>();
+        combined.addAll(summary.wrongBlocks());
+        combined.addAll(summary.wrongStates());
+        if (combined.isEmpty()) {
+            combined.addAll(summary.missing());
         }
-        // 2. Fallback to nearest missing block in active zone
-        if (bestPos == null) {
-            int minX = proj.getActiveZoneMinX(), maxX = proj.getActiveZoneMaxX();
-            int minY = proj.getActiveZoneMinY(), maxY = proj.getActiveZoneMaxY();
-            int minZ = proj.getActiveZoneMinZ(), maxZ = proj.getActiveZoneMaxZ();
-            BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-            int checked = 0;
-            outer:
-            for (int wy = minY; wy <= maxY; wy++) {
-                for (int wz = minZ; wz <= maxZ; wz++) {
-                    for (int wx = minX; wx <= maxX; wx++) {
-                        if (++checked > 250_000) break outer;
-                        net.minecraft.world.level.block.state.BlockState exp = proj.getExpectedStateFiltered(wx, wy, wz);
-                        if (exp == null || exp.isAir()) continue;
-                        mpos.set(wx, wy, wz);
-                        net.minecraft.world.level.block.state.BlockState act = mc.level.getBlockState(mpos);
-                        if (act.isAir() || act.canBeReplaced()) {
-                            double d = mpos.distSqr(pPos);
-                            if (d < bestDistSq) { bestDistSq = d; bestPos = mpos.immutable(); bestKind = "缺放方块"; }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (bestPos == null) {
+        if (combined.isEmpty()) {
+            state.nearestProjectionTarget = null;
             state.showToast("当前范围已全部完工，没有错块或漏块！", false);
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now - state.projectionLocateLastClickMs <= 8_000L && state.nearestProjectionTarget != null) {
+            state.projectionLocateCycleIdx = (state.projectionLocateCycleIdx + 1) % combined.size();
+        } else {
+            state.projectionLocateCycleIdx = 0;
+        }
+        state.projectionLocateLastClickMs = now;
+        ClientProjection.IssueEntry chosen = combined.get(state.projectionLocateCycleIdx);
+        BlockPos bestPos = chosen.pos();
+        String bestKind = switch (chosen.status()) {
+            case ClientProjection.STATUS_WRONG_BLOCK -> "错放方块";
+            case ClientProjection.STATUS_WRONG_STATE -> "朝向错误";
+            default -> "缺放方块";
+        };
         state.nearestProjectionTarget = bestPos;
-        state.nearestProjectionTargetUntilMs = System.currentTimeMillis() + 12_000L;
-        int dist = (int) Math.round(Math.sqrt(bestDistSq));
+        state.nearestProjectionTargetUntilMs = now + 15_000L;
+        BlockPos pPos = mc.player.blockPosition();
+        int dist = (int) Math.round(Math.sqrt(chosen.distSq()));
         int dx = bestPos.getX() - pPos.getX();
         int dy = bestPos.getY() - pPos.getY();
         int dz = bestPos.getZ() - pPos.getZ();
         String dirStr = (dz < -2 ? "北" : (dz > 2 ? "南" : "")) + (dx > 2 ? "东" : (dx < -2 ? "西" : ""));
         if (dirStr.isEmpty()) dirStr = dy >= 0 ? "正上方" : "正下方";
-        state.showToast("★ 最近" + bestKind + "位于 " + dirStr + " 约 " + dist + " 格 ("
-                + bestPos.getX() + "," + bestPos.getY() + "," + bestPos.getZ() + ")，已点亮金色光柱", false);
+        String seq = combined.size() > 1 ? (" [" + (state.projectionLocateCycleIdx + 1) + "/" + combined.size() + "，再点切下一个]") : "";
+        state.showToast("★ " + bestKind + seq + " 位于 " + dirStr + " 约 " + dist + " 格 ("
+                + bestPos.getX() + "," + bestPos.getY() + "," + bestPos.getZ() + ")，已开启穿墙透视金框", false);
     }
 
     public WorldSculptScreen() {
@@ -349,6 +335,10 @@ public class WorldSculptScreen extends Screen {
         searchBox = null;
         swatchRowX = -1;
         swatchRowY = -1;
+        replaceGridX = -1;
+        replaceGridY = -1;
+        repaintGridX = -1;
+        repaintGridY = -1;
         ClientState state = ClientState.get();
         PaletteStorage.StorageData cfg = PaletteStorage.get();
 
@@ -469,10 +459,11 @@ public class WorldSculptScreen extends Screen {
         int rx = left + 4;
         int ry = top + 27;
         int listTop = ry;
-        int step = 19;
+        int step = 17;
         String noclipK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_NOCLIP);
         String repK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_REPLACE);
         String attrK = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
+        String lightK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_LIGHT_OVERLAY);
 
         addRailToggle(rx, listTop, "穿块飞行", s.caps.noClip,
                 "穿块飞行 (No Clip): 创造飞行时直接穿过方块" + (noclipK.isEmpty() ? "" : " [" + noclipK + "]"), () -> {
@@ -527,7 +518,17 @@ public class WorldSculptScreen extends Screen {
             PaletteStorage.save();
             s.showToast(s.placePreviewEnabled ? "已开启主位放置方块预览（暖金线框）" : "已关闭主位放置方块预览", false);
         });
-        addRailToggle(rx, listTop + 12 * step, "方块属性", false,
+        addRailToggle(rx, listTop + 12 * step, "光照检测", s.lightOverlayEnabled,
+                "刷怪光照检测" + (lightK.isEmpty() ? "" : " [" + lightK + "]") + "：周围 16 格可刷怪表面实时绘制红 X（全天刷怪）与黄 X（夜晚刷怪）", () -> {
+            s.lightOverlayEnabled = !s.lightOverlayEnabled;
+            s.showToast(s.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
+        });
+        addRailToggle(rx, listTop + 13 * step, "群系边界", s.biomeOverlayEnabled,
+                "3D 群系边界显示：以青绿竖直面与金色水平分层标出周围群系分界，并在 HUD 显示脚下与准星群系（范围可在群系笔刷页调节）", () -> {
+            s.biomeOverlayEnabled = !s.biomeOverlayEnabled;
+            s.showToast(s.biomeOverlayEnabled ? "已开启 3D 群系边界显示" : "已关闭群系边界显示", false);
+        });
+        addRailToggle(rx, listTop + 14 * step, "方块属性", false,
                 "优先编辑选中实体，未选实体时编辑方块或选区" + (attrK.isEmpty() ? "" : " [" + attrK + "]"), () -> {
             if (s.hasSelectedDisplays()) { openSelectedProperties(); return; }
             BlockHitResult hit = ClientState.raytraceBlock(32.0);
@@ -545,8 +546,8 @@ public class WorldSculptScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal(txt), b -> {
             onClick.run();
             rebuildWidgetsForTab();
-        }).bounds(x, y, 60, 16).build());
-        railButtons.add(new RailButtonInfo(x, y, 60, 16, tooltip));
+        }).bounds(x, y, 60, 15).build());
+        railButtons.add(new RailButtonInfo(x, y, 60, 15, tooltip));
     }
 
     // ==================== TAB 0: MULTI-SHAPE SELECTION & REGION OPS ====================
@@ -818,6 +819,35 @@ public class WorldSculptScreen extends Screen {
 
     // ==================== TAB 1: SMART REPLACE ====================
 
+    private static final int MAT_GRID_COLS = 7;
+    private static final int MAT_TILE_W = 34;
+    private static final int MAT_TILE_H = 32;
+    private String repaintQuery = "";
+    private int replaceGridX = -1, replaceGridY = -1, replaceGridRows = 5;
+    private int repaintGridX = -1, repaintGridY = -1, repaintGridRows = 4;
+
+    private List<S2CSelectionScanPacket.BlockCount> filteredRepaintMaterials(ClientState s) {
+        String q = repaintQuery.trim().toLowerCase(Locale.ROOT);
+        if (q.isEmpty()) return s.materials;
+        List<S2CSelectionScanPacket.BlockCount> out = new ArrayList<>();
+        for (var e : s.materials) {
+            String disp = ClientState.getBlockDisplayName(e.blockId());
+            String dispLow = disp.toLowerCase(Locale.ROOT);
+            String idLow = e.blockId().toLowerCase(Locale.ROOT);
+            if (dispLow.contains(q) || idLow.contains(q)
+                    || PinyinHelper.matchScore(q, dispLow, PinyinHelper.toSyllableOptions(disp), idLow) > 0) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    private static String compactCount(long n) {
+        if (n >= 100_000L) return (n / 1000L) + "k";
+        if (n >= 10_000L) return String.format(Locale.ROOT, "%.1fk", n / 1000.0);
+        return String.valueOf(n);
+    }
+
     private void buildReplaceTab(int lx, int ly, ClientState state) {
         addSubMenuBar(2, ly, 18, 0, 0);
         addRenderableWidget(Button.builder(Component.literal("重扫选区"), b ->
@@ -832,23 +862,12 @@ public class WorldSculptScreen extends Screen {
             rebuildWidgetsForTab();
         }).bounds(lx + 138, ly, 102, 18).build());
 
-        int visibleRows = 8;
-        int maxScr = Math.max(0, state.scannedBlocks.size() - visibleRows);
+        replaceGridX = lx + 1;
+        replaceGridY = ly + 26;
+        replaceGridRows = 5;
+        int totalRows = (state.scannedBlocks.size() + MAT_GRID_COLS - 1) / MAT_GRID_COLS;
+        int maxScr = Math.max(0, totalRows - replaceGridRows);
         listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow));
-
-        for (int i = 0; i < visibleRows; i++) {
-            int idx = listScrollRow + i;
-            if (idx >= state.scannedBlocks.size()) break;
-            S2CSelectionScanPacket.BlockCount bc = state.scannedBlocks.get(idx);
-            boolean sel = state.selectedReplaceSources.contains(bc.blockId());
-            String name = ClientState.getBlockDisplayName(bc.blockId());
-            String txt = (sel ? "§a[✓] " : "§7[ ] ") + name + " (" + bc.count() + ")";
-            addRenderableWidget(Button.builder(Component.literal(txt), b -> {
-                if (state.selectedReplaceSources.contains(bc.blockId())) state.selectedReplaceSources.remove(bc.blockId());
-                else state.selectedReplaceSources.add(bc.blockId());
-                rebuildWidgetsForTab();
-            }).bounds(lx, ly + 25 + i * 20, 240, 18).build());
-        }
 
         String repLbl = state.selectedReplaceSources.isEmpty()
                 ? "§e替换全部非空气 → 右侧材质"
@@ -867,56 +886,58 @@ public class WorldSculptScreen extends Screen {
 
     // ==================== TAB 2: COPY, CUT-MOVE & .SCHEM/.LITEMATIC BLUEPRINT LIBRARY ====================
 
-    private boolean coordinates;
-    private int materialPage;
     static String paintTarget() {
-        var pattern=ClientState.get().activePattern;
-        return pattern.isEmpty()?"minecraft:stone":pattern.get(0).blockId;
+        var pattern = ClientState.get().activePattern;
+        return pattern.isEmpty() ? "minecraft:stone" : pattern.get(0).blockId;
     }
 
-    static void paint(java.util.Map<String,String> replacements,boolean undo,boolean scan) {
-        var data=new CompoundTag();
-        var pairs=new CompoundTag();
+    static void paint(java.util.Map<String, String> replacements, boolean undo, boolean scan) {
+        var data = new CompoundTag();
+        var pairs = new CompoundTag();
         replacements.forEach(pairs::putString);
-        data.put("pairs",pairs);
-        data.putBoolean("undo",undo);
-        data.putBoolean("scan",scan);
-        data.putBoolean("project",ClientProjection.get().active);
-        data.putString("projectionName",ClientProjection.get().name);
-        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REPAINT_BLUEPRINT,data));
+        data.put("pairs", pairs);
+        data.putBoolean("undo", undo);
+        data.putBoolean("scan", scan);
+        data.putBoolean("project", ClientProjection.get().active);
+        data.putString("projectionName", ClientProjection.get().name);
+        SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REPAINT_BLUEPRINT, data));
     }
 
     public void refreshMaterials() {
-        if (activeTab==2 && ClientState.get().lastBlueprintSubTab==2) rebuildWidgetsForTab();
+        if (activeTab == 2 && ClientState.get().lastBlueprintSubTab == 2) rebuildWidgetsForTab();
     }
 
-    private void buildRepaint(int x,int y,ClientState s) {
-        var preset=PaletteStorage.get().paintPreset;
-        int pages=Math.max(1,(s.materials.size()+6)/7);
-        materialPage=Math.floorMod(materialPage,pages);
-        addTipBtn(x,y,55,16,"上一页","浏览蓝图全部用材",b->{materialPage--;rebuildWidgetsForTab();});
-        addTipBtn(x+58,y,55,16,"下一页","浏览蓝图全部用材",b->{materialPage++;rebuildWidgetsForTab();});
-        addTipBtn(x+116,y,124,16,"撤销上次换材","只回退蓝图，不影响世界撤销记录",b->paint(java.util.Map.of(),true,false));
-        for(int i=0;i<7 && materialPage*7+i<s.materials.size();i++) {
-            var entry=s.materials.get(materialPage*7+i);
-            var id=entry.blockId();
-            int row=y+20+i*20;
-            addTipBtn(x,row,157,18,ClientState.getBlockDisplayName(id)+" × "+entry.count(),
-                    "点击全部换为当前画材，保留兼容属性。源方块 "+id,b->paint(java.util.Map.of(id,paintTarget()),false,false));
-            addTipBtn(x+160,row,80,18,preset.containsKey(id)?"→ "+ClientState.getBlockDisplayName(preset.get(id)):"加入预设",
-                    "记录当前画材为目标，再点移除",b->{
-                if(preset.remove(id)==null) preset.put(id,paintTarget());
-                PaletteStorage.save(); rebuildWidgetsForTab();
-            });
-        }
-        addTipBtn(x,y+164,117,19,"应用预设 · "+preset.size(),"同时替换，避免连锁替换",b->paint(preset,false,false));
-        addTipBtn(x+120,y+164,120,19,"清空换材预设","保留当前蓝图",b->{preset.clear();PaletteStorage.save();rebuildWidgetsForTab();});
+    private void buildRepaint(int x, int y, ClientState s) {
+        var preset = PaletteStorage.get().paintPreset;
+        EditBox filterBox = new EditBox(font, x, y, 148, 16, Component.literal("筛材质"));
+        filterBox.setValue(repaintQuery);
+        setClippedHint(filterBox, "搜材质(中文/拼音)");
+        filterBox.setResponder(v -> {
+            repaintQuery = v;
+            listScrollRow = 0;
+        });
+        registerEditBox(filterBox);
+        addTipBtn(x + 152, y, 88, 16, "撤销上次换材", "只回退蓝图，不影响世界撤销记录",
+                b -> paint(java.util.Map.of(), true, false));
+
+        repaintGridX = x + 1;
+        repaintGridY = y + 22;
+        repaintGridRows = 4;
+        List<S2CSelectionScanPacket.BlockCount> list = filteredRepaintMaterials(s);
+        int totalRows = (list.size() + MAT_GRID_COLS - 1) / MAT_GRID_COLS;
+        int maxScr = Math.max(0, totalRows - repaintGridRows);
+        listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow));
+
+        addTipBtn(x, y + 164, 117, 19, "应用预设 · " + preset.size(), "同时替换所有已加入预设的材质，避免连锁替换",
+                b -> paint(preset, false, false));
+        addTipBtn(x + 120, y + 164, 120, 19, "清空换材预设", "清空待应用的换材预设（保留当前蓝图）",
+                b -> { preset.clear(); PaletteStorage.save(); rebuildWidgetsForTab(); });
     }
 
     private void buildBlueprintTab(int lx, int ly, ClientState state) {
         ClientProjection proj = ClientProjection.get();
         int sub = Math.floorMod(state.lastBlueprintSubTab, 3);
-        addSubMenuBar(2, ly, 17, lx+sub*81, 78);
+        addSubMenuBar(2, ly, 17, lx + sub * 81, 78);
 
         addRenderableWidget(Button.builder(Component.literal(sub == 0 ? "§b[粘贴与蓝图库]" : "粘贴与蓝图库"), b -> {
             state.lastBlueprintSubTab = 0;
@@ -927,13 +948,16 @@ public class WorldSculptScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal(projTabLbl), b -> {
             state.lastBlueprintSubTab = 1;
             rebuildWidgetsForTab();
-        }).bounds(lx+81, ly, 78, 17).build());
+        }).bounds(lx + 81, ly, 78, 17).build());
 
-        addTipBtn(lx+162,ly,78,17,sub==2?"§b全局换材":"全局换材","查看全部用材与数量",b->{
-            state.lastBlueprintSubTab=2; materialPage=0;
-            paint(java.util.Map.of(),false,true); rebuildWidgetsForTab();
+        addTipBtn(lx + 162, ly, 78, 17, sub == 2 ? "§b全局换材" : "全局换材",
+                "图标网格浏览全部用材：左键直接换成右侧画材，右键加入批量预设，滚轮翻页", b -> {
+            state.lastBlueprintSubTab = 2;
+            listScrollRow = 0;
+            paint(java.util.Map.of(), false, true);
+            rebuildWidgetsForTab();
         });
-        if (sub==2) { buildRepaint(lx,ly+23,state); return; }
+        if (sub == 2) { buildRepaint(lx, ly + 23, state); return; }
         if (sub == 0) {
             int by = ly + 23;
             addRenderableWidget(Button.builder(Component.literal("§a复制选区"), b -> {
@@ -1080,10 +1104,11 @@ public class WorldSculptScreen extends Screen {
 
         } else {
             // Sub-tab 1: Blueprint Projection 2.0 (Chunked GPU VBO, 4 Phases, 3 Zones, Same-Material Chain Fill, Stock & Share)
-            addTipBtn(lx,ly+21,118,16,coordinates?"施工控制":"§b施工控制","材料、连锁补缺和纠错",b->{coordinates=false; rebuildWidgetsForTab();});
-            addTipBtn(lx+122,ly+21,118,16,coordinates?"§b定位与分区":"定位与分区","精确坐标、层和分区",b->{coordinates=true; rebuildWidgetsForTab();});
+            boolean showCoords = (state.lastProjectionSubTab == 1);
+            addTipBtn(lx,ly+21,118,16,showCoords?"施工控制":"§b施工控制","材料、连锁补缺和纠错",b->{state.lastProjectionSubTab=0; rebuildWidgetsForTab();});
+            addTipBtn(lx+122,ly+21,118,16,showCoords?"§b定位与分区":"定位与分区","精确坐标、层和分区",b->{state.lastProjectionSubTab=1; rebuildWidgetsForTab();});
             int py = ly + 41;
-            if (!coordinates) {
+            if (!showCoords) {
             // Row 1: Core actions + Position Lock toggle
             addTipBtn(lx, py, 58, 16, "§a开启投影",
                     "将剪贴板当前蓝图设为持久 3D 投影（自动回到该蓝图上次书签锚点，支持超大建筑零卡顿完整显示）", b -> {
@@ -1237,7 +1262,7 @@ public class WorldSculptScreen extends Screen {
 
             // Row 4: Same-Material Chain Fill (魔棒式同材连锁补缺) + Validation + Extra
             }
-            if (!coordinates) {
+            if (!showCoords) {
             int r4y = py + 45;
             String loanK = SculptKeybinds.shortNameOr(SculptKeybinds.PROJECTION_LOAN_PLACE, "贷款键");
             addTipBtn(lx, r4y, 54, 16, proj.chainFillEnabled ? "§a连锁✓" : "单格补",
@@ -1254,13 +1279,34 @@ public class WorldSculptScreen extends Screen {
                 proj.chainFill3D = !proj.chainFill3D;
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx, r4y+22, 118, 16, proj.validationEnabled ? "§c纠错高亮 · 开" : "纠错高亮 · 关",
-                    "实时高亮对比实景：红框=放错方块，橙框=楼梯/半砖朝向错误", b -> {
-                proj.validationEnabled = !proj.validationEnabled; proj.markDirty(); rebuildWidgetsForTab();
+            addTipBtn(lx, r4y + 22, 58, 16, proj.validationEnabled ? "§c纠错:开" : "纠错:关",
+                    "实时高亮对比实景：红框=放错方块，橙框=朝向/状态错误", b -> {
+                proj.validationEnabled = !proj.validationEnabled;
+                proj.markDirty();
+                WorldPreviewRenderer.invalidateXrayIssues();
+                rebuildWidgetsForTab();
             });
-            addTipBtn(lx+122, r4y+22, 118, 16, proj.showExtraBlocks ? "§d多余方块 · 开" : "多余方块 · 关",
+            addTipBtn(lx + 60, r4y + 22, 60, 16, state.projectionShowAllErrors ? "§e透视全显✓" : "透视全显",
+                    "【穿墙透视模式】开启后隔墙也能看清所有错放(红)、朝向错(橙)与缺块(蓝)边框，关闭则仅单点定位透视！", b -> {
+                state.projectionShowAllErrors = !state.projectionShowAllErrors;
+                WorldPreviewRenderer.invalidateXrayIssues();
+                state.showToast(state.projectionShowAllErrors
+                        ? "已开启错漏穿墙透视全显（红=错放 橙=朝向 蓝=缺块）"
+                        : "已关闭错漏透视全显（可继续用「定位错漏」逐个穿墙定位）", false);
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 122, r4y + 22, 58, 16, proj.lenientStateCheck ? "§a宽松:开" : "§7严格校验",
+                    "宽松状态校验（默认开启）：自动忽略门/活板门/栅栏门开关状态、树叶距离、床占用、农作物生长及栏杆/墙/玻璃板自动连接，不再误报朝向错误！", b -> {
+                proj.lenientStateCheck = !proj.lenientStateCheck;
+                proj.markDirty();
+                WorldPreviewRenderer.invalidateXrayIssues();
+                rebuildWidgetsForTab();
+            });
+            addTipBtn(lx + 182, r4y + 22, 58, 16, proj.showExtraBlocks ? "§d多余:开" : "多余:关",
                     "紫框高亮标出蓝图原本是空气、但世界里多放了的方块", b -> {
-                proj.showExtraBlocks = !proj.showExtraBlocks; proj.markDirty(); rebuildWidgetsForTab();
+                proj.showExtraBlocks = !proj.showExtraBlocks;
+                proj.markDirty();
+                rebuildWidgetsForTab();
             });
 
             // Row 5: Position (Click=1, Shift+Click=10) & Rotation / Mirror
@@ -1339,7 +1385,7 @@ public class WorldSculptScreen extends Screen {
             }
 
             // Row 7 (v2.1.0): Exact Origin (X, Y, Z) inputs + Drop-to-Feet + 6-Mode Anchor + Snap-to-Real-Surface
-            if (!coordinates) return;
+            if (!showCoords) return;
             int r7y = py + 67;
             addCompactNumberBox(lx, r7y, 42, 16, proj.originX, -30000000, 30000000, v -> {
                 if (proj.active) proj.setOriginExact(v, proj.originY, proj.originZ);
@@ -1913,36 +1959,35 @@ public class WorldSculptScreen extends Screen {
                 onClose();
             });
 
-            // One-Click Flood Fill Water & Drain
+            // Safe 3D-Preview Water Flood & Connected-Domain BFS Drain (v3.1.1)
             int wy = gy + 41;
             addNumericStepper(lx, wy, "注水/抽水半径", state.floodRadius, 4, 64, v -> state.floodRadius = v, 4);
-            addTipBtn(lx, wy + 19, 118, 17, "§b一键注水 (填平洼地)",
-                    "以准星对准处（或脚下）为水面高度，自动向下与水平扩散灌满水源，瞬间造湖泊/护城河！", b -> {
-                sendFloodFill(state, 0);
-                onClose();
-            });
-            addTipBtn(lx + 122, wy + 19, 118, 17, "§e一键抽水 (清海带)",
-                    "清除半径内的全部水、海带、海草并解除含水方块的含水状态（支持完整撤销）！", b -> {
-                sendFloodFill(state, 1);
-                onClose();
-            });
-
-            // Mob-Spawn Light Level Overlay + 3D Biome Boundary Overlay (v2.2.0)
-            int ly2 = wy + 40;
-            String lk = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_LIGHT_OVERLAY);
-            addTipBtn(lx, ly2, 118, 18,
-                    (state.lightOverlayEnabled ? "§a●光照检测:开" : "§e光照检测") + (lk.isEmpty() ? "" : "[" + lk + "]"),
-                    "在周围 16 格可刷怪表面实时绘制：\n• 红 X：方块光照 = 0 且天空光照 = 0（全天刷怪！）\n• 黄 X：方块光照 = 0 但白天有阳光（夜晚刷怪！）", b -> {
-                state.lightOverlayEnabled = !state.lightOverlayEnabled;
-                state.showToast(state.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
+            addNumericStepper(lx, wy + 19, "注水最大深度", state.floodDepth, 1, 32, v -> state.floodDepth = v, 2);
+            addTipBtn(lx, wy + 39, 118, 16, state.drainClearPlants ? "§a清海带/水草✓" : "保留水生植物",
+                    "抽水时是否一并清除连通水域内的海带、海草与发光地衣", b -> {
+                state.drainClearPlants = !state.drainClearPlants;
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 122, ly2, 118, 18,
-                    state.biomeOverlayEnabled ? "§a●群系边界:开" : "§b群系边界显示",
-                    "在周围 ±32 格范围内以青绿色 3D 发光分界线实时标出不同生物群系的 4×4 边界，配合群系笔刷一目了然！", b -> {
-                state.biomeOverlayEnabled = !state.biomeOverlayEnabled;
-                state.showToast(state.biomeOverlayEnabled ? "已开启 3D 群系边界显示" : "已关闭群系边界显示", false);
+            addTipBtn(lx + 122, wy + 39, 118, 16, state.drainClearWaterlogged ? "§e解含水方块✓" : "§a保护含水方块",
+                    "默认关闭（保护含水楼梯/半砖/栅栏/宝箱等装饰），开启后抽水时一并排干含水方块", b -> {
+                state.drainClearWaterlogged = !state.drainClearWaterlogged;
                 rebuildWidgetsForTab();
+            });
+            addTipBtn(lx, wy + 59, 118, 19, "§b★ 注水工具(预览)",
+                    "进入 3D 实时注水预览模式：提前看清水域范围与红色漏水边界警示！\n左键确认注水（可右键撤销），Shift+滚轮调半径，不再误伤！", b -> {
+                state.floodMode = 0;
+                state.waterToolActive = true;
+                state.toolMode = ClientState.ToolMode.BRUSH;
+                state.showToast("已进入注水预览：蓝框=注水范围 红边=漏水警示 | 左键确认 / 右键撤销", false);
+                onClose();
+            });
+            addTipBtn(lx + 122, wy + 59, 118, 19, "§e★ 连通抽水(预览)",
+                    "进入 3D 连通抽水预览模式：只抽走与准星水源真正相连的水体（BFS 连通域，绝不误抽隔壁鱼塘/护城河）！\n左键确认抽水（可右键撤销），Shift+滚轮调半径", b -> {
+                state.floodMode = 1;
+                state.waterToolActive = true;
+                state.toolMode = ClientState.ToolMode.BRUSH;
+                state.showToast("已进入连通抽水预览：仅抽连通水域，保护隔壁水体 | 左键确认 / 右键撤销", false);
+                onClose();
             });
             return;
         }
@@ -2035,6 +2080,7 @@ public class WorldSculptScreen extends Screen {
             });
             addTipBtn(lx, ly + 201, 240, 20, "§a★ 启动群系笔刷 (左涂 / 右撤 / Shift+中键吸)",
                     "关闭面板后左键涂刷生物群系（支持长按连涂，实时刷草/水色），右键立刻撤销，Shift+中键吸取准星群系！", b -> {
+                state.waterToolActive = false;
                 state.toolMode = ClientState.ToolMode.BRUSH;
                 state.showToast("已进入群系笔刷：左键涂刷 / 右键撤销 / Shift+中键吸取群系 / Shift+滚轮调半径", false);
                 onClose();
@@ -2074,6 +2120,7 @@ public class WorldSculptScreen extends Screen {
 
             addTipBtn(lx, ly + 201, 240, 20, "§c★ 启动破碎笔刷 (左键破碎 / 右键撤销)",
                     "关闭面板后左键对准建筑/地形涂刷裂纹（支持长按），右键立刻撤销上一步！", b -> {
+                state.waterToolActive = false;
                 state.toolMode = ClientState.ToolMode.BRUSH;
                 state.showToast("已进入破碎笔刷：左键涂刷裂纹 / 右键撤销 / Shift+滚轮调半径", false);
                 onClose();
@@ -2114,11 +2161,12 @@ public class WorldSculptScreen extends Screen {
             }
 
             String bk = SculptKeybinds.shortName(SculptKeybinds.MODE_BRUSH);
-            String bBtn = state.toolMode == ClientState.ToolMode.BRUSH
+            String bBtn = (state.toolMode == ClientState.ToolMode.BRUSH && !state.waterToolActive)
                     ? "§a● 笔刷模式中（左键涂刷 / 右键撤销）"
                     : ("§a启动地形笔刷 (左刷 / 右撤)" + (bk.isEmpty() ? "" : " [" + bk + "]"));
             addTipBtn(lx, ly + 201, 240, 20, bBtn,
-                    "关闭面板后左键涂刷（支持按住连续涂抹），右键快速撤销，Shift+滚轮实时调半径！", b -> {
+                    "关闭面板后左键涂刷（带实时 3D 笔刷预览，支持按住连续涂抹），右键快速撤销，Shift+滚轮实时调半径！", b -> {
+                state.waterToolActive = false;
                 state.toolMode = ClientState.ToolMode.BRUSH;
                 state.showToast("已进入笔刷模式：左键涂刷 / 右键撤销 / Shift+滚轮调半径", false);
                 onClose();
@@ -2654,7 +2702,12 @@ public class WorldSculptScreen extends Screen {
         addTipBtn(x+60,y,58,15,"§a+手持物品","手持方块时创建完整方块展示；其他物品保留主手数据。按住 Shift 强制使用物品模型",b->
                 DisplayItemPicker.spawn(mc.player.getMainHandItem(),false));
         addTipBtn(x+120,y,58,15,"§a+选择物品","查找钻石剑等物品，点击图标直接创建",b->mc.setScreen(new DisplayItemPicker(this)));
-        addTipBtn(x+180,y,60,15,"§b开碰撞","为选中的实体启用碰撞，淡青线框显示实际范围",b->enableCollision(state));
+        addTipBtn(x+180,y,60,15,"§c批量删除","删除全部已选中的展示实体与碰撞箱（支持一键撤销）",b->{
+            if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体",true); return; }
+            sendDispSimple("delete");
+            state.clearSelectedDisplays();
+            rebuildWidgetsForTab();
+        });
         addTipBtn(x,y+17,58,15,"吸取方块","复制准星方块的完整属性，在相邻位置创建展示",b->{
             var t = new CompoundTag();
             t.putString("op","absorb");
@@ -2800,26 +2853,47 @@ public class WorldSculptScreen extends Screen {
             selectedMixSlot=0; PaletteStorage.save(); rebuildWidgetsForTab();
         });
         int mixBtnY = top + PANEL_H - 22;
-        addRenderableWidget(Button.builder(Component.literal("权-"), b -> adjustSelectedMixWeight(-15))
-                .bounds(rx, mixBtnY, 26, 16).build());
-        addRenderableWidget(Button.builder(Component.literal("权+"), b -> adjustSelectedMixWeight(15))
-                .bounds(rx + 28, mixBtnY, 26, 16).build());
-        addRenderableWidget(Button.builder(Component.literal("删"), b -> removeSelectedMixSlot())
-                .bounds(rx + 56, mixBtnY, 22, 16).build());
-        addRenderableWidget(Button.builder(Component.literal("清空"), b -> {
+        addTipBtn(rx, mixBtnY, 44, 16, "§b步:" + formatStep(state.mixWeightStep),
+                "切换悬停混色池滚轮调权重的步长（0.1 / 0.5 / 1 / 5 / 10），最低 0.1 精细配比！", b -> {
+            state.mixWeightStep = nextWeightStep(state.mixWeightStep);
+            rebuildWidgetsForTab();
+        });
+        addTipBtn(rx + 46, mixBtnY, 48, 16, "删除选中",
+                "从混色池中移除当前选中的方块槽位", b -> removeSelectedMixSlot());
+        addTipBtn(rx + 96, mixBtnY, 28, 16, "清空",
+                "清空混色池，仅保留第一个主方块", b -> {
             if (!state.activePattern.isEmpty()) state.setSingleBlock(state.activePattern.get(0).blockId);
             selectedMixSlot = 0;
             rebuildWidgetsForTab();
-        }).bounds(rx + 80, mixBtnY, 32, 16).build());
-        addRenderableWidget(Button.builder(Component.literal(state.mixAppendMode ? "§e追加混色✓" : "点选:单块"), b -> {
+        });
+        addTipBtn(rx + 126, mixBtnY, 38, 16, state.mixAppendMode ? "§e混合" : "单选",
+                "切换选块器左键点击行为：\n• 单选：左键直接切换为单一画材（右键仍可追加混色）\n• 混合：左键连续点击多个方块直接加入混色池", b -> {
             state.mixAppendMode = !state.mixAppendMode;
-            state.showToast(state.mixAppendMode ? "已切换【追加混色】：左键连点多个方块加入混色！" : "已切换单选模式（右键方块仍可加入混色）", false);
+            state.showToast(state.mixAppendMode ? "已切换【混合模式】：左键连点多个方块加入混色！" : "已切换【单选模式】（右键方块仍可加入混色）", false);
             rebuildWidgetsForTab();
-        }).bounds(rx + 114, mixBtnY, 54, 16).build());
-        addRenderableWidget(Button.builder(Component.literal("§a存色板"), b -> {
+        });
+        addTipBtn(rx + 166, mixBtnY, 48, 16, "§a存色板",
+                "将当前混色方案与配比保存到色板库，方便随时一键切换", b -> {
             PaletteStorage.addPalette("快捷色板" + (PaletteStorage.get().savedPalettes.size() + 1), state.activePattern);
             state.showToast("已保存到色板库！", false);
-        }).bounds(rx + 170, mixBtnY, 44, 16).build());
+            rebuildWidgetsForTab();
+        });
+    }
+
+    private static final double[] WEIGHT_STEPS = {0.1, 0.5, 1.0, 5.0, 10.0};
+
+    private static double nextWeightStep(double cur) {
+        for (int i = 0; i < WEIGHT_STEPS.length; i++) {
+            if (Math.abs(cur - WEIGHT_STEPS[i]) < 0.01) {
+                return WEIGHT_STEPS[(i + 1) % WEIGHT_STEPS.length];
+            }
+        }
+        return 1.0;
+    }
+
+    private static String formatStep(double v) {
+        if (Math.abs(v - Math.rint(v)) < 0.01) return String.valueOf((int) Math.rint(v));
+        return String.format(Locale.ROOT, "%.1f", v);
     }
 
     // ==================== REUSABLE NUMERIC INPUT & STEPPER HELPERS ====================
@@ -2948,15 +3022,16 @@ public class WorldSculptScreen extends Screen {
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
     }
 
-    private void adjustSelectedMixWeight(int delta) {
+    private void adjustSelectedMixWeight(double delta) {
         ClientState s = ClientState.get();
         if (s.activePattern.size() <= 1) {
-            s.showToast("当前仅 1 种方块（占比恒为 100%），请先点「追加混色」或右键其他方块加入混色！", true);
+            s.showToast("当前仅 1 种方块（占比恒为 100%），请先切为「混合」或右键其他方块加入混色！", true);
             return;
         }
         if (selectedMixSlot >= 0 && selectedMixSlot < s.activePattern.size()) {
             PaletteStorage.WeightedBlock wb = s.activePattern.get(selectedMixSlot);
-            wb.weight = Math.max(5, Math.min(200, wb.weight + delta));
+            double next = Math.round((wb.weight + delta) * 10.0) / 10.0;
+            wb.weight = Math.max(0.1, Math.min(200.0, next));
             s.markLiveDirty();
         }
     }
@@ -3164,6 +3239,15 @@ public class WorldSculptScreen extends Screen {
             }
         }
 
+        MatTileHover hoveredMatTile = null;
+        if (replaceGridX >= 0) {
+            hoveredMatTile = renderMaterialIconGrid(gg, replaceGridX, replaceGridY, replaceGridRows,
+                    state.scannedBlocks, false, mouseX, mouseY);
+        } else if (repaintGridX >= 0) {
+            hoveredMatTile = renderMaterialIconGrid(gg, repaintGridX, repaintGridY, repaintGridRows,
+                    filteredRepaintMaterials(state), true, mouseX, mouseY);
+        }
+
         BlockCatalog.BlockEntry hoveredEntry = hidePicker ? null : renderRightBlockSlots(gg, mouseX, mouseY);
         int hoveredMixIdx = findHoveredMixSlot(mouseX, mouseY);
 
@@ -3213,7 +3297,23 @@ public class WorldSculptScreen extends Screen {
         // Tooltip positioning uses the physical GUI dimensions. Undo compact-panel scaling here.
         gg.pose().scale(1/scaleUI,1/scaleUI,1);
         int tipX=Math.round(mouseX*scaleUI),tipY=Math.round(mouseY*scaleUI);
-        if (hoveredEntry != null) {
+        if (hoveredMatTile != null) {
+            List<Component> lines = new ArrayList<>();
+            lines.add(Component.literal("§f" + ClientState.getBlockDisplayName(hoveredMatTile.blockId())
+                    + " §7×" + hoveredMatTile.count()));
+            lines.add(Component.literal("§8" + hoveredMatTile.blockId()));
+            if (hoveredMatTile.isRepaint()) {
+                if (hoveredMatTile.presetTarget() != null && !hoveredMatTile.presetTarget().isEmpty()) {
+                    lines.add(Component.literal("§b预设目标: §f" + ClientState.getBlockDisplayName(hoveredMatTile.presetTarget())));
+                }
+                lines.add(Component.literal("§a左键: 立刻换成「" + ClientState.getBlockDisplayName(paintTarget()) + "」"));
+                lines.add(Component.literal("§e右键: 加入/移除批量换材预设 §7| 滚轮翻页"));
+            } else {
+                boolean picked = state.selectedReplaceSources.contains(hoveredMatTile.blockId());
+                lines.add(Component.literal(picked ? "§a✓ 已勾选为待替换源方块（点击取消）" : "§e点击勾选为待替换源方块（可多选，滚轮翻页）"));
+            }
+            gg.renderTooltip(font, lines, java.util.Optional.empty(), tipX, tipY);
+        } else if (hoveredEntry != null) {
             String pickTip = state.mixAppendMode
                     ? "§e左/右键: 直接加入混色"
                     : "§a左键单选 §7| §e右键加入混色";
@@ -3226,8 +3326,8 @@ public class WorldSculptScreen extends Screen {
             PaletteStorage.WeightedBlock wb = state.activePattern.get(hoveredMixIdx);
             gg.renderTooltip(font, List.of(
                     Component.literal("§f" + ClientState.getBlockDisplayName(wb.blockId)),
-                    Component.literal("§b当前权重值: " + wb.weight),
-                    Component.literal("§a悬停滚轮直接调权重 §7| §e点选后用下方权-/权+")
+                    Component.literal("§b当前权重: " + formatStep(wb.weight) + " §7(滚轮步长: " + formatStep(state.mixWeightStep) + ")"),
+                    Component.literal("§a悬停滚轮直接调权重 §7| 点下方「步:" + formatStep(state.mixWeightStep) + "」改步长")
             ), java.util.Optional.empty(), tipX, tipY);
         } else if (swatchRowX >= 0 && mouseX>=swatchRowX && mouseX<swatchRowX+240 && mouseY >= swatchRowY && mouseY <= swatchRowY + 12) {
             for (int i = 0; i < TEXT_SWATCH_RGB.length; i++) {
@@ -3253,6 +3353,105 @@ public class WorldSculptScreen extends Screen {
                 }
             }
         }
+    }
+
+    private record MatTileHover(String blockId, long count, boolean isRepaint, @Nullable String presetTarget) {}
+
+    @Nullable
+    private MatTileHover renderMaterialIconGrid(GuiGraphics gg, int gx, int gy, int visibleRows,
+                                                List<S2CSelectionScanPacket.BlockCount> list,
+                                                boolean isRepaint, int mouseX, int mouseY) {
+        ClientState state = ClientState.get();
+        int gridW = MAT_GRID_COLS * MAT_TILE_W;
+        int gridH = visibleRows * MAT_TILE_H;
+        float ua = PaletteStorage.get().uiAlpha;
+        gg.fill(gx - 1, gy - 1, gx + gridW + 1, gy + gridH + 1, applyUiAlpha(0x0B1018, 0.84f));
+        gg.renderOutline(gx - 1, gy - 1, gridW + 2, gridH + 2, 0xFF233850);
+
+        if (list.isEmpty()) {
+            String emptyMsg = isRepaint
+                    ? (repaintQuery.isEmpty() ? "§7当前剪贴板或投影为空，请先复制选区或载入蓝图" : "§7没有匹配「" + repaintQuery + "」的材质")
+                    : "§7暂无扫描结果，请先框选区域后点「重扫选区」";
+            gg.drawCenteredString(font, font.plainSubstrByWidth(emptyMsg, gridW - 8),
+                    gx + gridW / 2, gy + gridH / 2 - 4, 0xFF8EA4C0);
+            return null;
+        }
+
+        int totalRows = (list.size() + MAT_GRID_COLS - 1) / MAT_GRID_COLS;
+        int maxScr = Math.max(0, totalRows - visibleRows);
+        if (listScrollRow > maxScr) listScrollRow = maxScr;
+        if (listScrollRow < 0) listScrollRow = 0;
+
+        var preset = PaletteStorage.get().paintPreset;
+        MatTileHover hovered = null;
+
+        for (int r = 0; r < visibleRows; r++) {
+            for (int c = 0; c < MAT_GRID_COLS; c++) {
+                int idx = (listScrollRow + r) * MAT_GRID_COLS + c;
+                if (idx >= list.size()) break;
+                var bc = list.get(idx);
+                int tx = gx + c * MAT_TILE_W + 1;
+                int ty = gy + r * MAT_TILE_H + 1;
+                int tw = MAT_TILE_W - 2;
+                int th = MAT_TILE_H - 2;
+
+                boolean hov = mouseX >= tx && mouseX < tx + tw && mouseY >= ty && mouseY < ty + th;
+                boolean selected = isRepaint ? preset.containsKey(bc.blockId())
+                        : state.selectedReplaceSources.contains(bc.blockId());
+                String presetTarget = isRepaint ? preset.get(bc.blockId()) : null;
+
+                int bgRgb = hov ? 0x2B425E : (selected ? (isRepaint ? 0x1A3648 : 0x193828) : 0x151D2B);
+                float bgAlpha = hov ? Math.min(1f, ua + 0.32f) : (selected ? Math.min(1f, ua + 0.22f) : Math.max(0.42f, ua * 0.90f));
+                gg.fill(tx, ty, tx + tw, ty + th, applyUiAlpha(bgRgb, bgAlpha));
+                int borderCol = hov ? 0xFF5AE2FF : (selected ? (isRepaint ? 0xFF3BD4FF : 0xFF55FF88) : 0x55364C66);
+                gg.renderOutline(tx, ty, tw, th, borderCol);
+
+                Block blk = ClientState.getBlockById(bc.blockId());
+                ItemStack icon = new ItemStack(blk.asItem());
+                if (!icon.isEmpty()) {
+                    gg.renderItem(icon, tx + (tw - 16) / 2, ty + 2);
+                } else {
+                    String shortNm = font.plainSubstrByWidth(ClientState.getBlockDisplayName(bc.blockId()), tw - 4);
+                    gg.drawCenteredString(font, shortNm, tx + tw / 2, ty + 6, 0xFFB8CCE0);
+                }
+
+                // Target mini-dot indicator when queued in Global Repaint preset
+                if (isRepaint && presetTarget != null) {
+                    gg.fill(tx + tw - 7, ty + 1, tx + tw - 1, ty + 7, 0xFF3BD4FF);
+                } else if (!isRepaint && selected) {
+                    gg.fill(tx + tw - 7, ty + 1, tx + tw - 1, ty + 7, 0xFF55FF88);
+                }
+
+                // Compact count label centered at tile bottom
+                String cnt = compactCount(bc.count());
+                float fit = Math.min(0.85f, (tw - 3f) / Math.max(1, font.width(cnt)));
+                gg.pose().pushPose();
+                gg.pose().translate(tx + tw * 0.5f, ty + th - 6.5f, 200);
+                gg.pose().scale(fit, fit, 1f);
+                gg.drawString(font, cnt, -font.width(cnt) / 2, -4, selected ? 0xFFFFFFFF : 0xFFBFD4EC, true);
+                gg.pose().popPose();
+
+                if (hov) {
+                    hovered = new MatTileHover(bc.blockId(), bc.count(), isRepaint, presetTarget);
+                }
+            }
+        }
+
+        // Thin vertical scrollbar indicator on right edge when scrollable
+        if (maxScr > 0) {
+            int barX = gx + gridW - 2;
+            int thumbH = Math.max(12, gridH * visibleRows / totalRows);
+            int thumbY = gy + (gridH - thumbH) * listScrollRow / maxScr;
+            gg.fill(barX, gy, barX + 2, gy + gridH, 0x33203040);
+            gg.fill(barX, thumbY, barX + 2, thumbY + thumbH, 0xCC5AE2FF);
+        }
+
+        // Bottom caption strip inside panel (count + scroll hint)
+        String foot = "§7共 " + list.size() + " 种"
+                + (maxScr > 0 ? (" · 滚轮翻页(" + (listScrollRow + 1) + "/" + (maxScr + 1) + ")") : "")
+                + (isRepaint ? " · 左键直换/右键预设" : " · 点击多选");
+        gg.drawString(font, font.plainSubstrByWidth(foot, gridW), gx, gy + gridH + 3, 0xFF8EA4C0, false);
+        return hovered;
     }
 
     private int findHoveredMixSlot(int mx, int my) {
@@ -3303,11 +3502,11 @@ public class WorldSculptScreen extends Screen {
 
         int mixY = top + PANEL_H - 54;
         if (PaletteStorage.get().savedPalettes.isEmpty()) gg.drawString(font, state.activePattern.size() > 1
-                ? "§b混色池(悬停滚轮调权):"
-                : "§7当前画材(右键或点「追加」混色):", rx, mixY - 11, 0xFF9FB4CC, false);
+                ? "§b混色池(悬停滚轮调权 · 步" + formatStep(state.mixWeightStep) + "):"
+                : "§7当前画材(右键或切「混合」混色):", rx, mixY - 11, 0xFF9FB4CC, false);
 
-        int totalW = 0;
-        for (PaletteStorage.WeightedBlock wb : state.activePattern) totalW += Math.max(1, wb.weight);
+        double totalW = 0.0;
+        for (PaletteStorage.WeightedBlock wb : state.activePattern) totalW += Math.max(0.1, wb.weight);
         for (int i = 0; i < state.activePattern.size() && i < 8; i++) {
             PaletteStorage.WeightedBlock wb = state.activePattern.get(i);
             int sx = rx + i * 26;
@@ -3317,8 +3516,16 @@ public class WorldSculptScreen extends Screen {
             Block b = ClientState.getBlockById(wb.blockId);
             ItemStack st = new ItemStack(b.asItem());
             if (!st.isEmpty()) gg.renderItem(st, sx + 4, mixY + 2);
-            int pct = (int) Math.round(wb.weight * 100.0 / Math.max(1, totalW));
-            gg.drawCenteredString(font, pct + "%", sx + 12, mixY + 18, 0xFFBFD4EC);
+            double pct = Math.max(0.1, wb.weight) * 100.0 / Math.max(0.1, totalW);
+            String pctText = (pct < 10.0 && Math.abs(pct - Math.rint(pct)) >= 0.05)
+                    ? String.format(Locale.ROOT, "%.1f%%", pct)
+                    : (Math.round(pct) + "%");
+            float fit = Math.min(1f, 22f / Math.max(1, font.width(pctText)));
+            gg.pose().pushPose();
+            gg.pose().translate(sx + 12f, mixY + 21.5f, 200);
+            gg.pose().scale(fit, fit, 1f);
+            gg.drawString(font, pctText, -font.width(pctText) / 2, -4, 0xFFBFD4EC, false);
+            gg.pose().popPose();
         }
 
         return hovered;
@@ -3364,6 +3571,35 @@ public class WorldSculptScreen extends Screen {
 
         int mx = (int) mouseX, my = (int) mouseY;
         ClientState state = ClientState.get();
+
+        // Click on Replace 3D icon grid
+        if ((button == 0 || button == 1) && replaceGridX >= 0) {
+            int idx = hitMaterialGridIndex(mx, my, replaceGridX, replaceGridY, replaceGridRows, state.scannedBlocks.size());
+            if (idx >= 0) {
+                String id = state.scannedBlocks.get(idx).blockId();
+                if (!state.selectedReplaceSources.add(id)) state.selectedReplaceSources.remove(id);
+                rebuildWidgetsForTab();
+                return true;
+            }
+        }
+        // Click on Global Repaint 3D icon grid (Left = instant swap to right picker block, Right = toggle batch preset)
+        if ((button == 0 || button == 1) && repaintGridX >= 0) {
+            List<S2CSelectionScanPacket.BlockCount> list = filteredRepaintMaterials(state);
+            int idx = hitMaterialGridIndex(mx, my, repaintGridX, repaintGridY, repaintGridRows, list.size());
+            if (idx >= 0) {
+                String id = list.get(idx).blockId();
+                if (button == 0) {
+                    paint(java.util.Map.of(id, paintTarget()), false, false);
+                } else {
+                    var preset = PaletteStorage.get().paintPreset;
+                    if (preset.containsKey(id)) preset.remove(id);
+                    else preset.put(id, paintTarget());
+                    PaletteStorage.save();
+                    rebuildWidgetsForTab();
+                }
+                return true;
+            }
+        }
 
         // Click on TextDisplay color swatches
         if (button == 0 && swatchRowX >= 0 && my >= swatchRowY && my <= swatchRowY + 12) {
@@ -3413,6 +3649,16 @@ public class WorldSculptScreen extends Screen {
         return super.mouseClicked(mouseX, mouseY, button);
     }
 
+    private int hitMaterialGridIndex(int mx, int my, int gx, int gy, int rows, int size) {
+        int gridW = MAT_GRID_COLS * MAT_TILE_W;
+        int gridH = rows * MAT_TILE_H;
+        if (mx < gx || mx >= gx + gridW || my < gy || my >= gy + gridH) return -1;
+        int col = (mx - gx) / MAT_TILE_W;
+        int row = (my - gy) / MAT_TILE_H;
+        int idx = (listScrollRow + row) * MAT_GRID_COLS + col;
+        return (idx >= 0 && idx < size) ? idx : -1;
+    }
+
     private boolean hitSlot(int mx, int my, int sx, int sy) {
         return mx >= sx && mx < sx + 20 && my >= sy && my < sy + 20;
     }
@@ -3434,10 +3680,11 @@ public class WorldSculptScreen extends Screen {
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
         mouseX/=scaleUI; mouseY/=scaleUI;
         if (peekHidden) return true;
+        ClientState st = ClientState.get();
         int hovMix = findHoveredMixSlot((int) mouseX, (int) mouseY);
         if (hovMix >= 0) {
             selectedMixSlot = hovMix;
-            adjustSelectedMixWeight(delta > 0 ? 10 : -10);
+            adjustSelectedMixWeight(delta > 0 ? st.mixWeightStep : -st.mixWeightStep);
             return true;
         }
 
@@ -3447,8 +3694,19 @@ public class WorldSculptScreen extends Screen {
             gridScrollRow = Math.max(0, Math.min(maxScroll, gridScrollRow + dir));
             return true;
         }
-        ClientState st = ClientState.get();
-        if (activeTab == 1 || activeTab == 2 || (activeTab == 6 && (st.lastBuildSubTab == 2 || (st.lastBuildSubTab == 1 && st.displaySubMode == 1)))) {
+        if (replaceGridX >= 0) {
+            int totalRows = (st.scannedBlocks.size() + MAT_GRID_COLS - 1) / MAT_GRID_COLS;
+            int maxScr = Math.max(0, totalRows - replaceGridRows);
+            listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow + dir));
+            return true;
+        }
+        if (repaintGridX >= 0) {
+            int totalRows = (filteredRepaintMaterials(st).size() + MAT_GRID_COLS - 1) / MAT_GRID_COLS;
+            int maxScr = Math.max(0, totalRows - repaintGridRows);
+            listScrollRow = Math.max(0, Math.min(maxScr, listScrollRow + dir));
+            return true;
+        }
+        if (activeTab == 2 || (activeTab == 6 && (st.lastBuildSubTab == 2 || (st.lastBuildSubTab == 1 && st.displaySubMode == 1)))) {
             listScrollRow = Math.max(0, listScrollRow + dir);
             rebuildWidgetsForTab();
             return true;

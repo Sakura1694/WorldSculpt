@@ -75,12 +75,26 @@ public final class PocketPagesAdapter {
         public long total() { return available + locked; }
     }
 
-    public record BatchStockResult(Status status, Map<Item, StockBreakdown> stockByItem, String reason) {
+    public record RecoveryIssueInfo(
+            String source,
+            int page,
+            int slot,
+            String itemId,
+            int count,
+            boolean blocking,
+            String reason,
+            String hint
+    ) {}
+
+    public record BatchStockResult(Status status, Map<Item, StockBreakdown> stockByItem, String reason, String advisory) {
         public static BatchStockResult ok(Map<Item, StockBreakdown> stock) {
-            return new BatchStockResult(Status.OK, stock, "");
+            return new BatchStockResult(Status.OK, stock, "", "");
+        }
+        public static BatchStockResult ok(Map<Item, StockBreakdown> stock, String advisory) {
+            return new BatchStockResult(Status.OK, stock, "", advisory == null ? "" : advisory);
         }
         public static BatchStockResult incomplete(String reason) {
-            return new BatchStockResult(Status.INCOMPLETE, Map.of(), reason);
+            return new BatchStockResult(Status.INCOMPLETE, Map.of(), reason, "");
         }
     }
 
@@ -96,7 +110,19 @@ public final class PocketPagesAdapter {
             Method slotPage,
             Method slotIndex,
             Method slotLocked,
-            Method slotStack
+            Method slotStack,
+            @Nullable Method countBatch,
+            @Nullable Method stockAvailable,
+            @Nullable Method stockUnavailable,
+            @Nullable Method inspectRecoveryIssues,
+            @Nullable Method issueSource,
+            @Nullable Method issuePage,
+            @Nullable Method issueSlot,
+            @Nullable Method issueItemId,
+            @Nullable Method issueCount,
+            @Nullable Method issueBlocking,
+            @Nullable Method issueReason,
+            @Nullable Method issueHint
     ) {}
 
     private static volatile boolean resolved = false;
@@ -171,6 +197,34 @@ public final class PocketPagesAdapter {
                 Method mSlotLocked = requirePublicInstance(slotClass, "locked", boolean.class);
                 Method mSlotStack = requirePublicInstance(slotClass, "stack", ItemStack.class);
 
+                // Optional PocketPages 3.1.1+ single-pass batch counter
+                Method mCountBatch = null, mStockAvail = null, mStockUnavail = null;
+                try {
+                    Method cb = requirePublicStatic(apiClass, "countBatch", Map.class, ServerPlayer.class, java.util.function.Function.class);
+                    Class<?> stockClass = Class.forName(testApiClassName + "$Stock", true, loader);
+                    Method sa = requirePublicInstance(stockClass, "available", long.class);
+                    Method su = requirePublicInstance(stockClass, "unavailable", long.class);
+                    mCountBatch = cb;
+                    mStockAvail = sa;
+                    mStockUnavail = su;
+                } catch (Throwable ignored) {}
+
+                // Optional PocketPages 3.1.2+ read-only anomaly inspection API
+                Method mInspect = null, mSrc = null, mPg = null, mSl = null, mId = null, mCnt = null, mBlk = null, mRsn = null, mHnt = null;
+                try {
+                    Method ins = requirePublicStatic(apiClass, "inspectRecoveryIssues", List.class, ServerPlayer.class);
+                    Class<?> issueClass = Class.forName(testApiClassName + "$RecoveryIssue", true, loader);
+                    mSrc = requirePublicInstance(issueClass, "source", String.class);
+                    mPg = requirePublicInstance(issueClass, "page", int.class);
+                    mSl = requirePublicInstance(issueClass, "slot", int.class);
+                    mId = requirePublicInstance(issueClass, "itemId", String.class);
+                    mCnt = requirePublicInstance(issueClass, "count", int.class);
+                    mBlk = requirePublicInstance(issueClass, "blocking", boolean.class);
+                    mRsn = requirePublicInstance(issueClass, "reason", String.class);
+                    mHnt = requirePublicInstance(issueClass, "hint", String.class);
+                    mInspect = ins;
+                } catch (Throwable ignored) {}
+
                 int ver = (int) mVersion.invoke(null);
                 if (ver != SUPPORTED_API_VERSION) {
                     resolutionError = "PocketPages API 版本不支持（检测到 v" + ver + "，需要 v" + SUPPORTED_API_VERSION + "）";
@@ -178,7 +232,9 @@ public final class PocketPagesAdapter {
                 } else {
                     cachedApi = new ResolvedApi(
                             ver, mVersion, mPageCount, mSnapshot, mForEach, mCount, mSimExtract, mExtract,
-                            mSlotPage, mSlotIndex, mSlotLocked, mSlotStack);
+                            mSlotPage, mSlotIndex, mSlotLocked, mSlotStack,
+                            mCountBatch, mStockAvail, mStockUnavail,
+                            mInspect, mSrc, mPg, mSl, mId, mCnt, mBlk, mRsn, mHnt);
                     resolutionError = "";
                 }
             } catch (ClassNotFoundException e) {
@@ -392,9 +448,41 @@ public final class PocketPagesAdapter {
     }
 
     /**
-     * Single-pass O(slots) batch stock summary via PocketPagesAPI.snapshot(player).
-     * Separates extractable (available) vs locked/frozen/overstacked counts for any number of requested plain items
-     * in ONE API call instead of N separate full-inventory scans!
+     * Read-only diagnostic query via PocketPages 3.1.2+ PocketPagesAPI.inspectRecoveryIssues(player).
+     * Returns null if PocketPages is older than 3.1.2 (so /ws invcheck can fall back gracefully).
+     */
+    @Nullable
+    public static List<RecoveryIssueInfo> inspectRecoveryIssues(ServerPlayer player) {
+        if (checkLiveServerPlayer(player) != null) return null;
+        ResolvedApi api = ensureResolved();
+        if (api == null || api.inspectRecoveryIssues() == null) return null;
+        try {
+            List<?> rawList = (List<?>) api.inspectRecoveryIssues().invoke(null, player);
+            if (rawList == null) return List.of();
+            List<RecoveryIssueInfo> out = new java.util.ArrayList<>(rawList.size());
+            for (Object obj : rawList) {
+                if (obj == null) continue;
+                out.add(new RecoveryIssueInfo(
+                        (String) api.issueSource().invoke(obj),
+                        (int) api.issuePage().invoke(obj),
+                        (int) api.issueSlot().invoke(obj),
+                        (String) api.issueItemId().invoke(obj),
+                        (int) api.issueCount().invoke(obj),
+                        (boolean) api.issueBlocking().invoke(obj),
+                        (String) api.issueReason().invoke(obj),
+                        (String) api.issueHint().invoke(obj)
+                ));
+            }
+            return List.copyOf(out);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Single-pass O(slots) batch stock summary.
+     * Prefers PocketPages 3.1.1+ PocketPagesAPI.countBatch(player, classifier), falling back to
+     * PocketPages 3.1.0 snapshot(player). Also reports any safely-isolated anomalies as a non-blocking advisory.
      */
     public static BatchStockResult countPlainItemsSinglePass(ServerPlayer player, Set<Item> targetItems) {
         if (targetItems == null || targetItems.isEmpty()) {
@@ -409,33 +497,57 @@ public final class PocketPagesAdapter {
             if (ver != SUPPORTED_API_VERSION) {
                 return BatchStockResult.incomplete("PocketPages API 版本不支持（v" + ver + "）");
             }
-            List<?> slots = (List<?>) api.snapshot().invoke(null, player);
-            if (slots == null) return BatchStockResult.incomplete("PocketPagesAPI.snapshot 返回 null");
+            Map<Item, StockBreakdown> out = new HashMap<>();
+            if (api.countBatch() != null && api.stockAvailable() != null && api.stockUnavailable() != null) {
+                java.util.function.Function<ItemStack, Item> classifier = stack ->
+                        (stack != null && !stack.isEmpty() && !stack.hasTag() && targetItems.contains(stack.getItem()))
+                                ? stack.getItem() : null;
+                Map<?, ?> rawMap = (Map<?, ?>) api.countBatch().invoke(null, player, classifier);
+                if (rawMap == null) return BatchStockResult.incomplete("PocketPagesAPI.countBatch 返回 null");
+                for (Map.Entry<?, ?> e : rawMap.entrySet()) {
+                    if (!(e.getKey() instanceof Item item) || e.getValue() == null) continue;
+                    long avail = (long) api.stockAvailable().invoke(e.getValue());
+                    long unavail = (long) api.stockUnavailable().invoke(e.getValue());
+                    out.put(item, new StockBreakdown(avail, unavail));
+                }
+            } else {
+                List<?> slots = (List<?>) api.snapshot().invoke(null, player);
+                if (slots == null) return BatchStockResult.incomplete("PocketPagesAPI.snapshot 返回 null");
 
-            Map<Item, long[]> acc = new HashMap<>();
-            for (Object slotObj : slots) {
-                if (slotObj == null) continue;
-                ItemStack stack = (ItemStack) api.slotStack().invoke(slotObj);
-                if (stack == null || stack.isEmpty() || stack.hasTag()) continue;
-                Item item = stack.getItem();
-                if (!targetItems.contains(item)) continue;
-                boolean locked = (boolean) api.slotLocked().invoke(slotObj);
-                // PocketPagesAPI.extract skips locked/frozen slots and overstacked stacks (> maxStackSize)
-                boolean extractable = !locked && stack.getCount() <= stack.getMaxStackSize();
-                long[] pair = acc.computeIfAbsent(item, k -> new long[2]);
-                if (extractable) {
-                    pair[0] += stack.getCount();
-                } else {
-                    pair[1] += stack.getCount();
+                Map<Item, long[]> acc = new HashMap<>();
+                for (Object slotObj : slots) {
+                    if (slotObj == null) continue;
+                    ItemStack stack = (ItemStack) api.slotStack().invoke(slotObj);
+                    if (stack == null || stack.isEmpty() || stack.hasTag()) continue;
+                    Item item = stack.getItem();
+                    if (!targetItems.contains(item)) continue;
+                    boolean locked = (boolean) api.slotLocked().invoke(slotObj);
+                    int cap = Math.max(1, Math.min(64, stack.getMaxStackSize()));
+                    boolean extractable = !locked && stack.getCount() <= cap;
+                    long[] pair = acc.computeIfAbsent(item, k -> new long[2]);
+                    if (extractable) {
+                        pair[0] += stack.getCount();
+                    } else {
+                        pair[1] += stack.getCount();
+                    }
+                }
+                for (Map.Entry<Item, long[]> e : acc.entrySet()) {
+                    out.put(e.getKey(), new StockBreakdown(e.getValue()[0], e.getValue()[1]));
                 }
             }
-            Map<Item, StockBreakdown> out = new HashMap<>(acc.size());
-            for (Map.Entry<Item, long[]> e : acc.entrySet()) {
-                out.put(e.getKey(), new StockBreakdown(e.getValue()[0], e.getValue()[1]));
+
+            String advisory = "";
+            List<RecoveryIssueInfo> issues = inspectRecoveryIssues(player);
+            if (issues != null && !issues.isEmpty()) {
+                long isolated = issues.stream().filter(i -> !i.blocking()).count();
+                if (isolated > 0) {
+                    advisory = "已安全隔离 " + isolated + " 组缺失模组/异常物品，正常材料不受影响（输入 /ws invcheck 查看明细）";
+                }
             }
-            return BatchStockResult.ok(out);
+            return BatchStockResult.ok(out, advisory);
         } catch (Throwable t) {
-            return BatchStockResult.incomplete("PocketPagesAPI.snapshot 批量统计失败: " + describeThrowable(t));
+            String method = (api.countBatch() != null) ? "countBatch" : "snapshot";
+            return BatchStockResult.incomplete("PocketPagesAPI." + method + " 批量统计失败: " + describeThrowable(t));
         }
     }
 
@@ -445,6 +557,9 @@ public final class PocketPagesAdapter {
                 : t;
         String msg = cause.getMessage();
         if (msg != null) {
+            if (msg.contains("Pending item recovery")) {
+                return "分页背包存在待恢复物品（" + msg + "）：请输入 /ws invcheck 查看具体页码与物品 ID；升级 PocketPages 至 3.1.2 可自动隔离缺失模组物品";
+            }
             // Translate PocketPagesAPI "Unreadable saved stack <page>/<slot>" into plain 1-based Chinese coordinates
             // WITHOUT advising blind page-switching cleanup (which could permanently delete temporarily unloaded mod items!)
             if (msg.startsWith("Unreadable saved stack ")) {
@@ -459,18 +574,18 @@ public final class PocketPagesAdapter {
                             int rowNum = ((slotId - 9) / 9) + 1;
                             int colNum = ((slotId - 9) % 9) + 1;
                             return "PocketPages 第 " + pageNum + " 页第 " + rowNum + " 行第 " + colNum
-                                    + " 格存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组，确认无需保留后再处理";
+                                    + " 格存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并输入 /ws invcheck 查看详情";
                         }
-                        return "PocketPages 第 " + pageNum + " 页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组，切勿盲目清理";
+                        return "PocketPages 第 " + pageNum + " 页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并输入 /ws invcheck 查看详情";
                     } catch (NumberFormatException ignored) {}
                 }
-                return "PocketPages 某隐藏页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并检查缺失模组后再决定如何处理";
+                return "PocketPages 某隐藏页存在无法读取的物品数据（可能是暂时卸载的模组物品）。请先备份存档并输入 /ws invcheck 查看详情";
             }
             if (msg.contains("live online player on the server thread")) {
                 return "玩家当前不在线、已死亡或处于旁观模式，已暂停结算";
             }
-            if (msg.contains("Invalid page data") || msg.contains("Invalid active page")) {
-                return "PocketPages 分页存档数据异常，请先打开背包切换一次页面刷新";
+            if (msg.contains("Invalid page data") || msg.contains("Invalid active page") || msg.contains("Invalid recovery data")) {
+                return "PocketPages 分页存档数据异常，请先备份存档并输入 /ws invcheck 检查";
             }
             if (msg.contains("Page changed") || msg.contains("Slot protected") || msg.contains("Stack changed")) {
                 return "扣款瞬间背包页面或物品发生变化，请稍后重试";

@@ -260,6 +260,47 @@ public final class WorldSculptV3Test {
         check(cb.getBlock(2,0,0).is(Blocks.OAK_STAIRS) && cb.counts().size()==3,"simultaneous swap");
         check(cb.getBlockEntity(1,0,0)==null,"clear incompatible NBT");
         check(cb.undoRepaint() && cb.getBlock(0,0,0)==stairs && cb.getBlockEntity(1,0,0)!=null,"undo");
+
+        // v3.1.1: Lenient projection state check (ignores door/gate open/powered, leaves distance, bed occupied, auto-connections)
+        var doorClosed = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING, Direction.NORTH).setValue(DoorBlock.OPEN, false);
+        var doorOpen = doorClosed.setValue(DoorBlock.OPEN, true).setValue(DoorBlock.POWERED, true);
+        var doorWrongFacing = doorClosed.setValue(DoorBlock.FACING, Direction.SOUTH);
+        check(com.worldsculpt.client.ClientProjection.statesMatch(doorClosed, doorOpen, true), "lenient door open/powered");
+        check(!com.worldsculpt.client.ClientProjection.statesMatch(doorClosed, doorOpen, false), "strict door open");
+        check(!com.worldsculpt.client.ClientProjection.statesMatch(doorClosed, doorWrongFacing, true), "lenient still catches wrong facing");
+        var paneA = Blocks.GLASS_PANE.defaultBlockState();
+        var paneB = paneA.setValue(BlockStateProperties.NORTH, true).setValue(BlockStateProperties.EAST, true);
+        check(com.worldsculpt.client.ClientProjection.statesMatch(paneA, paneB, true), "lenient pane auto-connect");
+        var leavesA = Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE, 1).setValue(LeavesBlock.PERSISTENT, false);
+        var leavesB = Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE, 7).setValue(LeavesBlock.PERSISTENT, true);
+        check(com.worldsculpt.client.ClientProjection.statesMatch(leavesA, leavesB, true), "lenient leaves distance/persistent");
+
+        // v3.1.1: 100-step undo history + auto-compression + CompactBlockLog concat
+        check(SculptHistory.MAX_HISTORY_STEPS == 100, "100-step undo cap");
+        SculptHistory.CompactBlockLog logA = SculptHistory.CompactBlockLog.fromList(List.of(
+                new SculptHistory.BlockChange(new BlockPos(1, 64, 1), Blocks.STONE.defaultBlockState(), null, Blocks.OAK_PLANKS.defaultBlockState(), null)));
+        SculptHistory.CompactBlockLog logB = SculptHistory.CompactBlockLog.fromList(List.of(
+                new SculptHistory.BlockChange(new BlockPos(2, 64, 1), Blocks.DIRT.defaultBlockState(), null, Blocks.GRASS_BLOCK.defaultBlockState(), null)));
+        SculptHistory.CompactBlockLog merged = SculptHistory.CompactBlockLog.concat(logA, logB);
+        SculptHistory.UnpackedBlocks unpacked = merged.unpack();
+        check(merged.count == 2 && unpacked.posLongs[0] == new BlockPos(1, 64, 1).asLong()
+                && unpacked.posLongs[1] == new BlockPos(2, 64, 1).asLong(), "CompactBlockLog concat");
+        List<SculptHistory.BlockChange> many = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            many.add(new SculptHistory.BlockChange(new BlockPos(i, 64, 0), Blocks.STONE.defaultBlockState(), null, Blocks.OAK_PLANKS.defaultBlockState(), null));
+        }
+        SculptHistory.CompactBlockLog gzLog = SculptHistory.CompactBlockLog.fromList(many).maybeCompressed();
+        check(gzLog.isCompressed() && gzLog.unpack().count == 300, "CompactBlockLog auto-compress roundtrip");
+
+        // v3.1.1: 0.1 decimal mix weights
+        SculptPattern decPat = SculptPattern.parse("0.1%minecraft:gold_block,99.9%minecraft:stone");
+        Random rng = new Random(42L);
+        int goldHits = 0;
+        for (int i = 0; i < 10_000; i++) {
+            if (decPat.sample(rng).is(Blocks.GOLD_BLOCK)) goldHits++;
+        }
+        check(goldHits > 0 && goldHits < 50, "0.1% decimal weight sampling: goldHits=" + goldHits);
+
         System.out.println("WorldSculpt v3 tests passed");
     }
 }

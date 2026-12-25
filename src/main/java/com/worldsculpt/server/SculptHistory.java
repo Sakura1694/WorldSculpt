@@ -53,10 +53,12 @@ import java.util.zip.GZIPOutputStream;
  */
 public final class SculptHistory {
     public static final int MAX_CHANGED_BLOCKS = 20_000_000;
-    public static final int MAX_HISTORY_STEPS = 30;
-    public static final int COMPRESS_THRESHOLD = 250_000;
+    public static final int MAX_HISTORY_STEPS = 100;
+    public static final int COMPRESS_THRESHOLD = 16_000;
     public static final int TICK_SLICE_THRESHOLD = 100_000;
     private static final long MAX_HISTORY_BYTES_PER_PLAYER = 128L * 1024L * 1024L; // 128 MB soft budget
+    private static final int AUTO_COMPRESS_AFTER_DEPTH = 10;
+    private static final long BRUSH_COALESCE_WINDOW_MS = 900L;
 
     public static final class BlockChange {
         public final BlockPos pos;
@@ -191,6 +193,53 @@ public final class SculptHistory {
             return compressedBytes != null;
         }
 
+        public CompactBlockLog maybeCompressed() {
+            if (compressedBytes != null || count < 256 || posLongs == null || oldIdx == null || newIdx == null) {
+                return this;
+            }
+            try {
+                byte[] gz = compress(posLongs, oldIdx, newIdx, count);
+                if (gz.length < count * 12) {
+                    return new CompactBlockLog(palette, count, null, null, null, gz, beChanges);
+                }
+            } catch (IOException ignored) {}
+            return this;
+        }
+
+        public static CompactBlockLog concat(CompactBlockLog first, CompactBlockLog second) {
+            if (first.isEmpty()) return second;
+            if (second.isEmpty()) return first;
+            UnpackedBlocks a = first.unpack();
+            UnpackedBlocks b = second.unpack();
+            int total = a.count + b.count;
+            List<BlockState> pal = new ArrayList<>(Arrays.asList(a.palette));
+            Map<BlockState, Integer> lookup = new HashMap<>(pal.size() * 2);
+            for (int i = 0; i < pal.size(); i++) lookup.put(pal.get(i), i);
+            int[] bRemap = new int[b.palette.length];
+            for (int i = 0; i < b.palette.length; i++) {
+                bRemap[i] = internPalette(pal, lookup, b.palette[i]);
+            }
+            long[] pos = new long[total];
+            int[] oldI = new int[total];
+            int[] newI = new int[total];
+            System.arraycopy(a.posLongs, 0, pos, 0, a.count);
+            System.arraycopy(a.oldIdx, 0, oldI, 0, a.count);
+            System.arraycopy(a.newIdx, 0, newI, 0, a.count);
+            for (int i = 0; i < b.count; i++) {
+                pos[a.count + i] = b.posLongs[i];
+                oldI[a.count + i] = bRemap[b.oldIdx[i]];
+                newI[a.count + i] = bRemap[b.newIdx[i]];
+            }
+            List<BeChange> bes = first.beChanges.isEmpty() && second.beChanges.isEmpty()
+                    ? List.of()
+                    : new ArrayList<>(first.beChanges.size() + second.beChanges.size());
+            if (!bes.isEmpty() || !first.beChanges.isEmpty() || !second.beChanges.isEmpty()) {
+                bes.addAll(first.beChanges);
+                bes.addAll(second.beChanges);
+            }
+            return fromArrays(pal, pos, oldI, newI, total, bes);
+        }
+
         public UnpackedBlocks unpack() {
             if (count <= 0) {
                 return new UnpackedBlocks(palette, new long[0], new int[0], new int[0], 0);
@@ -322,6 +371,8 @@ public final class SculptHistory {
     public static final class PlayerHistory {
         final Deque<EditRecord> undoStack = new ArrayDeque<>();
         final Deque<EditRecord> redoStack = new ArrayDeque<>();
+        String lastBrushKey = "";
+        long lastBrushTimeMs = 0L;
     }
 
     private static final Map<UUID, PlayerHistory> HISTORIES = new ConcurrentHashMap<>();
@@ -337,11 +388,62 @@ public final class SculptHistory {
     }
 
     public static void pushRecord(ServerPlayer player, EditRecord record) {
+        pushRecordInternal(player, record, null);
+    }
+
+    public static void pushBrushRecord(ServerPlayer player, EditRecord record, String brushKey) {
+        pushRecordInternal(player, record, brushKey);
+    }
+
+    private static void pushRecordInternal(ServerPlayer player, EditRecord record, @Nullable String brushKey) {
         if (record == null || record.totalChanges() == 0) return;
         PlayerHistory h = get(player.getUUID());
+        long now = System.currentTimeMillis();
         synchronized (h) {
-            h.undoStack.push(record);
+            boolean merged = false;
+            if (brushKey != null && !brushKey.isEmpty()
+                    && brushKey.equals(h.lastBrushKey)
+                    && (now - h.lastBrushTimeMs) <= BRUSH_COALESCE_WINDOW_MS
+                    && !h.undoStack.isEmpty()) {
+                EditRecord prev = h.undoStack.peek();
+                if (prev != null && prev.dimension.equals(record.dimension)
+                        && prev.biomes.isEmpty() && record.biomes.isEmpty()
+                        && prev.entities.isEmpty() && record.entities.isEmpty()
+                        && (prev.blockLog.count + record.blockLog.count) <= 250_000) {
+                    CompactBlockLog combined = CompactBlockLog.concat(prev.blockLog, record.blockLog);
+                    String baseLabel = record.label;
+                    int paren = baseLabel.indexOf(" (");
+                    if (paren > 0) baseLabel = baseLabel.substring(0, paren);
+                    h.undoStack.pop();
+                    h.undoStack.push(new EditRecord(prev.dimension,
+                            baseLabel + " (合并 " + combined.count + " 格)",
+                            combined, List.of(), List.of()));
+                    merged = true;
+                }
+            }
+            if (!merged) {
+                h.undoStack.push(record);
+            }
+            h.lastBrushKey = brushKey != null ? brushKey : "";
+            h.lastBrushTimeMs = brushKey != null ? now : 0L;
             h.redoStack.clear();
+
+            // Auto-compress older records beyond the newest AUTO_COMPRESS_AFTER_DEPTH steps to save RAM
+            if (h.undoStack.size() > AUTO_COMPRESS_AFTER_DEPTH) {
+                List<EditRecord> rebuilt = new ArrayList<>(h.undoStack.size());
+                int idx = 0;
+                for (EditRecord r : h.undoStack) {
+                    if (idx >= AUTO_COMPRESS_AFTER_DEPTH && !r.blockLog.isCompressed() && r.blockLog.count >= 256) {
+                        rebuilt.add(new EditRecord(r.dimension, r.label, r.blockLog.maybeCompressed(), r.biomes, r.entities));
+                    } else {
+                        rebuilt.add(r);
+                    }
+                    idx++;
+                }
+                h.undoStack.clear();
+                for (EditRecord r : rebuilt) h.undoStack.addLast(r);
+            }
+
             while (h.undoStack.size() > MAX_HISTORY_STEPS) {
                 h.undoStack.removeLast();
             }
@@ -712,6 +814,25 @@ public final class SculptHistory {
                 return true;
             }
             return false;
+        }
+
+        public int commitBrushStroke(ServerPlayer player, String brushKey, String historyLabel) {
+            if (!dirtyBiomeChunks.isEmpty()) {
+                level.getChunkSource().chunkMap.resendBiomesForChunks(new ArrayList<>(dirtyBiomeChunks));
+            }
+            if (count > 0 || !biomeChanges.isEmpty() || !entityChanges.isEmpty()) {
+                CompactBlockLog log = CompactBlockLog.fromArrays(palette, posArr, oldIdxArr, newIdxArr, count, beChanges);
+                EditRecord rec = new EditRecord(
+                        level.dimension(),
+                        historyLabel,
+                        log,
+                        new ArrayList<>(biomeChanges),
+                        new ArrayList<>(entityChanges)
+                );
+                pushBrushRecord(player, rec, brushKey);
+                ServerEvents.recordHistory(player, historyLabel);
+            }
+            return count;
         }
 
         public int commit(ServerPlayer player, String historyLabel) {

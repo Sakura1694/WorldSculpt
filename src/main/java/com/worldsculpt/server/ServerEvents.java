@@ -86,6 +86,127 @@ public final class ServerEvents {
     }
 
     @SubscribeEvent
+    public void onRegisterCommands(net.minecraftforge.event.RegisterCommandsEvent event) {
+        for (String root : List.of("ws", "worldsculpt")) {
+            event.getDispatcher().register(
+                    net.minecraft.commands.Commands.literal(root)
+                            .then(net.minecraft.commands.Commands.literal("invcheck")
+                                    .executes(ctx -> runInventoryCheck(ctx.getSource(), ctx.getSource().getPlayerOrException()))
+                                    .then(net.minecraft.commands.Commands.argument("player",
+                                                    net.minecraft.commands.arguments.EntityArgument.player())
+                                            .requires(src -> src.hasPermission(2))
+                                            .executes(ctx -> runInventoryCheck(ctx.getSource(),
+                                                    net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "player")))))
+            );
+        }
+    }
+
+    private static int runInventoryCheck(net.minecraft.commands.CommandSourceStack source, ServerPlayer target) {
+        String name = target.getName().getString();
+        if (!PocketPagesAdapter.isModLoaded()) {
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                    "§a[塑界工坊] 当前未安装 PocketPages 分页背包，玩家 " + name + " 使用原版背包路径。"), false);
+            return 1;
+        }
+        String apiErr = PocketPagesAdapter.checkAvailabilityError();
+        if (!apiErr.isEmpty()) {
+            source.sendFailure(net.minecraft.network.chat.Component.literal("§c[塑界工坊] PocketPages API 异常: " + apiErr));
+            return 0;
+        }
+        List<PocketPagesAdapter.RecoveryIssueInfo> issues = PocketPagesAdapter.inspectRecoveryIssues(target);
+        boolean usedLegacyFallback = false;
+        if (issues == null) {
+            // Read-only diagnostic fallback ONLY for /ws invcheck when server runs PocketPages < 3.1.2
+            issues = inspectPocketPagesNbtReadOnlyFallback(target);
+            usedLegacyFallback = true;
+        }
+        if (issues.isEmpty()) {
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                    "§a[塑界工坊] 玩家 " + name + " 的分页背包未检测到异常或待恢复物品，跨页统计与蓝图施工正常。"), false);
+            return 1;
+        }
+        long blocking = issues.stream().filter(PocketPagesAdapter.RecoveryIssueInfo::blocking).count();
+        long isolated = issues.size() - blocking;
+        String suffix = usedLegacyFallback
+                ? "（当前 PocketPages 版本低于 3.1.2，请升级至 3.1.2 以自动隔离缺失模组物品）"
+                : "（已安全隔离 " + isolated + " 条，待重登恢复 " + blocking + " 条；所有原始 NBT 均完整保留）";
+        int total = issues.size();
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                "§e[塑界工坊] 玩家 " + name + " 检测到 " + total + " 条分页背包异常/待恢复物品 " + suffix), false);
+        int limit = Math.min(20, issues.size());
+        for (int i = 0; i < limit; i++) {
+            PocketPagesAdapter.RecoveryIssueInfo item = issues.get(i);
+            String loc = formatSlotLocation(item.page(), item.slot());
+            String srcLbl = switch (item.source()) {
+                case "unreadableStacks" -> "隔离库";
+                case "hidden_slot" -> "隐藏页";
+                case "legacy_extra" -> "旧储备";
+                default -> item.source();
+            };
+            String line = (i + 1) + ". [" + srcLbl + "] " + loc
+                    + " | ID: " + item.itemId() + " x" + item.count()
+                    + " | 原因: " + item.reason()
+                    + " | 恢复: " + item.hint();
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal("§7" + line), false);
+        }
+        if (issues.size() > limit) {
+            int more = issues.size() - limit;
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal("§8... 还有 " + more + " 条未显示"), false);
+        }
+        return total;
+    }
+
+    private static String formatSlotLocation(int page, int slot) {
+        if (page == -1 && slot >= 0 && slot < 9) return "快捷栏第 " + (slot + 1) + " 格";
+        if (page >= 0 && slot >= 9) {
+            int row = ((slot - 9) / 9) + 1;
+            int col = ((slot - 9) % 9) + 1;
+            return "第 " + (page + 1) + " 页 第 " + row + " 行 第 " + col + " 格";
+        }
+        if (page >= 0) return "第 " + (page + 1) + " 页" + (slot >= 0 ? (" 槽位 " + slot) : "");
+        return "未知位置";
+    }
+
+    private static List<PocketPagesAdapter.RecoveryIssueInfo> inspectPocketPagesNbtReadOnlyFallback(ServerPlayer target) {
+        List<PocketPagesAdapter.RecoveryIssueInfo> out = new ArrayList<>();
+        CompoundTag root = target.getPersistentData();
+        if (!root.contains("PlayerPersisted", net.minecraft.nbt.Tag.TAG_COMPOUND)) return out;
+        CompoundTag keep = root.getCompound("PlayerPersisted");
+        if (!keep.contains("pocketpages", net.minecraft.nbt.Tag.TAG_COMPOUND)) return out;
+        CompoundTag d = keep.getCompound("pocketpages");
+        if (d.contains("unreadableStacks", net.minecraft.nbt.Tag.TAG_COMPOUND)) {
+            CompoundTag vault = d.getCompound("unreadableStacks");
+            for (String key : new java.util.TreeSet<>(vault.getAllKeys())) {
+                int page = -1, slot = -1;
+                String[] parts = key.split("/");
+                if (parts.length >= 2) {
+                    try { page = Integer.parseInt(parts[0]); } catch (NumberFormatException ignored) {}
+                    try { slot = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) {}
+                }
+                CompoundTag raw = vault.getCompound(key);
+                String id = raw.getString("id");
+                if (id.isEmpty()) id = "<missing id>";
+                int cnt = raw.getInt("Count");
+                net.minecraft.world.item.ItemStack decoded;
+                try {
+                    decoded = net.minecraft.world.item.ItemStack.of(raw.copy());
+                } catch (RuntimeException ex) {
+                    decoded = net.minecraft.world.item.ItemStack.EMPTY;
+                }
+                boolean valid = !decoded.isEmpty() && decoded.getCount() <= Math.max(1, Math.min(64, decoded.getMaxStackSize()));
+                String reason = decoded.isEmpty()
+                        ? "缺失模组或物品 ID 未注册"
+                        : (valid ? "可恢复的有效物品（待重登拆入冻结页）" : "超出单格堆叠上限");
+                String hint = valid
+                        ? "重新登录即可自动恢复到末尾冻结页"
+                        : "装回对应模组并重登可恢复；升级 PocketPages 3.1.2 可自动隔离不阻断施工";
+                out.add(new PocketPagesAdapter.RecoveryIssueInfo("unreadableStacks", page, slot, id, cnt, valid, reason, hint));
+            }
+        }
+        return out;
+    }
+
+    @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         LargeEditScheduler.tick(event.getServer());

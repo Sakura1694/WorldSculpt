@@ -20,13 +20,13 @@ public final class PaletteStorage {
 
     public static class WeightedBlock {
         public String blockId;
-        public int weight;
+        public double weight;
 
         public WeightedBlock() {}
 
-        public WeightedBlock(String blockId, int weight) {
+        public WeightedBlock(String blockId, double weight) {
             this.blockId = blockId;
-            this.weight = Math.max(1, weight);
+            this.weight = Math.max(0.1, Math.round(weight * 10.0) / 10.0);
         }
     }
 
@@ -104,7 +104,8 @@ public final class PaletteStorage {
     }
 
     private static Path getFilePath() {
-        return FMLPaths.CONFIGDIR.get().resolve("worldsculpt_config.json");
+        Path cfgDir = FMLPaths.CONFIGDIR.get();
+        return cfgDir != null ? cfgDir.resolve("worldsculpt_config.json") : null;
     }
 
     public static StorageData get() {
@@ -114,7 +115,7 @@ public final class PaletteStorage {
 
     public static void load() {
         Path path = getFilePath();
-        if (Files.exists(path)) {
+        if (path != null && Files.exists(path)) {
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
                 StorageData loaded = GSON.fromJson(reader, StorageData.class);
                 if (loaded != null) {
@@ -146,12 +147,13 @@ public final class PaletteStorage {
             }
         }
         data = createDefaults();
-        save();
+        if (path != null) save();
     }
 
     public static void save() {
         if (data == null) return;
         Path path = getFilePath();
+        if (path == null) return;
         try {
             Files.createDirectories(path.getParent());
             try (Writer writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {

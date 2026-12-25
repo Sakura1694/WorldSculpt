@@ -280,10 +280,11 @@ public final class ClientInit {
                 } catch (Throwable ignored) {}
             }
 
-            // Continuous Left-Click Hold Paint in BRUSH / SHATTER mode!
-            if (state.toolMode == ClientState.ToolMode.BRUSH && mc.screen == null && mc.options.keyAttack.isDown()) {
+            // Continuous Left-Click Hold Paint in BRUSH / SHATTER mode (disabled for Flood Fill & Water Tool to avoid misclicks!)
+            if (state.toolMode == ClientState.ToolMode.BRUSH && !state.waterToolActive
+                    && mc.screen == null && mc.options.keyAttack.isDown()) {
                 long now = System.currentTimeMillis();
-                if (state.brushType!=10 && now - lastBrushTickMs >= 135L) {
+                if (state.brushType != 10 && now - lastBrushTickMs >= 135L) {
                     applyActiveBrushAtAim(state, false);
                 }
             }
@@ -830,6 +831,11 @@ public final class ClientInit {
 
             if (state.toolMode == ClientState.ToolMode.BRUSH) {
                 event.setCanceled(true);
+                if (state.waterToolActive) {
+                    state.floodRadius = Math.max(4, Math.min(64, state.floodRadius + dir * 2));
+                    state.showToast((state.floodMode == 0 ? "注水" : "连通抽水") + "半径: " + state.floodRadius + " 格（深度上限 " + state.floodDepth + " 格）", false);
+                    return;
+                }
                 int maxR = state.brushType == ClientState.BRUSH_BIOME ? 32 : 24;
                 int minR = state.brushType == ClientState.BRUSH_BIOME ? 2 : 1;
                 state.brushRadius = Math.max(minR, Math.min(maxR, state.brushRadius + dir));
@@ -1428,6 +1434,31 @@ public final class ClientInit {
         private void applyActiveBrushAtAim(ClientState state, boolean showMissToast) {
             long now = System.currentTimeMillis();
             lastBrushTickMs = now;
+            if (state.waterToolActive) {
+                Minecraft mc = Minecraft.getInstance();
+                if (mc.player == null || mc.level == null) return;
+                Vec3 eye = mc.player.getEyePosition(1.0f);
+                Vec3 end = eye.add(mc.player.getViewVector(1.0f).scale(72.0));
+                net.minecraft.world.level.ClipContext.Fluid fm = state.floodMode == 1
+                        ? net.minecraft.world.level.ClipContext.Fluid.ANY
+                        : net.minecraft.world.level.ClipContext.Fluid.NONE;
+                BlockHitResult wh = mc.level.clip(new net.minecraft.world.level.ClipContext(
+                        eye, end, net.minecraft.world.level.ClipContext.Block.OUTLINE, fm, mc.player));
+                if (wh.getType() != net.minecraft.world.phys.HitResult.Type.BLOCK) {
+                    if (showMissToast) state.showToast("请将准星对准水域或池底（72格内）再左键执行", true);
+                    return;
+                }
+                BlockPos target = state.floodMode == 0 ? wh.getBlockPos().relative(wh.getDirection()) : wh.getBlockPos();
+                CompoundTag wt = new CompoundTag();
+                wt.putLong("pos", target.asLong());
+                wt.putInt("mode", state.floodMode);
+                wt.putInt("radius", state.floodRadius);
+                wt.putInt("depth", state.floodDepth);
+                wt.putBoolean("clearPlants", state.drainClearPlants);
+                wt.putBoolean("clearWaterlogged", state.drainClearWaterlogged);
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.FLOOD_FILL_APPLY, wt));
+                return;
+            }
             BlockHitResult hit = ClientState.raytraceBlock(72.0);
             if (hit == null) {
                 if (showMissToast) state.showToast("请将准星对准 72 格内的方块再涂刷", true);
@@ -1765,14 +1796,26 @@ public final class ClientInit {
             }
 
             if (showToast) {
-                int tw = font.width(state.toastMessage) + 20;
+                int maxBoxW = Math.max(140, Math.min(screenW - 24, 380));
+                int maxTextW = maxBoxW - 18;
+                java.util.List<net.minecraft.util.FormattedCharSequence> lines =
+                        font.split(net.minecraft.network.chat.Component.literal(state.toastMessage), maxTextW);
+                int maxLineW = 0;
+                for (var line : lines) {
+                    maxLineW = Math.max(maxLineW, font.width(line));
+                }
+                int tw = Math.min(maxBoxW, maxLineW + 18);
+                int th = Math.max(18, lines.size() * 10 + 8);
                 int tx = (screenW - tw) / 2;
-                int ty = screenH - 72;
-                int bg = state.toastIsError ? 0xD44A1414 : 0xD4122A22;
+                int ty = Math.max(8, screenH - 54 - th);
+                int bg = state.toastIsError ? 0xE04A1414 : 0xDC122A22;
                 int border = state.toastIsError ? 0xFFFF5E5E : 0xFF42E68A;
-                gg.fill(tx, ty, tx + tw, ty + 18, bg);
-                gg.renderOutline(tx, ty, tw, 18, border);
-                gg.drawCenteredString(font, state.toastMessage, screenW / 2, ty + 5, 0xFFFFFFFF);
+                gg.fill(tx, ty, tx + tw, ty + th, bg);
+                gg.renderOutline(tx, ty, tw, th, border);
+                for (int i = 0; i < lines.size(); i++) {
+                    int lw = font.width(lines.get(i));
+                    gg.drawString(font, lines.get(i), tx + (tw - lw) / 2, ty + 4 + i * 10, 0xFFFFFFFF, true);
+                }
             }
         }
 
@@ -1827,6 +1870,14 @@ public final class ClientInit {
                 }
             }
             if (s.toolMode == ClientState.ToolMode.BRUSH) {
+                if (s.waterToolActive) {
+                    if (s.floodMode == 0) {
+                        return "§b注水工具(3D预览) | 半径:" + s.floodRadius + " 深:" + s.floodDepth;
+                    }
+                    return "§e连通抽水(3D预览) | 半径:" + s.floodRadius
+                            + (s.drainClearPlants ? " 清海草" : "")
+                            + (s.drainClearWaterlogged ? " 解含水" : " 护含水");
+                }
                 String[] bn = {"球体", "圆柱", "平滑", "抬升", "下凹", "侵蚀", "压平", "表面涂", "坡度涂", "岩石", "灌填", "撒点", "破碎", "群系"};
                 String name = (s.brushType >= 0 && s.brushType < bn.length) ? bn[s.brushType] : "笔刷";
                 if (s.brushType == ClientState.BRUSH_SHATTER) {
@@ -1946,7 +1997,9 @@ public final class ClientInit {
                 }
                 case BLUEPRINT -> "右确认/左锁" + (rotK.isEmpty() ? "" : " | " + rotK + "转")
                         + (mirrorStr.isEmpty() ? "" : " | " + mirrorStr) + " | Shift+轮移动";
-                case BRUSH -> "左键涂刷(可长按) | 右键撤销 | Shift+滚轮调半径";
+                case BRUSH -> s.waterToolActive
+                        ? "左键确认注水/抽水(看预览防漏水) | 右键撤销 | Shift+滚轮调半径"
+                        : "左键涂刷(可长按) | 右键撤销 | Shift+滚轮调半径";
                 case LIVE_PREVIEW -> {
                     if (s.liveSubMode == ClientState.LiveSubMode.GEOMETRY
                             && s.geoParams.shapeType == GeometryParams.SHAPE_LINE_CURVE) {

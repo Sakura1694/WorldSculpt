@@ -427,7 +427,7 @@ public final class ChunkedProjectionVbo {
                         continue;
                     }
 
-                    if (actual.equals(expected)) {
+                    if (proj.statesMatch(actual, expected)) {
                         chunk.correctCount++;
                     } else if (actual.isAir() || actual.canBeReplaced()) {
                         chunk.missingCount++;

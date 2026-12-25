@@ -126,19 +126,23 @@ public final class PlayerInventoryHelper {
         return CountResult.ok(total);
     }
 
-    public record BatchCountResult(Status status, Map<Item, PocketPagesAdapter.StockBreakdown> stockByItem, String message) {
+    public record BatchCountResult(Status status, Map<Item, PocketPagesAdapter.StockBreakdown> stockByItem,
+                                   String message, String advisory) {
         public static BatchCountResult ok(Map<Item, PocketPagesAdapter.StockBreakdown> stock) {
-            return new BatchCountResult(Status.OK, stock, "");
+            return new BatchCountResult(Status.OK, stock, "", "");
+        }
+        public static BatchCountResult ok(Map<Item, PocketPagesAdapter.StockBreakdown> stock, String advisory) {
+            return new BatchCountResult(Status.OK, stock, "", advisory == null ? "" : advisory);
         }
         public static BatchCountResult incomplete(String message) {
-            return new BatchCountResult(Status.INCOMPLETE, Map.of(), message);
+            return new BatchCountResult(Status.INCOMPLETE, Map.of(), message, "");
         }
     }
 
     /**
      * Single-pass O(slots) batch stock count for MaterialListScreen.
      * Separates extractable (available) vs locked/frozen counts:
-     * - PocketPages installed: 1 call to PocketPagesAPI.snapshot(player) + non-overlapping vanilla offhand.
+     * - PocketPages installed: 1 call to PocketPagesAPI.countBatch/snapshot + non-overlapping vanilla offhand.
      * - Vanilla only: 1 pass over inv.items + inv.offhand (all unlocked/available).
      */
     public static BatchCountResult countPlainItemsBatch(ServerPlayer player, Set<Item> targetItems) {
@@ -166,7 +170,7 @@ public final class PlayerInventoryHelper {
                 long locked = prev != null ? prev.locked() : 0L;
                 merged.put(item, new PocketPagesAdapter.StockBreakdown(avail, locked));
             }
-            return BatchCountResult.ok(merged);
+            return BatchCountResult.ok(merged, pp.advisory());
         }
 
         // Vanilla path (PocketPages not installed): single O(slots) pass
