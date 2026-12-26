@@ -1,5 +1,7 @@
 # WorldSculpt · 塑界工坊
 
+<img src="src/main/resources/logo.png" alt="WorldSculpt Logo" width="88" align="right" />
+
 在游戏里框选建筑、预览蓝图、铺设地形和编辑展示实体。生存模式可以按层施工，材料清单会显示库存、缺料和借用数量。
 
 **[下载最新正式版](https://github.com/Sakura1694/WorldSculpt/releases/latest)** · [全部版本](https://github.com/Sakura1694/WorldSculpt/releases) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md) · [开发与测试](CONTRIBUTING.md)
