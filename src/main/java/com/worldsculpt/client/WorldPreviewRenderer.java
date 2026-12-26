@@ -37,7 +37,6 @@ import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -88,7 +87,7 @@ public final class WorldPreviewRenderer {
         boolean displayActive = state.isDisplayWorkshopActive();
         boolean hasMissingOverlay = state.showAllMissingOverlay
                 || (!state.highlightMissingId.isEmpty() && System.currentTimeMillis() < state.highlightMissingUntilMs);
-        boolean hasQuickTool = state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
+        boolean hasQuickTool = state.quickBuildMode != ClientState.QUICK_NONE;
         boolean hasSpiralPrev = state.displaySpiralPreviewActive && state.hasSelectedDisplays();
         var draft = mc.screen instanceof BlockAttributeScreen editor ? editor.blockDraft() : null;
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
@@ -131,6 +130,8 @@ public final class WorldPreviewRenderer {
         // 1. Multi-shape Selection visualization
         if (state.hasSelection || state.pos1 != null || state.toolMode == ClientState.ToolMode.SELECTION) {
             renderSelection(poseStack, buffers, state, overlayBoxes, overlayTris);
+            CuboidMeasure selected = state.selectionMeasure();
+            if (selected != null && !state.measuring()) markCenters(selected, camPos, xrayLines);
         }
 
         // 2. Blueprint / Cut-Move preview (GPU VBO!)
@@ -248,7 +249,13 @@ public final class WorldPreviewRenderer {
 
         // 8. Mob-Spawn Light Level Overlay
         if (state.lightOverlayEnabled) {
-            renderLightLevelOverlay(poseStack, buffers, mc);
+            var wire = buffers.getBuffer(RenderType.lines());
+            state.lightSurvey.paint(mc.level,mc.player.blockPosition(),frustum,(x,y,z,sky)->{
+                float g=sky?.85f:.15f;
+                double py=y+1.02;
+                drawLine(poseStack,wire,x+.15,py,z+.15,x+.85,py,z+.85,1,g,.12f,.92f);
+                drawLine(poseStack,wire,x+.85,py,z+.15,x+.15,py,z+.85,1,g,.12f,.92f);
+            });
         }
 
         // Flush translucent non-depth-writing overlays FIRST (so they respect world depth, NEVER self-occlude, and lines stay 100% crisp on top!)
@@ -324,6 +331,27 @@ public final class WorldPreviewRenderer {
         out.add(new XrayLine(b3.x, b3.y, b3.z, b2.x, b2.y, b2.z, r, g, b, a * 0.75f));
         out.add(new XrayLine(b2.x, b2.y, b2.z, b4.x, b4.y, b4.z, r, g, b, a * 0.75f));
         out.add(new XrayLine(b4.x, b4.y, b4.z, b1.x, b1.y, b1.z, r, g, b, a * 0.75f));
+    }
+
+    private static void markCenters(CuboidMeasure box, Vec3 eye, List<XrayLine> out) {
+        Vec3 c = box.center();
+        double size = Math.min(2.5, Math.max(.24, eye.distanceTo(c)*.014));
+        // Three gold cross hairs, with a smaller bright core, visible through the selection.
+        for (int axis = 0; axis < 3; axis++) {
+            double x = axis == 0 ? size : 0, y = axis == 1 ? size : 0, z = axis == 2 ? size : 0;
+            out.add(new XrayLine(c.x-x, c.y-y, c.z-z, c.x+x, c.y+y, c.z+z, 1f,.72f,.05f,1f));
+        }
+        double core = size * .31;
+        addXrayWireBox(out,c.x-core,c.y-core,c.z-core,c.x+core,c.y+core,c.z+core,1f,.86f,.25f,1f);
+        // Wire octahedra keep a diamond silhouette from any viewing direction.
+        for (Vec3 p : box.edgeCenters()) {
+            double d = Math.min(.8, Math.max(.105, eye.distanceTo(p)*.006));
+            for (double u : new double[]{-d,d}) for (double v : new double[]{-d,d}) {
+                out.add(new XrayLine(p.x+u,p.y,p.z,p.x,p.y+v,p.z,.15f,.96f,1f,.98f));
+                out.add(new XrayLine(p.x+u,p.y,p.z,p.x,p.y,p.z+v,.15f,.96f,1f,.98f));
+                out.add(new XrayLine(p.x,p.y+u,p.z,p.x,p.y,p.z+v,.15f,.96f,1f,.98f));
+            }
+        }
     }
 
     private record XrayLine(double x0, double y0, double z0, double x1, double y1, double z1,
@@ -1614,15 +1642,21 @@ public final class WorldPreviewRenderer {
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
         boolean survivalQuick = state.quickBuildMode != ClientState.QUICK_RULER && !mc.player.isCreative();
         double reach = survivalQuick ? Math.min(64.0, ClientState.getToolReach()) : ClientState.getToolReach();
-        BlockHitResult hit = ClientState.raytraceBlock(reach);
+        BlockHitResult hit = state.measuring() && state.ruler.locked() ? null : ClientState.raytraceBlock(reach);
 
-        // 1. 3D Ruler Laser (stays visible if rulerStart is set OR mode is QUICK_RULER!)
-        if (state.quickBuildMode == ClientState.QUICK_RULER || state.rulerStart != null) {
-            BlockHitResult rulerHit = state.quickBuildMode == ClientState.QUICK_RULER
-                    ? ClientState.raytraceBlock(ClientState.getToolReach()) : hit;
-            BlockPos aim = rulerHit != null ? rulerHit.getBlockPos() : null;
-            if (state.rulerStart != null) {
-                BlockPos a = state.rulerStart;
+        if (state.measuring()) {
+            BlockPos aim = hit == null ? null : hit.getBlockPos();
+            if (state.ruler.start() != null) {
+                BlockPos a = state.ruler.start();
+                CuboidMeasure measure = state.ruler.measure(aim);
+                if (measure != null) {
+                    aim = measure.b();
+                    // Anchor the twelve midpoints on the actual outside edges of the future selection.
+                    addXrayWireBox(xrayLines, Math.min(a.getX(),aim.getX()), Math.min(a.getY(),aim.getY()),
+                            Math.min(a.getZ(),aim.getZ()), Math.max(a.getX(),aim.getX())+1,
+                            Math.max(a.getY(),aim.getY())+1, Math.max(a.getZ(),aim.getZ())+1, .35f,.8f,1f,.42f);
+                    markCenters(measure, mc.gameRenderer.getMainCamera().getPosition(), xrayLines);
+                }
                 addXrayWireBox(xrayLines, a.getX() - 0.02, a.getY() - 0.02, a.getZ() - 0.02,
                         a.getX() + 1.02, a.getY() + 1.02, a.getZ() + 1.02, 0.25f, 1.0f, 0.65f, 0.95f);
                 if (aim != null) {
@@ -1639,17 +1673,12 @@ public final class WorldPreviewRenderer {
                         Vec3 s1 = p0.lerp(p1, t1);
                         xrayLines.add(new XrayLine(s0.x, s0.y, s0.z, s1.x, s1.y, s1.z, 0.35f, 0.96f, 1.0f, 0.96f));
                     }
-                    // Subtle bounding box corners
-                    int mnX = Math.min(a.getX(), aim.getX()), mxX = Math.max(a.getX(), aim.getX()) + 1;
-                    int mnY = Math.min(a.getY(), aim.getY()), mxY = Math.max(a.getY(), aim.getY()) + 1;
-                    int mnZ = Math.min(a.getZ(), aim.getZ()), mxZ = Math.max(a.getZ(), aim.getZ()) + 1;
-                    drawWireBox(ps, lines, mnX, mnY, mnZ, mxX, mxY, mxZ, 0.35f, 0.90f, 1.0f, 0.35f);
                 }
             } else if (aim != null) {
                 drawWireBox(ps, lines, aim.getX() - 0.01, aim.getY() - 0.01, aim.getZ() - 0.01,
                         aim.getX() + 1.01, aim.getY() + 1.01, aim.getZ() + 1.01, 0.25f, 1.0f, 0.65f, 0.90f);
             }
-            if (state.quickBuildMode == ClientState.QUICK_RULER) return;
+            return;
         }
 
         // 2. Line / Plane / Builder's Wand Quick-Build Live Preview
@@ -2019,45 +2048,6 @@ public final class WorldPreviewRenderer {
             BlockPos hp = hov.worldPos();
             drawWireBox(ps, lines, hp.getX() - 0.012, hp.getY() - 0.012, hp.getZ() - 0.012,
                     hp.getX() + 1.012, hp.getY() + 1.012, hp.getZ() + 1.012, 1.0f, 1.0f, 1.0f, 0.98f);
-        }
-    }
-
-    // ==================== 8. MOB-SPAWN LIGHT LEVEL OVERLAY ====================
-
-    private static void renderLightLevelOverlay(PoseStack ps, MultiBufferSource.BufferSource buffers, Minecraft mc) {
-        if (mc.player == null || mc.level == null) return;
-        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
-        BlockPos center = mc.player.blockPosition();
-        int radXZ = 16;
-        int radY = 8;
-        BlockPos.MutableBlockPos floorPos = new BlockPos.MutableBlockPos();
-        BlockPos.MutableBlockPos airPos = new BlockPos.MutableBlockPos();
-
-        for (int dy = -radY; dy <= radY; dy++) {
-            int y = center.getY() + dy;
-            for (int dz = -radXZ; dz <= radXZ; dz++) {
-                int z = center.getZ() + dz;
-                for (int dx = -radXZ; dx <= radXZ; dx++) {
-                    if (dx * dx + dz * dz > radXZ * radXZ) continue;
-                    int x = center.getX() + dx;
-                    floorPos.set(x, y, z);
-                    BlockState floor = mc.level.getBlockState(floorPos);
-                    if (!floor.isFaceSturdy(mc.level, floorPos, Direction.UP)) continue;
-                    airPos.set(x, y + 1, z);
-                    BlockState above = mc.level.getBlockState(airPos);
-                    if (!above.isAir() && above.canOcclude()) continue;
-
-                    int blockLight = mc.level.getBrightness(LightLayer.BLOCK, airPos);
-                    if (blockLight > 0) continue; // Safe in 1.18+ (hostile mobs require blockLight == 0)
-                    int skyLight = mc.level.getBrightness(LightLayer.SKY, airPos);
-                    float r = 1.0f;
-                    float g = (skyLight > 0) ? 0.85f : 0.15f; // Yellow = night spawn, Red = always spawn!
-                    float b = 0.12f;
-                    double py = y + 1.02;
-                    drawLine(ps, lines, x + 0.15, py, z + 0.15, x + 0.85, py, z + 0.85, r, g, b, 0.92f);
-                    drawLine(ps, lines, x + 0.85, py, z + 0.15, x + 0.15, py, z + 0.85, r, g, b, 0.92f);
-                }
-            }
         }
     }
 

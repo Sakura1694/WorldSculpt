@@ -248,6 +248,10 @@ public final class ClientInit {
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null) return;
             ClientState state = ClientState.get();
+            if (state.lightOverlayEnabled) state.lightSurvey.tick(mc.level, mc.player.blockPosition(), PaletteStorage.get());
+            else state.lightSurvey.reset();
+            state.ruler.tick(mc.level.dimension(), mc.options.keyUse.isDown());
+            if (!state.measuring() && state.quickBuildMode == ClientState.QUICK_RULER) state.stopQuickTool();
             ClientProjection.get().clientTick();
 
             // Live crosshair hover highlight detection for Display Entities — ONLY when in Display Workshop or editing entities!
@@ -291,7 +295,7 @@ public final class ClientInit {
 
             // Bulldozer continuous fast-break after 350ms hold warmup (supports optional same-block-only filter!)
             if (state.caps.bulldozer && mc.screen == null && state.toolMode == ClientState.ToolMode.NORMAL
-                    && !state.displayPreviewActive && mc.options.keyAttack.isDown()) {
+                    && !state.measuring() && !state.displayPreviewActive && mc.options.keyAttack.isDown()) {
                 long now = System.currentTimeMillis();
                 if (bulldozerHoldStartMs == 0L) {
                     bulldozerHoldStartMs = now;
@@ -327,7 +331,7 @@ public final class ClientInit {
 
             // Fluid Interact continuous left-click hold break
             if (state.caps.fluidInteract && mc.screen == null && state.toolMode == ClientState.ToolMode.NORMAL
-                    && !state.displayPreviewActive && mc.options.keyAttack.isDown()) {
+                    && !state.measuring() && !state.displayPreviewActive && mc.options.keyAttack.isDown()) {
                 long now = System.currentTimeMillis();
                 if (now - lastFluidBreakMs > 130L) {
                     double reach = state.caps.infiniteReach ? state.caps.reachDistance : 6.0;
@@ -499,9 +503,6 @@ public final class ClientInit {
                 }
                 BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                 if (hit != null || state.hasSelection) {
-                    if (state.hasSelection) {
-                        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
-                    }
                     mc.setScreen(new BlockAttributeScreen(hit != null ? hit.getBlockPos() : null, hit == null && state.hasSelection));
                 } else {
                     state.showToast("请对准方块或先框选区域再编辑属性", true);
@@ -552,7 +553,7 @@ public final class ClientInit {
             }
             while (SculptKeybinds.TOGGLE_LIGHT_OVERLAY.consumeClick()) {
                 state.lightOverlayEnabled = !state.lightOverlayEnabled;
-                state.showToast(state.lightOverlayEnabled ? "已开启【刷怪光照检测】红X=全天刷怪 黄X=夜晚刷怪" : "已关闭刷怪光照检测", false);
+                state.showToast(state.lightOverlayEnabled ? "已开启【刷怪光照检测】红X无天光 黄X有天光" : "已关闭刷怪光照检测", false);
             }
             boolean loanTriggered = false;
             while (SculptKeybinds.PROJECTION_LOAN_PLACE.consumeClick()) {
@@ -1075,6 +1076,28 @@ public final class ClientInit {
             if (mc.player == null || mc.level == null || mc.screen != null) return;
             ClientState state = ClientState.get();
 
+            // Consume both hands and auto-repeat. A held click must not move corner B after conversion.
+            if (event.isUseItem() && state.ruler.held()) {
+                event.setCanceled(true);
+                event.setSwingHand(false);
+                return;
+            }
+            if (state.measuring() && (event.isUseItem() || event.isAttack())) {
+                event.setCanceled(true);
+                event.setSwingHand(false);
+                if (event.isAttack()) {
+                    state.ruler.undo();
+                } else if (event.getHand() == net.minecraft.world.InteractionHand.MAIN_HAND && state.ruler.press()) {
+                    if (state.ruler.locked()) {
+                        if (Screen.hasShiftDown()) state.ruler.convert(state);
+                    } else {
+                        var hit = ClientState.raytraceBlock(ClientState.getToolReach());
+                        if (hit != null) state.ruler.pin(hit.getBlockPos(), mc.level.dimension());
+                    }
+                }
+                return;
+            }
+
             if (event.isUseItem() && event.getHand()==net.minecraft.world.InteractionHand.MAIN_HAND && !mc.player.isShiftKeyDown()) {
                 int id=state.aimedSwitch();
                 if (id>=0) {
@@ -1294,34 +1317,7 @@ public final class ClientInit {
                 double qReach = (state.quickBuildMode != ClientState.QUICK_RULER && !mc.player.isCreative())
                         ? Math.min(64.0, ClientState.getToolReach()) : ClientState.getToolReach();
                 BlockHitResult qHit = ClientState.raytraceBlock(qReach);
-                if (state.quickBuildMode == ClientState.QUICK_RULER) {
-                    if (event.isUseItem() && qHit != null) {
-                        event.setCanceled(true);
-                        event.setSwingHand(true);
-                        BlockPos bp = qHit.getBlockPos();
-                        if (state.rulerStart == null) {
-                            state.rulerStart = bp;
-                            state.showToast("3D 测距起点已定于 (" + bp.getX() + "," + bp.getY() + "," + bp.getZ() + ") — 移动准星实时量距，左键清除", false);
-                        } else {
-                            int dx = Math.abs(bp.getX() - state.rulerStart.getX());
-                            int dy = Math.abs(bp.getY() - state.rulerStart.getY());
-                            int dz = Math.abs(bp.getZ() - state.rulerStart.getZ());
-                            double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                            state.showToast(String.format(java.util.Locale.ROOT,
-                                    "测距结果: 直线 %.2f 格 | ΔX:%d ΔY:%d ΔZ:%d | %s（已重置新起点）",
-                                    dist, dx, dy, dz, ClientState.formatSelectionParity(state.rulerStart, bp)), false);
-                            state.rulerStart = bp;
-                        }
-                        return;
-                    }
-                    if (event.isAttack() && state.rulerStart != null) {
-                        event.setCanceled(true);
-                        event.setSwingHand(false);
-                        state.rulerStart = null;
-                        state.showToast("已清除 3D 测距线", false);
-                        return;
-                    }
-                } else if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
+                if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
                     if (event.isAttack() && state.quickBuildStart != null) {
                         event.setCanceled(true);
                         event.setSwingHand(false);
@@ -1737,14 +1733,14 @@ public final class ClientInit {
                     || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
                     || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
             PaletteStorage.StorageData cfg = PaletteStorage.get();
-            if (state.aimedSwitch()>=0)
+            if (!state.measuring() && state.aimedSwitch()>=0)
                 event.getGuiGraphics().drawCenteredString(mc.font,"右键开关",mc.getWindow().getGuiScaledWidth()/2,
                         mc.getWindow().getGuiScaledHeight()-64,0xc0dcffff);
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
                     || state.hasSelectedDisplays() || state.displayPreviewActive || state.displaySpiralPreviewActive
                     || (proj.active && proj.visible) || state.lightOverlayEnabled
                     || state.biomeOverlayEnabled || state.placePreviewInvalid
-                    || state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
+                    || state.quickBuildMode != ClientState.QUICK_NONE;
             long now = System.currentTimeMillis();
             boolean showToast = now < state.toastExpireMs && !state.toastMessage.isEmpty();
             boolean showHoverPill = state.isDisplayWorkshopActive() && state.hoveredDisplayEntityId >= 0;
@@ -1757,7 +1753,7 @@ public final class ClientInit {
                 shiftNudge = ClientState.getActiveAltExpandTarget(mc);
             }
             boolean showShiftPlaceHint = !showHoverPill && !showProjPill && state.placePreviewNeedsShift;
-            boolean showQuickPill = state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
+            boolean showQuickPill = state.quickBuildMode != ClientState.QUICK_NONE;
             if (!showCard && !showToast && !showHoverPill && !showProjPill && !showCompass
                     && shiftNudge == null && !showShiftPlaceHint && !showQuickPill) return;
 
@@ -1845,7 +1841,10 @@ public final class ClientInit {
             }
 
             // D. Live 3D Ruler & Quick-Build Crosshair Readout Pill
-            if (showQuickPill) {
+            boolean measuring = state.measuring() || (state.toolMode == ClientState.ToolMode.SELECTION && state.selectionShape == 0);
+            if (measuring) {
+                drawMeasurement(gg, font, state, screenW, screenH, nextPillY);
+            } else if (showQuickPill) {
                 String qPill = buildQuickToolCrosshairPill(mc, state);
                 if (!qPill.isEmpty()) {
                     int pw = font.width(qPill) + 12;
@@ -2007,6 +2006,8 @@ public final class ClientInit {
                 int th = Math.max(18, lines.size() * 10 + 8);
                 int tx = (screenW - tw) / 2;
                 int ty = Math.max(8, screenH - 54 - th);
+                // At large GUI scales, keep selection confirmation clear of the readout.
+                if (measuring && ty < nextPillY + 54) ty = Math.max(8, screenH / 2 - th - 16);
                 int bg = state.toastIsError ? 0xE04A1414 : 0xDC122A22;
                 int border = state.toastIsError ? 0xFFFF5E5E : 0xFF42E68A;
                 gg.fill(tx, ty, tx + tw, ty + th, bg);
@@ -2018,23 +2019,49 @@ public final class ClientInit {
             }
         }
 
+        private static void drawMeasurement(GuiGraphics g, Font font, ClientState state, int width, int height, int y) {
+            boolean ruler = state.measuring();
+            CuboidMeasure m = state.selectionMeasure();
+            String hint = "";
+            String title = "§b长方体";
+            if (ruler) {
+                var tool = state.ruler;
+                var hit = tool.locked() ? null : ClientState.raytraceBlock(ClientState.getToolReach());
+                m = tool.measure(hit == null ? null : hit.getBlockPos());
+                title = tool.locked() ? "§a已锁定" : "§b测距";
+                hint = tool.start() == null ? "§b测距尺  §f右键定起点" : !tool.locked()
+                        ? "§f右键锁定终点  §7左键清除"
+                        : (state.hasPermission ? "§aShift+右键转选区  " : "§7转选区需创造或 OP  ") + "§f左键重选终点";
+            } else if (m == null && (state.pos1 != null || state.pos2 != null)) {
+                var hit = ClientState.raytraceBlock(ClientState.getToolReach());
+                if (hit != null) {
+                    m = state.pos1 == null ? new CuboidMeasure(hit.getBlockPos(), state.pos2)
+                            : new CuboidMeasure(state.pos1, hit.getBlockPos());
+                    title = "§b预量";
+                    hint = state.pos1 == null ? "左键确定点 1" : "右键确定点 2";
+                }
+            }
+            var rows = new java.util.ArrayList<String>();
+            if (m != null) rows.addAll(m.details(title));
+            if (!hint.isEmpty()) rows.add(hint);
+            if (rows.isEmpty()) return;
+            int textWidth = rows.stream().mapToInt(font::width).max().orElse(1);
+            float scale = Math.min(1f, (width - 22f) / Math.max(1, textWidth));
+            int w = (int)Math.ceil(textWidth * scale) + 12, x = (width - w) / 2;
+            int h = (int)Math.ceil(rows.size() * 11 * scale) + 6;
+            if (y + h > height - 39) y = height / 2 - h - 14;
+            g.fill(x, y, x+w, y+h, 0xDE0D1825);
+            g.fill(x, y, x+2, y+h, ruler && state.ruler.locked() ? 0xFF52E699 : 0xFF52D9FF);
+            g.pose().pushPose();
+            g.pose().translate(x+6, y+4, 0);
+            g.pose().scale(scale, scale, 1);
+            for (int j=0; j<rows.size(); j++) g.drawString(font, rows.get(j), 0, j*11, 0xFFFFFFFF, false);
+            g.pose().popPose();
+        }
+
         private static String buildQuickToolCrosshairPill(Minecraft mc, ClientState state) {
             if (mc.level == null) return "";
             BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
-            if (state.quickBuildMode == ClientState.QUICK_RULER || state.rulerStart != null) {
-                if (state.rulerStart == null) {
-                    return "§b3D测距尺 §7| 右键定起点（自动显示距离与奇偶中心）";
-                }
-                if (hit == null) return "§b3D测距起点已定 §7| 对准目标方块测距 · 左键清除";
-                BlockPos b = hit.getBlockPos();
-                int dx = Math.abs(b.getX() - state.rulerStart.getX());
-                int dy = Math.abs(b.getY() - state.rulerStart.getY());
-                int dz = Math.abs(b.getZ() - state.rulerStart.getZ());
-                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                return String.format(java.util.Locale.ROOT,
-                        "§b3D测距 §f%.1f格 §7| ΔX:%d ΔY:%d ΔZ:%d | §e%s",
-                        dist, dx, dy, dz, ClientState.formatSelectionParity(state.rulerStart, b));
-            }
             if (hit == null) return "";
             if (state.quickBuildMode == ClientState.QUICK_LINE || state.quickBuildMode == ClientState.QUICK_PLANE) {
                 String lbl = state.quickBuildMode == ClientState.QUICK_LINE ? "快捷拉线" : "快捷铺面";

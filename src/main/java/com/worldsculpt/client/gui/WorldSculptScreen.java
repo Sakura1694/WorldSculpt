@@ -549,11 +549,18 @@ public class WorldSculptScreen extends Screen {
             s.caps.vanillaUndo = !s.caps.vanillaUndo;
             s.pushCapabilitiesToServer(s.caps.vanillaUndo ? "已开启创造原版撤销（侧键/Ctrl+Z 通用）" : "已关闭创造原版撤销");
         });
-        addRailToggle(rx, g3Top + 2 * step, "光照检测", s.lightOverlayEnabled,
-                "刷怪光照检测" + (lightK.isEmpty() ? "" : " [" + lightK + "]") + "：周围 16 格可刷怪表面实时绘制红 X（全天刷怪）与黄 X（夜晚刷怪）", () -> {
+        int lightY = g3Top + 2 * step;
+        var cfgLight = PaletteStorage.get();
+        String range = "半径 " + com.worldsculpt.client.LightSurvey.radius(cfgLight.lightRadius)
+                + " 格，上下各 " + com.worldsculpt.client.LightSurvey.height(cfgLight.lightHeight) + " 格";
+        addTipBtn(rx, lightY, 41, 15, (s.lightOverlayEnabled ? "§a" : "§7") + "光照检测",
+                "光照检测 " + lightK + " · " + range + "\n方块光为零的潜在刷怪面。红 X 无天光，黄 X 有天光。", b -> {
             s.lightOverlayEnabled = !s.lightOverlayEnabled;
-            s.showToast(s.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
+            s.showToast(s.lightOverlayEnabled ? "已开启光照检测 · " + range : "已关闭光照检测", false);
+            rebuildWidgetsForTab();
         });
+        addTipBtn(rx + 42, lightY, 18, 15, "§b…", "调整光照检测范围 · " + range,
+                b -> minecraft.setScreen(new LightRangeScreen(this)));
         addRailToggle(rx, g3Top + 3 * step, "群系边界", s.biomeOverlayEnabled,
                 "3D 群系边界显示：以青绿竖直面与金色水平分层标出周围群系分界，并在 HUD 显示脚下与准星群系（范围可在群系笔刷页调节）", () -> {
             s.biomeOverlayEnabled = !s.biomeOverlayEnabled;
@@ -564,7 +571,6 @@ public class WorldSculptScreen extends Screen {
             if (s.hasSelectedDisplays()) { openSelectedProperties(); return; }
             BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
             if (hit != null || s.hasSelection) {
-                if (s.hasSelection) SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
                 Minecraft.getInstance().setScreen(new BlockAttributeScreen(hit != null ? hit.getBlockPos() : null, hit == null && s.hasSelection));
             } else {
                 ClientState.get().showToast("请先对准方块或框选区域", true);
@@ -588,13 +594,18 @@ public class WorldSculptScreen extends Screen {
     }
 
     private void buildRegionTab(int lx, int ly, ClientState state) {
-        section(lx,ly,"01   选区形状");
+        if (state.measuring() && state.ruler.locked()) {
+            addTipBtn(lx, ly, 240, 11, "§a将已锁定的测距线转为长方体选区", "替换原选区，不改动方块", b -> {
+                state.ruler.convert(state);
+                onClose();
+            }).active = state.hasPermission;
+        } else section(lx,ly,"01   选区形状");
         ly+=12;
         int cw = CENTER_W - 4; // 240
         // Row 1 (Level-2 Sub-menu): 6 Selection Shapes
         String[] shapes = {"长方", "多边", "凸体", "椭球", "圆柱", "魔棒"};
         String[] shapeTips = {
-                "【长方体选区】左键定角点 1，右键定角点 2，最常用的标准方框选区（选中后 Shift+滚轮可沿视角 6 方向平移）",
+                "【长方体选区】左键定角点 1，右键定角点 2，实时显示尺寸、底面、体积、直线及水平距离。金色为整体中心，青色为 12 条棱的中点。心=格心，缝=格缝。Shift+滚轮平移",
                 "【2D 多边形选区】左键定起点，右键依次加顶点形成任意多边形柱体，适合不规则院落/城墙",
                 "【3D 凸包选区】左键定起点，右键添加任意 3D 顶点，自动包裹成最小 3D 凸多面体",
                 "【椭球选区】左键定球心，右键拉出 X/Y/Z 半径，适合挖圆厅或修整球形建筑",
@@ -790,7 +801,6 @@ public class WorldSculptScreen extends Screen {
                 state.showToast("请先框选区域再批量改属性", true);
                 return;
             }
-            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
             Minecraft.getInstance().setScreen(new BlockAttributeScreen(null, true));
         }).bounds(lx + 170, rowY, 70, 17).build());
 
@@ -894,7 +904,7 @@ public class WorldSculptScreen extends Screen {
         return out;
     }
 
-    private static String compactCount(long n) {
+    static String compactCount(long n) {
         if (n >= 100_000L) return (n / 1000L) + "k";
         if (n >= 10_000L) return String.format(Locale.ROOT, "%.1fk", n / 1000.0);
         return String.valueOf(n);
@@ -2362,7 +2372,6 @@ public class WorldSculptScreen extends Screen {
             addRenderableWidget(Button.builder(Component.literal("§b编辑方块属性" + (ak.isEmpty() ? "" : "[" + ak + "]")), b -> {
                 BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
                 if (hit != null || state.hasSelection) {
-                    if (state.hasSelection) SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
                     Minecraft.getInstance().setScreen(new BlockAttributeScreen(hit != null ? hit.getBlockPos() : null, hit == null && state.hasSelection));
                 } else {
                     state.showToast("请先对准方块或框选区域", true);
@@ -2376,6 +2385,7 @@ public class WorldSculptScreen extends Screen {
             addTipBtn(lx, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_LINE ? "§a[拉线]" : "拉线",
                     "快捷拉线：右键定起点→看 3D 预览→再右键铺成直线（生存自动扣背包/分页背包材料，左键取消）", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_LINE ? ClientState.QUICK_NONE : ClientState.QUICK_LINE;
+                state.ruler.clear();
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
@@ -2383,6 +2393,7 @@ public class WorldSculptScreen extends Screen {
             addTipBtn(lx + 48, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_PLANE ? "§a[铺面]" : "铺面",
                     "快捷铺面：右键定对角起点→看 3D 预览→再右键一键铺墙/铺地板，最短轴固定在起点（生存扣料，创造可撤销）", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_PLANE ? ClientState.QUICK_NONE : ClientState.QUICK_PLANE;
+                state.ruler.clear();
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
@@ -2390,15 +2401,22 @@ public class WorldSculptScreen extends Screen {
             addTipBtn(lx + 96, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_EXTEND_WAND ? "§a[延展]" : "延展",
                     "同面延展魔棒：对准墙/柱侧面自动识别相连同材质面，3D 预览并一键向外延展一整层！", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_EXTEND_WAND ? ClientState.QUICK_NONE : ClientState.QUICK_EXTEND_WAND;
+                state.ruler.clear();
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 144, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_RULER ? "§b[测距]" : "测距",
-                    "3D 测距尺：右键定起点后实时绘制空间虚线，显示直线距离、ΔX/ΔY/ΔZ 与奇偶中心（左键清除）", b -> {
-                state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_RULER ? ClientState.QUICK_NONE : ClientState.QUICK_RULER;
-                if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
-                else { state.rulerStart = null; rebuildWidgetsForTab(); }
+            addTipBtn(lx + 144, qby, 46, 17, state.measuring() ? "§b[测距]" : "测距",
+                    "右键依次固定起点和终点，左键退一步。固定后 Shift+右键转为长方体选区（创造或 OP）。", b -> {
+                if (state.measuring()) {
+                    state.stopQuickTool();
+                    rebuildWidgetsForTab();
+                } else {
+                    state.stopQuickTool();
+                    state.quickBuildMode = ClientState.QUICK_RULER;
+                    state.toolMode = ClientState.ToolMode.NORMAL;
+                    onClose();
+                }
             });
             addTipBtn(lx + 192, qby, 48, 17, state.quickBuildUsePalette ? "§d混色池" : "§f主手材",
                     "切换创造快捷拉线/铺面/延展使用的材质来源：主手方块（保留朝向）或右侧混色池随机混排（生存固定用主手）", b -> {

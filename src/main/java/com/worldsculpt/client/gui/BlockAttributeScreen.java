@@ -46,6 +46,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
 
 /**
  * v4.0.0 Overhauled Block & Display Entity Attribute Editor:
@@ -75,7 +78,10 @@ public class BlockAttributeScreen extends Screen {
     @Nullable private final BlockPos targetPos;
     @Nullable private BlockState singleState;
     private boolean batchMode;
-    private int batchFilterIndex = 0; // 0 = all blocks in selection, 1..N = specific scanned block entry
+    private Set<String> targets = Set.of(); // Empty only when "all types" is explicitly chosen.
+    private boolean targetChosen;
+    private boolean openPicker = true;
+    private boolean waitingForScan;
     private long lastSeenAttrVersion = -1L;
     private final Map<String, BlockState> batchSamples = new LinkedHashMap<>();
     private String sampleId = "";
@@ -137,10 +143,30 @@ public class BlockAttributeScreen extends Screen {
         super.init();
         computePanelOrigin();
         if (original == null) original = singleState;
-        if (displayId < 0 && ClientState.get().hasSelection) {
-            SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
-        }
+        if (batchMode && lastSeenAttrVersion < 0) requestScan();
         rebuild();
+    }
+
+    private void requestScan() {
+        lastSeenAttrVersion = ClientState.get().selectionAttrVersion;
+        if (!ClientState.get().hasPermission) {
+            waitingForScan = false;
+            return;
+        }
+        waitingForScan = true;
+        openPicker = true;
+        SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
+    }
+
+    void setBatchTargets(Set<String> ids) {
+        targetChosen = true;
+        targets = Set.copyOf(ids);
+        sampleId = "";
+        scrollOffset = 0;
+    }
+
+    private void showPicker() {
+        minecraft.setScreen(new AttributeTargetsScreen(this,ClientState.get().selectionAttrEntries,targets));
     }
 
     @Override
@@ -148,8 +174,13 @@ public class BlockAttributeScreen extends Screen {
         super.tick();
         if (batchMode && lastSeenAttrVersion != ClientState.get().selectionAttrVersion) {
             lastSeenAttrVersion = ClientState.get().selectionAttrVersion;
+            waitingForScan = false;
             batchSamples.clear();
             rebuild();
+            if (openPicker && !ClientState.get().selectionAttrEntries.isEmpty()) {
+                openPicker = false;
+                showPicker();
+            }
         }
     }
 
@@ -188,15 +219,13 @@ public class BlockAttributeScreen extends Screen {
             computePanelOrigin();
             rebuild();
         }));
-        if (displayId == -1 && state.hasSelection) {
+        if (displayId == -1 && singleState != null && state.hasSelection) {
             rx -= 64;
             addRenderableWidget(new GlassButton(rx, top + 5, 62, 15,
                     batchMode ? "§b选区批量" : "切批量", batchMode, () -> {
                 batchMode = !batchMode;
                 scrollOffset = 0;
-                if (batchMode) {
-                    SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
-                }
+                if (batchMode) requestScan();
                 rebuild();
             }));
         }
@@ -280,63 +309,59 @@ public class BlockAttributeScreen extends Screen {
 
     private void buildBatchWidgets(ClientState state) {
         List<S2CSelectionAttrsPacket.AttrBlockEntry> entries = state.selectionAttrEntries;
-        if (batchFilterIndex > entries.size()) batchFilterIndex = 0;
-
-        String filterLbl;
-        if (entries.isEmpty()) {
-            filterLbl = "选区内暂无可调属性方块";
-        } else if (batchFilterIndex == 0) {
-            filterLbl = "目标: §a选区全部含该属性方块 (" + entries.size() + "类)";
-        } else {
-            S2CSelectionAttrsPacket.AttrBlockEntry sel = entries.get(batchFilterIndex - 1);
-            filterLbl = "目标: §e" + ClientState.getBlockDisplayName(sel.blockId()) + " §7(" + sel.count() + "格)";
+        batchSample = null;
+        if (!state.hasPermission) {
+            addRenderableWidget(new GlassButton(left+10,top+29,W-20,17,
+                    "选区批量修改需要创造模式或 OP",false,()->{})).active=false;
+            return;
         }
-        addRenderableWidget(new GlassButton(left + 10, top + 29, W - 20, 17, filterLbl, batchFilterIndex > 0, () -> {
-            if (!entries.isEmpty()) {
-                batchFilterIndex = (batchFilterIndex + 1) % (entries.size() + 1);
-                sampleId = "";
-                scrollOffset = 0;
+        if (waitingForScan || entries.isEmpty()) {
+            addRenderableWidget(new GlassButton(left+10,top+29,W-20,17,
+                    waitingForScan ? "正在扫描选区…" : "暂无可调属性方块 · 重新扫描",false,()->{
+                requestScan();
                 rebuild();
-            }
+            })).active = !waitingForScan;
+            return;
+        }
+        if (!targetChosen) {
+            addRenderableWidget(new GlassButton(left+10,top+29,W-20,17,
+                    "选择要修改的方块类型 ▾", true, this::showPicker));
+            return;
+        }
+        String targetLabel = targets.isEmpty() ? "全部可调方块 (" + entries.size() + " 类)"
+                : targets.size()==1 ? ClientState.getBlockDisplayName(targets.iterator().next())
+                : "已勾选 " + targets.size() + " 类";
+        addRenderableWidget(new GlassButton(left+10,top+29,W-68,17,
+                "方块列表  §b" + font.plainSubstrByWidth(targetLabel,W-143) + "  ▾",true,this::showPicker));
+        addRenderableWidget(new GlassButton(left+W-56,top+29,46,17,"重扫",false,()->{
+            requestScan();
+            rebuild();
         }));
-
-        for (var entry : entries) {
-            batchSamples.computeIfAbsent(entry.blockId(), k -> ClientState.parseBlockState(entry.sampleStateStr()));
-        }
-        if (!entries.isEmpty() && !batchSamples.containsKey(sampleId)) {
-            sampleId = entries.get(Math.max(0, batchFilterIndex - 1)).blockId();
-        }
-        batchSample = batchSamples.get(sampleId);
-        if (entries.isEmpty()) return;
-
         Map<String, Property<?>> propMap = new LinkedHashMap<>();
         Map<String, String> defaultValMap = new LinkedHashMap<>();
-        String targetBlockId = "";
-
-        if (batchFilterIndex == 0) {
-            for (S2CSelectionAttrsPacket.AttrBlockEntry e : entries) {
-                BlockState st = batchSamples.get(e.blockId());
-                for (Property<?> p : st.getProperties()) {
-                    propMap.putIfAbsent(p.getName(), p);
-                    defaultValMap.putIfAbsent(p.getName(), propertyValueName(p, st.getValue(p)));
-                }
-            }
-        } else {
-            S2CSelectionAttrsPacket.AttrBlockEntry e = entries.get(batchFilterIndex - 1);
-            targetBlockId = e.blockId();
-            BlockState st = batchSamples.get(e.blockId());
+        var selected = entries.stream().filter(e -> targets.isEmpty() || targets.contains(e.blockId())).toList();
+        if (selected.isEmpty()) return;
+        // Leave room for the channel, action and property tags within the serverbound packet.
+        if (targets.size()>1 && selected.stream().mapToLong(e->e.blockId().length()+2L).sum()>30000) {
+            addRenderableWidget(new GlassButton(left+10,top+49,W-20,17,
+                    "勾选内容过长，请分批操作",false,()->{})).active=false;
+            return;
+        }
+        for (var e : selected) {
+            BlockState st = batchSamples.computeIfAbsent(e.blockId(), k -> ClientState.parseBlockState(e.sampleStateStr()));
             for (Property<?> p : st.getProperties()) {
-                propMap.put(p.getName(), p);
-                defaultValMap.put(p.getName(), propertyValueName(p, st.getValue(p)));
+                propMap.putIfAbsent(p.getName(), p);
+                defaultValMap.putIfAbsent(p.getName(), propertyValueName(p, st.getValue(p)));
             }
         }
+        if (selected.stream().noneMatch(e -> e.blockId().equals(sampleId))) sampleId = selected.get(0).blockId();
+        batchSample = batchSamples.get(sampleId);
 
         List<Property<?>> props = new ArrayList<>(propMap.values());
         int maxVis = 7;
         int maxScroll = Math.max(0, props.size() - maxVis);
         scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset));
 
-        final String finalTargetBlockId = targetBlockId;
         int ry = top + 49;
         for (int i = 0; i < maxVis && (i + scrollOffset) < props.size(); i++) {
             Property<?> prop = props.get(i + scrollOffset);
@@ -347,14 +372,20 @@ public class BlockAttributeScreen extends Screen {
                 String nextVal = stepPropertyValueName(prop, curVal, step);
                 sampleId = "";
                 for (var entry : batchSamples.entrySet()) {
-                    if (!finalTargetBlockId.isEmpty() && !entry.getKey().equals(finalTargetBlockId)) continue;
+                    if (!targets.isEmpty() && !targets.contains(entry.getKey())) continue;
                     BlockState st = entry.getValue();
                     Property<?> property = st.getBlock().getStateDefinition().getProperty(prop.getName());
                     if (property != null && sampleId.isEmpty()) sampleId = entry.getKey();
                     entry.setValue(updateSample(st, property, nextVal));
                 }
                 CompoundTag t = new CompoundTag();
-                t.putString("blockId", finalTargetBlockId);
+                // A protocol-7 server without multi-filter support must never treat it as "all".
+                t.putString("blockId", targets.isEmpty() ? "" : selected.get(0).blockId());
+                if (targets.size() > 1) {
+                    ListTag ids = new ListTag();
+                    for (var e : selected) ids.add(StringTag.valueOf(e.blockId()));
+                    t.put("blockIds", ids);
+                }
                 t.putString("propName", prop.getName());
                 t.putString("propValue", nextVal);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BATCH_EDIT_BLOCK_STATE, t));

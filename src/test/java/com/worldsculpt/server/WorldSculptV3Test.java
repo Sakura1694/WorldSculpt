@@ -1,5 +1,10 @@
 package com.worldsculpt.server;
 
+import com.worldsculpt.client.CuboidMeasure;
+import com.worldsculpt.client.SurveyRuler;
+import com.worldsculpt.client.LightSurvey;
+import com.worldsculpt.network.S2CSelectionAttrsPacket;
+import com.worldsculpt.network.S2CSelectionAttrsPacket.AttrBlockEntry;
 import com.worldsculpt.common.BrushShape;
 import com.worldsculpt.common.DisplayCollisionPhysics;
 import net.minecraft.nbt.NbtUtils;
@@ -163,9 +168,76 @@ public final class WorldSculptV3Test {
         System.out.println("Preview passed: three torus axes, held state, four door orientations");
     }
 
+    static void surveyTools() {
+        var a = new BlockPos(-3,1,4);
+        var b = new BlockPos(0,5,4);
+        var m = new CuboidMeasure(a,b);
+        check(m.width()==4 && m.height()==5 && m.depth()==1 && m.area()==4 && m.volume()==20,"inclusive size");
+        check(m.distance()==5 && m.horizontal()==3 && m.center().equals(new Vec3(-1,3.5,4.5)),"center and lengths");
+        check(new CuboidMeasure(BlockPos.ZERO,new BlockPos(100000,255,100000)).volume()==100001L*100001*256,"long volume");
+        for (var box : List.of(m,new CuboidMeasure(a,a),new CuboidMeasure(b,new BlockPos(5,-3,-6)))) {
+            var mid = box.edgeCenters();
+            check(mid.size()==12 && new HashSet<>(mid).size()==12,"12 distinct edge midpoints");
+            check(mid.equals(new CuboidMeasure(box.b(),box.a()).edgeCenters()),"reverse order");
+            int x=0,y=0,z=0;
+            for (Vec3 p : mid) {
+                Vec3 delta=p.subtract(box.center());
+                double dx=Math.abs(delta.x)*2, dy=Math.abs(delta.y)*2, dz=Math.abs(delta.z)*2;
+                if (dx==0 && dy==box.height() && dz==box.depth()) x++;
+                if (dy==0 && dx==box.width() && dz==box.depth()) y++;
+                if (dz==0 && dx==box.width() && dy==box.height()) z++;
+            }
+            check(x==4 && y==4 && z==4,"four true edge centers per axis");
+        }
+        var r=new SurveyRuler();
+        check(r.press() && !r.press(),"held use");
+        r.pin(a,Level.OVERWORLD);
+        r.tick(Level.OVERWORLD,false);
+        check(r.press() && r.measure(b).equals(m) && !r.locked(),"live ruler");
+        r.pin(b,Level.OVERWORLD);
+        r.pin(BlockPos.ZERO,Level.OVERWORLD);
+        check(r.locked() && r.measure(null).equals(m) && r.measure(a).equals(m),"fixed independent of aim");
+        r.undo();
+        check(!r.locked() && r.start().equals(a),"keep first point");
+        r.tick(Level.NETHER,false);
+        check(r.start()==null,"dimension reset");
+        check(LightSurvey.radius(200)==96 && LightSurvey.radius(0)==8 &&
+                LightSurvey.height(50)==32 && LightSurvey.height(-1)==2,"light settings bounds");
+        for (int h=2; h<=32; h++)
+            check(LightSurvey.tilesPerTick(h)>0 && LightSurvey.tilesPerTick(h)*64*(2*h+1)<=32768,"light budget");
+    }
+
+    static void attributeTargets() {
+        var entries=new ArrayList<AttrBlockEntry>();
+        for(int n=0;n<80;n++) entries.add(new AttrBlockEntry("test:block_"+n,"test:block_"+n,n+1));
+        ServerSculptEngine.sortAttributes(entries);
+        var buf=new FriendlyByteBuf(Unpooled.buffer());
+        S2CSelectionAttrsPacket.encode(new S2CSelectionAttrsPacket(entries),buf);
+        var decoded=S2CSelectionAttrsPacket.decode(buf).entries;
+        buf.release();
+        check(decoded.size()==80 && decoded.get(0).count()==80 && decoded.get(79).count()==1,"full list round trip");
+        var d=new CompoundTag();
+        check(ServerSculptEngine.attributeFilter(d)==null,"no implicit all");
+        d.putString("blockId","");
+        check(ServerSculptEngine.attributeFilter(d).isEmpty(),"explicit all");
+        d.putString("blockId","minecraft:oak_log");
+        check(ServerSculptEngine.attributeFilter(d).equals(Set.of(Blocks.OAK_LOG)),"single");
+        var ids=new ListTag();
+        d.put("blockIds",ids);
+        check(ServerSculptEngine.attributeFilter(d)==null,"empty list must not edit all");
+        ids.add(net.minecraft.nbt.StringTag.valueOf("minecraft:oak_log"));
+        ids.add(net.minecraft.nbt.StringTag.valueOf("minecraft:birch_log"));
+        check(ServerSculptEngine.attributeFilter(d).equals(Set.of(Blocks.OAK_LOG,Blocks.BIRCH_LOG)),"two targets");
+        ids.add(net.minecraft.nbt.StringTag.valueOf("missing:bad"));
+        check(ServerSculptEngine.attributeFilter(d)==null,"invalid target rejects whole request");
+    }
+
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        surveyTools();
+        attributeTargets();
+        System.out.println("4.1 survey, 12 edge centers, lighting and batch targets passed");
 
         check(com.worldsculpt.client.ItemContours.fixed("fixed")
                 && com.worldsculpt.client.ItemContours.fixed("minecraft:fixed")

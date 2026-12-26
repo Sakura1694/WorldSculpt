@@ -62,6 +62,7 @@ public final class PaletteStorage {
         public int tab, preset = -1;
         public int biomeRadius=48, shape, spacing, overlay, floodDepth=16;
         public boolean floodLiquids;
+        public int lightRadius = 16, lightHeight = 8;
         public int previewQuality = 0; // 0 = 纹理+外框(同时展示), 1 = 仅真纹理, 2 = 仅外框/彩块, 3 = 关闭
         public int hudPosition = 0;    // 0 = 地图右(默认 x=112,y=8), 1 = 右上, 2 = 右下, 3 = 左下, 4 = 隐藏
         public int hudConfigVersion = 2;

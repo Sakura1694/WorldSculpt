@@ -247,7 +247,14 @@ public final class ServerSculptEngine {
                     syncState(player, "已取消选区", false);
                 }
                 case SCAN_SELECTION -> handleScanSelection(player, level, session);
-                case SCAN_SELECTION_ATTRS -> handleScanSelectionAttrs(player, level, session);
+                case SCAN_SELECTION_ATTRS -> {
+                    try {
+                        handleScanSelectionAttrs(player, level, session);
+                    } catch (RuntimeException ex) {
+                        SculptNetwork.sendToPlayer(player, new S2CSelectionAttrsPacket(List.of()));
+                        throw ex;
+                    }
+                }
                 case BATCH_EDIT_BLOCK_STATE -> handleBatchEditBlockState(player, level, session, d);
                 case REQUEST_SEL_SNAPSHOT -> handleSelectionSnapshot(player, level, session);
                 case FILL -> handleFill(player, level, session, d.getString("pattern"));
@@ -384,20 +391,60 @@ public final class ServerSculptEngine {
         SculptNetwork.sendToPlayer(player, new S2CSelectionScanPacket(volume, sampled, list));
     }
 
+    static void sortAttributes(List<S2CSelectionAttrsPacket.AttrBlockEntry> list) {
+        list.sort(Comparator.comparingLong(S2CSelectionAttrsPacket.AttrBlockEntry::count).reversed()
+                .thenComparing(S2CSelectionAttrsPacket.AttrBlockEntry::blockId));
+    }
+
+    // Only an explicit empty legacy blockId means "all". Malformed filters fail closed.
+    @Nullable static Set<Block> attributeFilter(CompoundTag d) {
+        Set<Block> filters = new HashSet<>();
+        if (d.contains("blockIds")) {
+            ListTag ids = d.getList("blockIds", 8);
+            if (ids.isEmpty()) return null;
+            for (int i=0; i<ids.size(); i++) {
+                Block block = resolveAttributeBlock(ids.getString(i));
+                if (block == null) return null;
+                filters.add(block);
+            }
+        } else {
+            if (!d.contains("blockId", 8)) return null;
+            String name = d.getString("blockId");
+            if (!name.isEmpty()) {
+                Block block = resolveAttributeBlock(name);
+                if (block == null) return null;
+                filters.add(block);
+            }
+        }
+        return filters;
+    }
+
+    @Nullable private static Block resolveAttributeBlock(String name) {
+        ResourceLocation id = ResourceLocation.tryParse(name);
+        return id == null ? null : net.minecraft.core.registries.BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+    }
+
+    private static void checkBatchSize(SculptRegion region) {
+        if (region.getVolume() > SculptHistory.MAX_CHANGED_BLOCKS)
+            throw new IllegalArgumentException("选区过大，请缩小后再批量修改属性");
+    }
+
     private static void handleScanSelectionAttrs(ServerPlayer player, ServerLevel level, PlayerSession session) {
         if (!session.region.isDefined()) {
             SculptNetwork.sendToPlayer(player, new S2CSelectionAttrsPacket(List.of()));
             return;
         }
+        checkBatchSize(session.region);
         Map<Block, Long> counts = new HashMap<>();
         Map<Block, BlockState> samples = new HashMap<>();
-        session.region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
+        boolean complete = session.region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
             BlockState st = level.getBlockState(bp);
             if (st.isAir() || st.getProperties().isEmpty()) return;
             Block b = st.getBlock();
             counts.merge(b, 1L, Long::sum);
             samples.putIfAbsent(b, st);
         });
+        if (!complete) throw new IllegalArgumentException("选区过大，无法完整列出属性");
 
         List<S2CSelectionAttrsPacket.AttrBlockEntry> list = new ArrayList<>();
         for (Map.Entry<Block, Long> e : counts.entrySet()) {
@@ -409,31 +456,38 @@ public final class ServerSculptEngine {
                     e.getValue()
             ));
         }
-        list.sort(Comparator.comparingLong(S2CSelectionAttrsPacket.AttrBlockEntry::count).reversed());
-        if (list.size() > 32) list = new ArrayList<>(list.subList(0, 32));
+        sortAttributes(list);
+        // Keep the existing packet format and bound encoded bytes, not the first 32 block types.
+        int bytes = 5;
+        for (int n=0; n<list.size(); n++) {
+            var e = list.get(n);
+            bytes += 16 + e.blockId().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                    + e.sampleStateStr().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (bytes > 1_800_000 || e.blockId().length()>128 || e.sampleStateStr().length()>512) {
+                syncState(player,"属性列表过大或方块状态过长，请缩小选区后重试",true);
+                SculptNetwork.sendToPlayer(player,new S2CSelectionAttrsPacket(List.of()));
+                return;
+            }
+        }
         SculptNetwork.sendToPlayer(player, new S2CSelectionAttrsPacket(list));
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void handleBatchEditBlockState(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
         SculptRegion region = requireDefinedSelection(session);
-        String targetBlockId = d.getString("blockId"); // empty = all blocks that have this property
         String propName = d.getString("propName");
         String propValStr = d.getString("propValue");
         if (propName.isEmpty() || propValStr.isEmpty()) return;
 
-        Block filterBlock = null;
-        if (!targetBlockId.isEmpty()) {
-            ResourceLocation rl = ResourceLocation.tryParse(targetBlockId);
-            if (rl != null) filterBlock = ForgeRegistries.BLOCKS.getValue(rl);
-        }
-        final Block finalFilter = filterBlock;
+        Set<Block> filters = attributeFilter(d);
+        if (filters == null) throw new IllegalArgumentException("无效的方块列表，请重新扫描");
+        checkBatchSize(region);
 
         SculptHistory.EditBatch batch = newBatch(player, level);
         region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> {
             BlockState st = level.getBlockState(bp);
             if (st.isAir()) return;
-            if (finalFilter != null && st.getBlock() != finalFilter) return;
+            if (!filters.isEmpty() && !filters.contains(st.getBlock())) return;
             Property prop = st.getBlock().getStateDefinition().getProperty(propName);
             if (prop == null || !st.hasProperty(prop)) return;
             Optional parsedVal = prop.getValue(propValStr);

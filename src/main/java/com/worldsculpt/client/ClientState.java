@@ -215,6 +215,7 @@ public final class ClientState {
     public String natureLeafBlock = "minecraft:spruce_leaves";
 
     // v2.0 Light Level (Mob-Spawn) Overlay toggle
+    public final LightSurvey lightSurvey = new LightSurvey();
     public boolean lightOverlayEnabled = false;
 
     // v2.0 Display Entity templates & linear array
@@ -280,7 +281,22 @@ public final class ClientState {
     public int quickBuildMode = QUICK_NONE;
     @Nullable public BlockPos quickBuildStart = null;
     public boolean quickBuildUsePalette = false; // false=主手方块, true=右侧混色池
-    @Nullable public BlockPos rulerStart = null;
+    public final SurveyRuler ruler = new SurveyRuler();
+
+    public boolean measuring() {
+        return toolMode == ToolMode.NORMAL && quickBuildMode == QUICK_RULER;
+    }
+
+    public CuboidMeasure selectionMeasure() {
+        if (selectionShape != 0 || !hasSelection || pos1 == null || pos2 == null) return null;
+        return new CuboidMeasure(pos1, pos2);
+    }
+
+    public void stopQuickTool() {
+        quickBuildMode = QUICK_NONE;
+        quickBuildStart = null;
+        ruler.clear();
+    }
 
     // v3.3.0 Placement preview live validation state (consumed by HUD card & crosshair pill)
     public boolean placePreviewInvalid = false;
@@ -407,9 +423,7 @@ public final class ClientState {
     public void exitToolMode() {
         toolMode=ToolMode.NORMAL;
         waterToolActive = false;
-        quickBuildMode = QUICK_NONE;
-        quickBuildStart = null;
-        rulerStart = null;
+        stopQuickTool();
         displaySpiralPreviewActive = false;
         dismissDisplayPreview(false);
         showToast("已回到常规建造模式",false);
@@ -817,6 +831,7 @@ public final class ClientState {
     }
 
     public void resetOnDisconnect() {
+        stopQuickTool();
         serverSynced = false;
         hasSelection = false;
         canUndoSelPoint = false;
@@ -842,6 +857,7 @@ public final class ClientState {
         clearDisplayPreview();
         splinePoints.clear();
         entityTemplates.clear();
+        lightSurvey.reset();
         lightOverlayEnabled = false;
         biomeOverlayEnabled = false;
         ClientProjection.get().resetAll();
