@@ -460,8 +460,37 @@ public final class WorldSculptV3Test {
                 && customCompassBounds[1] == Math.round(0.20f * 270),
                 "CompassHudRenderer custom line bounds");
 
+        checkDoorPreviewAndHud();
         System.out.println("WorldSculpt v3+v4 tests passed");
     }
+
+    private static void checkDoorPreviewAndHud() {
+        for (int width : new int[]{280, 320, 360, 388, 404, 408, 480, 854}) {
+            var bar = com.worldsculpt.client.HudControlLayout.fit(width, 240);
+            check(bar.slots().size() == 15 && bar.top() >= 0 && bar.top()+bar.height() <= 240, "HUD bounds");
+            int lastY = -1, right = 0;
+            for (var slot : bar.slots()) {
+                check(slot.x() >= bar.left() && slot.x()+slot.width() <= bar.left()+bar.width()
+                        && slot.y()+36 <= bar.height(), "HUD clipping " + width);
+                check(slot.y() > lastY || slot.x() >= right, "HUD overlap " + width);
+                right = slot.x()+slot.width();
+                lastY = slot.y();
+            }
+        }
+        for (var facing : Direction.Plane.HORIZONTAL) for (var hinge : DoorHingeSide.values())
+            for (var anchor : DoubleBlockHalf.values()) for (var half : DoubleBlockHalf.values()) {
+                var door = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.HALF, anchor)
+                        .setValue(DoorBlock.FACING, facing).setValue(DoorBlock.HINGE, hinge);
+                var local = DoorLayout.offset(door, half, true);
+                var pose = new org.joml.Matrix4f().translation(.25f, 1.125f, -.75f)
+                        .rotateY((float)Math.PI/4).scale(-2f, 3f, .5f);
+                var p = pose.transformPosition(local.toVector3f());
+                var side = DoorLayout.beside(door);
+                int dy = (half == DoubleBlockHalf.UPPER ? 1 : 0) - (anchor == DoubleBlockHalf.UPPER ? 1 : 0);
+                double dx = side.getStepX()*-2, dz = side.getStepZ()*.5;
+                check(Math.abs(p.x-(.25+(dx+dz)/Math.sqrt(2))) < 1e-5
+                        && Math.abs(p.z-(-.75+(dz-dx)/Math.sqrt(2))) < 1e-5
+                        && Math.abs(p.y-(1.125+dy*3)) < 1e-5, "door position incl. upper-half anchor");
+            }
+    }
 }
-
-

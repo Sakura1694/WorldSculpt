@@ -1,6 +1,7 @@
 package com.worldsculpt.client.gui;
 
 import com.worldsculpt.client.ClientState;
+import com.worldsculpt.client.HudControlLayout;
 import com.worldsculpt.client.CompassHudRenderer;
 import com.worldsculpt.client.PaletteStorage;
 import net.minecraft.client.Minecraft;
@@ -46,55 +47,49 @@ public final class HudEditorScreen extends Screen {
         return cfg.hudMinimal ? SAMPLE_H_MIN : SAMPLE_H_FULL;
     }
 
-    private void addGlassBtn(int x, int y, int w, int h, String label, boolean active, Runnable action) {
-        addRenderableWidget(new GlassButton(x, y, w, h, label, active, action));
+    private HudControlLayout controls;
+    private int nextSlot;
+
+    private void addGlassBtn(String label, boolean active, Runnable action) {
+        var slot = controls.slots().get(nextSlot++);
+        addRenderableWidget(new GlassButton(slot.x(), controls.top() + 18 + slot.y(),
+                slot.width(), 18, label, active, action));
     }
 
     @Override
     protected void init() {
         clearWidgets();
         PaletteStorage.StorageData cfg = PaletteStorage.get();
+        controls = HudControlLayout.fit(width, height);
+        nextSlot = 0;
 
-        int barW = 388;
-        int barX = (width - barW) / 2;
-        int row1Y = height - 60;
-        int row2Y = height - 38;
-
-        // Row 1 (388px exact): HUD controls
-        int x = barX;
-        addGlassBtn(x, row1Y, 56, 18, cfg.hudVisible ? "§aHUD:开" : "§cHUD:关", cfg.hudVisible, () -> {
+        addGlassBtn(cfg.hudVisible ? "§aHUD:开" : "§cHUD:关", cfg.hudVisible, () -> {
             cfg.hudVisible = !cfg.hudVisible;
             PaletteStorage.save();
             init();
         });
-        x += 58;
-        addGlassBtn(x, row1Y, 66, 18, cfg.hudMinimal ? "§b极简HUD" : "§7完整HUD", cfg.hudMinimal, () -> {
+        addGlassBtn(cfg.hudMinimal ? "§b极简HUD" : "§7完整HUD", cfg.hudMinimal, () -> {
             cfg.hudMinimal = !cfg.hudMinimal;
             PaletteStorage.save();
             init();
         });
-        x += 68;
-        addGlassBtn(x, row1Y, 38, 18, "缩放-", false, () -> {
+        addGlassBtn("缩放-", false, () -> {
             cfg.hudScale = Math.max(0.6f, Math.round((cfg.hudScale - 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        x += 40;
-        addGlassBtn(x, row1Y, 38, 18, "缩放+", false, () -> {
+        addGlassBtn("缩放+", false, () -> {
             cfg.hudScale = Math.min(1.6f, Math.round((cfg.hudScale + 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        x += 40;
-        addGlassBtn(x, row1Y, 38, 18, "透明-", false, () -> {
+        addGlassBtn("透明-", false, () -> {
             cfg.hudAlpha = Math.max(0.0f, Math.round((cfg.hudAlpha - 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        x += 40;
-        addGlassBtn(x, row1Y, 38, 18, "透明+", false, () -> {
+        addGlassBtn("透明+", false, () -> {
             cfg.hudAlpha = Math.min(1.0f, Math.round((cfg.hudAlpha + 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        x += 40;
-        addGlassBtn(x, row1Y, 52, 18, "恢复默认", false, () -> {
+        addGlassBtn("恢复默认", false, () -> {
             cfg.hudVisible = true;
             cfg.hudMinimal = false;
             cfg.hudUseCustomPos = false;
@@ -112,44 +107,36 @@ public final class HudEditorScreen extends Screen {
             PaletteStorage.save();
             init();
         });
-        x += 54;
-        addGlassBtn(x, row1Y, 48, 18, "§b完成", true, () -> {
+        addGlassBtn("§b完成", true, () -> {
             PaletteStorage.save();
             Minecraft.getInstance().setScreen(parent);
         });
 
-        // Row 2 (388px exact): HUD corner presets + Compass style/content controls (no Jade preset)
-        int x2 = barX;
         String[] presets = {"地图右", "右上", "右下", "左下"};
-        int[] presetWs = {46, 36, 36, 36};
         for (int i = 0; i < presets.length; i++) {
             final int pIdx = i;
             boolean sel = !cfg.hudUseCustomPos && cfg.hudPosition == pIdx;
-            addGlassBtn(x2, row2Y, presetWs[i], 18, presets[i], sel, () -> {
+            addGlassBtn(presets[i], sel, () -> {
                 cfg.hudUseCustomPos = false;
                 cfg.hudPosition = pIdx;
                 cfg.hudVisible = true;
                 PaletteStorage.save();
                 init();
             });
-            x2 += presetWs[i] + 2;
         }
-        x2 += 4; // subtle visual gap between HUD presets and Compass controls
 
-        addGlassBtn(x2, row2Y, 66, 18, cfg.compassVisible ? "§a指南针:开" : "§7指南针:关", cfg.compassVisible, () -> {
+        addGlassBtn(cfg.compassVisible ? "§a指南针:开" : "§7指南针:关", cfg.compassVisible, () -> {
             cfg.compassVisible = !cfg.compassVisible;
             PaletteStorage.save();
             init();
         });
-        x2 += 68;
-        addGlassBtn(x2, row2Y, 74, 18, cfg.compassMinimalLine ? "§b款:极简线" : "§f款:卡片", cfg.compassMinimalLine, () -> {
+        addGlassBtn(cfg.compassMinimalLine ? "§b款:极简线" : "§f款:卡片", cfg.compassMinimalLine, () -> {
             cfg.compassMinimalLine = !cfg.compassMinimalLine;
             PaletteStorage.save();
             init();
         });
-        x2 += 76;
         String contentLbl = "显:" + CompassHudRenderer.getContentModeLabel(cfg.compassContentMode);
-        addGlassBtn(x2, row2Y, 78, 18, contentLbl, cfg.compassVisible, () -> {
+        addGlassBtn(contentLbl, cfg.compassVisible, () -> {
             cfg.compassContentMode = (cfg.compassContentMode + 1) % 3;
             PaletteStorage.save();
             init();
@@ -301,15 +288,14 @@ public final class HudEditorScreen extends Screen {
         g.pose().popPose();
 
         // 3. Sleek dark-glass bottom control bar
-        int barW = 404;
-        int barX = (width - barW) / 2;
-        int barY = height - 78;
-        int barH = 66;
+        int barW = controls.width(), barX = controls.left();
+        int barY = controls.top(), barH = controls.height();
         g.fill(barX, barY, barX + barW, barY + barH, 0xDF0E141E);
         g.fill(barX, barY, barX + barW, barY + 1, 0x995AE2FF);
         g.renderOutline(barX, barY, barW, barH, 0xAA2B405C);
         String info = String.format("HUD 与指南针编辑  |  缩放 %.1fx  |  透明 %d%%  |  直接拖拽上方任意卡片调整位置",
                 cfg.hudScale, Math.round(cfg.hudAlpha * 100f));
+        if (font.width(info) > barW - 10) info = "HUD 与指南针 · 拖动卡片调整位置";
         g.drawCenteredString(font, info, width / 2, barY + 5, 0xFFE8F4FF);
 
         super.render(g, mx, my, partialTick);

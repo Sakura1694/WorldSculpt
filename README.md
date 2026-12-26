@@ -2,14 +2,14 @@
 
 在游戏里框选建筑、预览蓝图、铺设地形和编辑展示实体。生存模式可以按层施工，材料清单会显示库存、缺料和借用数量。
 
-**[发布页下载 v4.0.0](https://github.com/Sakura1694/WorldSculpt/releases/latest)** · [全部版本](https://github.com/Sakura1694/WorldSculpt/releases) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md) · [开发与测试](CONTRIBUTING.md)
+**[下载最新正式版](https://github.com/Sakura1694/WorldSculpt/releases/latest)** · [全部版本](https://github.com/Sakura1694/WorldSculpt/releases) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md) · [开发与测试](CONTRIBUTING.md)
 
 Minecraft Java 1.20.1 · Forge 47.3.0 · Java 17
 
 ## 安装与升级
 
 1. 停服并退出游戏，备份世界、玩家数据、配置和旧 JAR。
-2. 前往 [Releases 页面](https://github.com/Sakura1694/WorldSculpt/releases) 下载对应版本的 `worldsculpt-1.20.1-4.0.0.jar`，移出旧版 JAR，客户端与服务器的 `mods` 目录各放一份。保留原配置即可平滑升级。
+2. 前往 [Releases 页面](https://github.com/Sakura1694/WorldSculpt/releases) 下载对应版本的 `worldsculpt-1.20.1-<版本号>.jar`，移出旧版 JAR，客户端与服务器的 `mods` 目录各放一份。保留原配置即可平滑升级。
 3. 建议先用存档副本测试后再更新正式世界。回退时同时还原旧 JAR 和对应存档。
 
 ## 第一次使用
@@ -30,6 +30,7 @@ Minecraft Java 1.20.1 · Forge 47.3.0 · Java 17
 - 剪切移动限同维度。大型操作请等进度结束。进程异常退出时，内存中的撤销记录无法代替存档备份。
 - 生存速建会扣料，只有创造速建支持撤销。抽水预览最多显示 1,200 格，实际最多修改 25,000 格。
 - 无需 WorldEdit。可选安装 [PocketPages 3.1.3](https://github.com/Sakura1694/PocketPages/releases/tag/v3.1.3)，施工时可直接使用分页背包里未锁定的材料。
-- 开启碰撞或双格门配对的展示实体仅支持固定朝向（`fixed`），如需面向玩家请先「清碰撞」。
+- 开启碰撞前，请把组内所有实体切换到固定朝向。普通实体可先「清碰撞」再切换朝向，配对方块仍需固定。
+- 编辑展示实体时，预览仅在编辑器内可见。若其他玩家已修改同一方块的状态，请重新打开编辑器再操作。
 
 已完成 Forge 47.3.0 编译、模拟世界回归测试与 PocketPages 3.1.3 联调测试。实际多人联机、光影和第三方领地保护仍需在目标整合包中验证。

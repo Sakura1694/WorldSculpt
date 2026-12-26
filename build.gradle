@@ -85,4 +85,11 @@ tasks.register('stepTest', JavaExec) {
     javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
 }
 
-tasks.configureEach { if (name == 'runData') dependsOn testClasses }
+tasks.configureEach {
+    if (name == 'runData') {
+        dependsOn testClasses
+        // Forge validates --assetsDir even for data generation with -x downloadAssets.
+        // Keep local, CI and tag builds identical on a fresh Gradle cache.
+        doFirst { mkdir(new File(gradle.gradleUserHomeDir, 'caches/forge_gradle/assets')) }
+    }
+}

@@ -29,7 +29,7 @@ import net.minecraft.nbt.NbtUtils;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Display;
-import net.minecraft.world.entity.Entity;
+import com.worldsculpt.client.DisplayAttributePreview;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.LayeredCauldronBlock;
@@ -70,8 +70,7 @@ public class BlockAttributeScreen extends Screen {
     private BlockState batchSample;
 
     private int displayId = -1;
-    @Nullable private CompoundTag originalDisplayNbt = null;
-    private boolean applied = false;
+    @Nullable private DisplayAttributePreview displayPreview;
 
     @Nullable private final BlockPos targetPos;
     @Nullable private BlockState singleState;
@@ -92,9 +91,9 @@ public class BlockAttributeScreen extends Screen {
         this(d.blockPosition(), false);
         CompoundTag tag = new CompoundTag();
         d.saveWithoutId(tag);
-        this.originalDisplayNbt = tag.copy();
         this.singleState = NbtUtils.readBlockState(BuiltInRegistries.BLOCK.asLookup(), tag.getCompound("block_state"));
         this.displayId = d.getId();
+        this.displayPreview = new DisplayAttributePreview(d, singleState);
         this.existingDouble = this.doubleDoor = ClientState.get().doubleDoors.contains(displayId);
         this.batchMode = false;
     }
@@ -142,7 +141,6 @@ public class BlockAttributeScreen extends Screen {
             SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
         }
         rebuild();
-        syncLiveWorldPreview();
     }
 
     @Override
@@ -155,52 +153,20 @@ public class BlockAttributeScreen extends Screen {
         }
     }
 
-    private void syncLiveWorldPreview() {
-        ClientState state = ClientState.get();
-        Minecraft mc = Minecraft.getInstance();
-        if (batchMode || singleState == null) {
-            restoreDisplayEntityIfNeeded();
-            state.clearAttrPreview();
-            return;
-        }
-        if (displayId >= 0) {
-            if (mc.level != null && originalDisplayNbt != null) {
-                Entity e = mc.level.getEntity(displayId);
-                if (e instanceof Display.BlockDisplay bd) {
-                    CompoundTag previewTag = originalDisplayNbt.copy();
-                    previewTag.put("block_state", NbtUtils.writeBlockState(singleState));
-                    bd.load(previewTag);
-                }
-            }
-            if (doubleDoor && !existingDouble && singleState.getBlock() instanceof DoorBlock && targetPos != null) {
-                state.attrPreviewPos = targetPos;
-                state.attrPreviewState = singleState;
-                state.attrPreviewDoubleDoor = true;
-                state.attrPreviewDisplayId = displayId;
-            } else {
-                state.clearAttrPreview();
-            }
-            return;
-        }
-        if (targetPos != null && (!singleState.equals(original) || doubleDoor != existingDouble)) {
-            state.attrPreviewPos = targetPos;
-            state.attrPreviewState = singleState;
-            state.attrPreviewDoubleDoor = doubleDoor;
-            state.attrPreviewDisplayId = -1;
-        } else {
-            state.clearAttrPreview();
-        }
+    // The current Screen owns the draft. Replacing it removes both previews, even without onClose().
+    public record BlockDraft(BlockPos pos, BlockState state, boolean doubleDoor) {}
+
+    @Nullable public BlockDraft blockDraft() {
+        if (displayPreview != null || batchMode || targetPos == null || singleState == null
+                || (singleState.equals(original) && doubleDoor == existingDouble)) return null;
+        return new BlockDraft(targetPos, singleState, doubleDoor);
     }
 
-    private void restoreDisplayEntityIfNeeded() {
-        if (applied || displayId < 0 || originalDisplayNbt == null) return;
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.level != null) {
-            Entity e = mc.level.getEntity(displayId);
-            if (e instanceof Display.BlockDisplay bd) {
-                bd.load(originalDisplayNbt.copy());
-            }
-        }
+    public boolean renderDisplayDraft(Display.BlockDisplay display, BlockState live, PoseStack pose,
+            net.minecraft.client.renderer.MultiBufferSource buffers, int light) {
+        return displayPreview != null && singleState != null && !batchMode
+                && (!singleState.equals(original) || doubleDoor != existingDouble)
+                && displayPreview.render(display, live, singleState, doubleDoor, existingDouble, pose, buffers, light);
     }
 
     private void rebuild() {
@@ -232,7 +198,6 @@ public class BlockAttributeScreen extends Screen {
                     SculptNetwork.sendToServer(C2SActionPacket.simple(C2SActionPacket.ActionType.SCAN_SELECTION_ATTRS));
                 }
                 rebuild();
-                syncLiveWorldPreview();
             }));
         }
 
@@ -270,7 +235,6 @@ public class BlockAttributeScreen extends Screen {
                         if (isUnsupportedDisplayWater || singleState == null) return;
                         singleState = cycleProp(singleState, prop, step);
                         rebuild();
-                        syncLiveWorldPreview();
                     });
             if (isUnsupportedDisplayWater) {
                 pb.setTooltip(Tooltip.create(Component.literal("MC 原版展示实体不支持渲染含水效果")));
@@ -297,7 +261,6 @@ public class BlockAttributeScreen extends Screen {
                 if (!existingDouble) {
                     doubleDoor = !doubleDoor;
                     rebuild();
-                    syncLiveWorldPreview();
                 }
             });
             pair.active = !existingDouble;
@@ -308,10 +271,8 @@ public class BlockAttributeScreen extends Screen {
             singleState = original;
             doubleDoor = existingDouble;
             rebuild();
-            syncLiveWorldPreview();
         }));
         addRenderableWidget(new GlassButton(left + 202, top + 186, 98, 17, "§a应用修改", true, () -> {
-            applied = true;
             sendSingleUpdatedState();
             onClose();
         }));
@@ -697,7 +658,10 @@ public class BlockAttributeScreen extends Screen {
         if (displayId != -1) {
             t.putString("op", "modify");
             t.putString("sub", "attribute");
+            if (displayPreview == null || !displayPreview.isCurrent()) return;
             t.putInt("entityId", displayId);
+            t.putUUID("expectedDisplay", displayPreview.anchorId());
+            t.putString("expectedBlock", BlockStateParser.serialize(original));
             t.putBoolean("doubleDoor", doubleDoor);
             t.putString("block", BlockStateParser.serialize(singleState));
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
@@ -755,8 +719,6 @@ public class BlockAttributeScreen extends Screen {
 
     @Override
     public void onClose() {
-        restoreDisplayEntityIfNeeded();
-        ClientState.get().clearAttrPreview();
         PaletteStorage.save();
         super.onClose();
     }

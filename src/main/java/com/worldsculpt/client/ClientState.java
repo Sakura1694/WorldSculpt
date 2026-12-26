@@ -355,19 +355,6 @@ public final class ClientState {
     // v4.0.0 Display manual collision box foldout (collapsed by default for minimalist grid)
     public boolean displayManualBoxExpanded = false;
 
-    // v4.0.0 BlockAttributeScreen live WYSIWYG world preview state
-    @Nullable public BlockPos attrPreviewPos = null;
-    @Nullable public BlockState attrPreviewState = null;
-    public boolean attrPreviewDoubleDoor = false;
-    public int attrPreviewDisplayId = -1;
-
-    public void clearAttrPreview() {
-        attrPreviewPos = null;
-        attrPreviewState = null;
-        attrPreviewDoubleDoor = false;
-        attrPreviewDisplayId = -1;
-    }
-
     private ClientState() {
         activePattern.add(new PaletteStorage.WeightedBlock("minecraft:stone_bricks", 100));
         this.placePreviewEnabled = PaletteStorage.get().placePreviewEnabled;

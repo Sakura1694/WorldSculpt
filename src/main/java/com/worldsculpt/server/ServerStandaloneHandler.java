@@ -824,6 +824,12 @@ public final class ServerStandaloneHandler {
                 var d=displays.get(0);
                 var next=parseBlockStateOrNull(tag.getString("block"));
                 if (!(d instanceof Display.BlockDisplay) || next==null || !DisplayStudio.read(d).is(next.getBlock())) return;
+                // Older protocol-7 clients omit the optional edit precondition.
+                if (tag.hasUUID("expectedDisplay") && (!d.getUUID().equals(tag.getUUID("expectedDisplay"))
+                        || !BlockStateParser.serialize(DisplayStudio.read(d)).equals(tag.getString("expectedBlock")))) {
+                    ServerEvents.syncPlayerState(player, "展示实体已变化，请重新打开属性编辑器", true);
+                    return;
+                }
                 DisplayStudio.attribute(player,d,next,tag.getBoolean("doubleDoor"));
             }
             case "move" -> {
@@ -1213,20 +1219,13 @@ public final class ServerStandaloneHandler {
                 ServerEvents.syncPlayerState(player, "已生成螺旋阵列共 " + allIds.size() + " 个实体并自动绑定为同一组（点任意成员可整组联动）", false);
             }
             case "billboard" -> {
-                if (displays.isEmpty()) return;
-                CompoundTag firstNbt = new CompoundTag();
-                displays.get(0).saveWithoutId(firstNbt);
-                String firstCur = firstNbt.getString("billboard");
-                String nextMode = "center".equals(firstCur) ? "vertical" : ("vertical".equals(firstCur) ? "fixed" : "center");
-
-                if (!"fixed".equals(nextMode)) {
-                    for (Display disp : displays) {
-                        CompoundTag pd = disp.getPersistentData();
-                        if (DisplayCollisionUtil.hasCollision(disp) || pd.getBoolean("ws_double") || pd.hasUUID("ws_pair")) {
-                            ServerEvents.syncPlayerState(player, "开启碰撞的实体或双格门仅支持固定朝向，请先「清碰撞」后再切换", true);
-                            return;
-                        }
-                    }
+                boolean constrained = displays.stream().anyMatch(DisplayCollisionUtil::requiresFixed);
+                boolean repair = constrained && !DisplayCollisionUtil.canEnableCollision(displays);
+                String nextMode = DisplayCollisionUtil.nextFacing(
+                        DisplayCollisionUtil.facing(displays.get(0)), constrained, repair);
+                if (nextMode == null) {
+                    ServerEvents.syncPlayerState(player, "选中组含碰撞实体或配对方块，仅支持固定朝向", true);
+                    return;
                 }
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
@@ -1368,6 +1367,11 @@ public final class ServerStandaloneHandler {
             case "set_collision", "toggle_collision" -> {
                 boolean enable = sub.equals("toggle_collision") ?
                         !displays.stream().allMatch(DisplayCollisionUtil::hasCollision) : tag.getBoolean("enable");
+                // Validate all selected/grouped displays before changing a single collider or undo entry.
+                if (enable && !DisplayCollisionUtil.canEnableCollision(displays)) {
+                    ServerEvents.syncPlayerState(player, "选中组含跟随视角的实体，请先将朝向切换为固定，再开启碰撞", true);
+                    return;
+                }
                 int totalBarriers = 0;
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);

@@ -31,6 +31,31 @@ public final class DisplayCollisionUtil {
         return disp != null && disp.getPersistentData().getBoolean(TAG_COLLISION_ENABLED);
     }
 
+    static String facing(Display display) {
+        String mode = display.saveWithoutId(new CompoundTag()).getString("billboard");
+        return mode.isEmpty() ? "fixed" : mode;
+    }
+
+    static boolean requiresFixed(Display display) {
+        var data = display.getPersistentData();
+        return hasCollision(display) || data.getBoolean("ws_double") || data.hasUUID("ws_pair");
+    }
+
+    // A legacy group may already contain a rotating solid. Let the user repair it in one click.
+    static String nextFacing(String current, boolean constrained, boolean needsRepair) {
+        if (needsRepair) return "fixed";
+        String next = switch (current) {
+            case "fixed" -> "center";
+            case "center" -> "vertical";
+            default -> "fixed";
+        };
+        return constrained && !"fixed".equals(next) ? null : next;
+    }
+
+    static boolean canEnableCollision(List<Display> displays) {
+        return displays.stream().allMatch(d -> "fixed".equals(facing(d)));
+    }
+
     public static void setCollisionEnabled(Display disp, boolean enabled) {
         if (disp == null) return;
         disp.getPersistentData().putBoolean(TAG_COLLISION_ENABLED, enabled);

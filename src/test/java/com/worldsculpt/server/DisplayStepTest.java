@@ -15,6 +15,13 @@ import java.util.List;
 public final class DisplayStepTest {
     static final class Floor extends ServerLevel {
         private Floor() { super(null,null,null,null,null,null,null,false,0,List.of(),false,null); }
+        @Override public net.minecraft.core.RegistryAccess registryAccess() {
+            return net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                    net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
+        }
         public WorldBorder getWorldBorder() { return new WorldBorder(); }
         public List<VoxelShape> getEntityCollisions(Entity entity, AABB b) { return List.of(); }
         public Iterable<VoxelShape> getBlockCollisions(Entity entity, AABB b) { return List.of(); }
@@ -91,6 +98,9 @@ public final class DisplayStepTest {
 
     static final class SneakFloor extends ServerLevel {
         private SneakFloor() { super(null, null, null, null, null, null, null, false, 0, List.of(), false, null); }
+        @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() {
+            return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
+        }
         @Override public WorldBorder getWorldBorder() { return new WorldBorder(); }
         @Override public Iterable<VoxelShape> getBlockCollisions(Entity entity, AABB b) { return List.of(); }
         @Override public List<Entity> getEntities(Entity except, AABB box, java.util.function.Predicate<? super Entity> pred) { return List.of(); }

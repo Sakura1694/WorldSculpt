@@ -150,8 +150,8 @@ final class DisplayStudio {
             ServerEvents.syncPlayerState(player,"门扇不完整，请先加载整扇门或从方块重新创建",true);
             return;
         }
-        Vec3 offset=paired ? DisplayMirror.vector(anchor,Vec3.atLowerCornerOf(
-                com.worldsculpt.common.DoorLayout.beside(next).getNormal())) : Vec3.ZERO;
+        Vec3 offset=paired ? DisplayMirror.vector(anchor,com.worldsculpt.common.DoorLayout.offset(
+                next, next.getValue(DoorBlock.HALF), true)) : Vec3.ZERO;
         Vec3 up=linked ? DisplayMirror.vector(anchor,new Vec3(0,1,0)) : Vec3.ZERO;
         Vec3 foot=linked && original.getValue(DoorBlock.HALF)==DoubleBlockHalf.UPPER ?
                 anchor.position().subtract(up) : anchor.position();

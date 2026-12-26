@@ -21,6 +21,7 @@ public final class ForgeDisplayTest {
         var unsafe = (sun.misc.Unsafe)field.get(null);
         var level = (DisplayStepTest.Floor)unsafe.allocateInstance(DisplayStepTest.Floor.class);
         var entity = new Display.ItemDisplay(EntityType.ITEM_DISPLAY,level);
+        checkPreviewAndCollision(level, entity);
         var stack = new ItemStack(Items.DIAMOND_SWORD);
         var saved = entity.saveWithoutId(new CompoundTag());
         saved.put("item",stack.save(new CompoundTag()));
@@ -53,5 +54,34 @@ public final class ForgeDisplayTest {
             throw new AssertionError("The exit shortcut must start unassigned");
         System.out.println("Exit key passed: unassigned by default");
         System.out.println("Forge item display passed: context="+context+", collision survived save/load");
+    }
+
+    private static void checkPreviewAndCollision(DisplayStepTest.Floor level, Display fixed) throws Exception {
+        // Force transformation even during headless runData and check the actual client target.
+        var renderer = Class.forName("net.minecraft.client.renderer.entity.DisplayRenderer$BlockDisplayRenderer",
+                false, ForgeDisplayTest.class.getClassLoader());
+        if (java.util.Arrays.stream(renderer.getDeclaredMethods())
+                .noneMatch(m -> m.getName().contains("worldsculpt$preview")))
+            throw new AssertionError("Block display preview mixin not applied");
+
+        var other = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, level);
+        var saved = other.saveWithoutId(new CompoundTag());
+        for (String mode : java.util.List.of("center", "vertical", "horizontal", "fixed")) {
+            saved.putString("billboard", mode);
+            other.load(saved);
+            if (DisplayCollisionUtil.canEnableCollision(java.util.List.of(fixed, other)) != mode.equals("fixed")
+                    || DisplayCollisionUtil.hasCollision(fixed))
+                throw new AssertionError("Collision group preflight: " + mode);
+        }
+        DisplayCollisionUtil.setCollisionEnabled(other, true);
+        if (!DisplayCollisionUtil.requiresFixed(other)
+                || DisplayCollisionUtil.nextFacing("fixed", true, false) != null
+                || !"fixed".equals(DisplayCollisionUtil.nextFacing("center", true, true))
+                || !"center".equals(DisplayCollisionUtil.nextFacing("fixed", false, false)))
+            throw new AssertionError("Billboard guard or legacy reset");
+        DisplayCollisionUtil.setCollisionEnabled(other, false);
+        other.getPersistentData().putUUID("ws_pair", java.util.UUID.randomUUID());
+        if (!DisplayCollisionUtil.requiresFixed(other)) throw new AssertionError("Paired door guard");
+        System.out.println("Client preview mixin and collision preflight passed");
     }
 }
