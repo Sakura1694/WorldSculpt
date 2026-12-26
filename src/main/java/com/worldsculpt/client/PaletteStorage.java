@@ -78,6 +78,16 @@ public final class PaletteStorage {
         public boolean leftRailCollapsed = false; // v2.3.0 collapsible left quick-rail
         public boolean placePreviewEnabled = false; // v2.1.0 primary block placement preview (default OFF)
         public boolean compassVisible = true;  // v3.2.0 sleek top cardinal/XYZ compass bar (default ON)
+        public boolean compassUseCustomPos = false; // v4.0.0 draggable compass custom position
+        public float compassRelX = 0.5f;            // v4.0.0 horizontal center ratio (0..1)
+        public float compassRelY = 0.01f;           // v4.0.0 top ratio (0..0.95)
+        public boolean compassMinimalLine = false;  // v4.0.0 false=卡片款, true=极简一线款
+        public int compassContentMode = 0;          // v4.0.0 0=方向+XYZ, 1=仅方向, 2=仅XYZ
+        public boolean hudMinimal = false;          // v4.0.0 hide bottom keybind help line on HUD card
+        public boolean attrUseCustomPos = false;    // v4.0.0 draggable attribute editor position
+        public float attrRelX = 0.5f;               // v4.0.0 attribute panel center X ratio
+        public float attrRelY = 0.5f;               // v4.0.0 attribute panel center Y ratio
+        public float attrAlpha = 0.86f;             // v4.0.0 attribute panel transparency (0.0..1.0)
         public boolean materialMergeByItem = true; // v3.2.0 merge material list rows by real consumed item (default ON)
         public float projectionAlpha = 0.58f;  // 0.15 .. 0.95 independent hologram alpha
         public boolean projectionFarLod = true;
@@ -140,6 +150,12 @@ public final class PaletteStorage {
                     loaded.hudAlpha = Math.max(0.0f, Math.min(1.0f, loaded.hudAlpha));
                     loaded.hudRelX = Math.max(0.0f, Math.min(0.95f, loaded.hudRelX));
                     loaded.hudRelY = Math.max(0.0f, Math.min(0.95f, loaded.hudRelY));
+                    loaded.compassRelX = Float.isNaN(loaded.compassRelX) ? 0.5f : Math.max(0.0f, Math.min(1.0f, loaded.compassRelX));
+                    loaded.compassRelY = Float.isNaN(loaded.compassRelY) ? 0.01f : Math.max(0.0f, Math.min(0.95f, loaded.compassRelY));
+                    loaded.compassContentMode = Math.max(0, Math.min(2, loaded.compassContentMode));
+                    loaded.attrRelX = Float.isNaN(loaded.attrRelX) ? 0.5f : Math.max(0.0f, Math.min(1.0f, loaded.attrRelX));
+                    loaded.attrRelY = Float.isNaN(loaded.attrRelY) ? 0.5f : Math.max(0.0f, Math.min(1.0f, loaded.attrRelY));
+                    loaded.attrAlpha = Float.isNaN(loaded.attrAlpha) ? 0.86f : Math.max(0.0f, Math.min(1.0f, loaded.attrAlpha));
                     loaded.uiAlpha = Float.isNaN(loaded.uiAlpha) ? 0.92f : Math.max(0.0f, Math.min(1.0f, loaded.uiAlpha));
                     loaded.projectionAlpha = Float.isNaN(loaded.projectionAlpha) ? 0.58f : Math.max(0.0f, Math.min(1.0f, loaded.projectionAlpha));
                     loaded.projectionNearTexRadius = (loaded.projectionNearTexRadius <= 0 || loaded.projectionNearTexRadius == 56) ? 96 : Math.max(24, Math.min(256, loaded.projectionNearTexRadius));

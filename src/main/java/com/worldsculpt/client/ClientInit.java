@@ -1766,9 +1766,9 @@ public final class ClientInit {
             int screenW = mc.getWindow().getGuiScaledWidth();
             int screenH = mc.getWindow().getGuiScaledHeight();
 
-            // 0. Sleek Top-Center Compass Bar (toggleable in HUD Editor, default ON!)
+            // 0. Sleek Configurable Compass Bar (toggleable & draggable in HUD Editor, default ON!)
             if (showCompass) {
-                renderTopCompassBar(gg, font, mc, screenW);
+                CompassHudRenderer.render(gg, font, mc, screenW, screenH, cfg);
             }
 
             int nextPillY = screenH / 2 + 12;
@@ -1865,9 +1865,10 @@ public final class ClientInit {
                     String warnText = "§c位置不合法" + reasonTag + "，若有需求请打开操作优化的强制放置功能";
                     invalidLines = font.split(net.minecraft.network.chat.Component.literal(warnText), w - 16);
                 }
+                int baseH = cfg.hudMinimal ? 52 : 66;
                 int biomeH = state.biomeOverlayEnabled ? 15 : 0;
                 int warnH = invalidLines.isEmpty() ? 0 : (invalidLines.size() * 10 + 7);
-                int h = 66 + biomeH + warnH;
+                int h = baseH + biomeH + warnH;
                 float scale = Math.max(0.6f, Math.min(1.6f, cfg.hudScale));
                 int scaledW = Math.round(w * scale);
                 int scaledH = Math.round(h * scale);
@@ -1966,10 +1967,12 @@ public final class ClientInit {
                 String row3 = state.getActivePatternLabel() + (capBadges.isEmpty() ? "" : " | §a" + capBadges);
                 gg.drawString(font, font.plainSubstrByWidth(row3, w - iconX - 10), iconX + 3, 36, 0xFFFFFFFF, false);
 
-                String hint = buildHudHintLine(state);
-                gg.drawString(font, font.plainSubstrByWidth(hint, w - 14), 9, 52, 0xFF8EA4C0, false);
-
-                int curExtraY = 64;
+                int curExtraY = 50;
+                if (!cfg.hudMinimal) {
+                    String hint = buildHudHintLine(state);
+                    gg.drawString(font, font.plainSubstrByWidth(hint, w - 14), 9, 52, 0xFF8EA4C0, false);
+                    curExtraY = 64;
+                }
                 // Dedicated Biome HUD row cleanly integrated inside the HUD card (never blocked by potion icons!)
                 if (state.biomeOverlayEnabled) {
                     gg.fill(6, curExtraY, w - 6, curExtraY + 1, 0x445AE2FF);
@@ -2012,63 +2015,6 @@ public final class ClientInit {
                     int lw = font.width(lines.get(i));
                     gg.drawString(font, lines.get(i), tx + (tw - lw) / 2, ty + 4 + i * 10, 0xFFFFFFFF, true);
                 }
-            }
-        }
-
-        private static final float[] COMPASS_DEGS = {-180f, -135f, -90f, -45f, 0f, 45f, 90f, 135f};
-        private static final String[] COMPASS_LABELS = {"北(-Z)", "东北", "东(+X)", "东南", "南(+Z)", "西南", "西(-X)", "西北"};
-        private static final int[] COMPASS_COLORS = {
-                0xFF5AE2FF, 0xFF9AB2C8, 0xFFFFD866, 0xFF9AB2C8,
-                0xFFFF8C69, 0xFF9AB2C8, 0xFF7BE89A, 0xFF9AB2C8
-        };
-
-        private static void renderTopCompassBar(GuiGraphics gg, Font font, Minecraft mc, int screenW) {
-            if (mc.player == null) return;
-            int barW = 196;
-            int barH = 15;
-            int bx = (screenW - barW) / 2;
-            int by = 4;
-            int cx = screenW / 2;
-
-            gg.fill(bx, by, bx + barW, by + barH, 0xB80E1420);
-            gg.renderOutline(bx, by, barW, barH, 0x883A5270);
-
-            float yaw = net.minecraft.util.Mth.wrapDegrees(mc.player.getYRot());
-            float pitch = mc.player.getXRot();
-            float pxPerDeg = 1.05f;
-
-            gg.enableScissor(bx + 2, by + 1, bx + barW - 2, by + barH - 1);
-            // Subtle 15-degree tick marks
-            for (int deg = -180; deg < 180; deg += 15) {
-                float diff = net.minecraft.util.Mth.wrapDegrees(deg - yaw);
-                if (Math.abs(diff) > 100f) continue;
-                int tx = Math.round(cx + diff * pxPerDeg);
-                boolean major = (deg % 45 == 0);
-                gg.fill(tx, by + 1, tx + 1, by + (major ? 4 : 3), major ? 0x9980A0C0 : 0x55586C82);
-            }
-            // Cardinal & intercardinal labels
-            for (int i = 0; i < COMPASS_DEGS.length; i++) {
-                float diff = net.minecraft.util.Mth.wrapDegrees(COMPASS_DEGS[i] - yaw);
-                if (Math.abs(diff) > 96f) continue;
-                int lx = Math.round(cx + diff * pxPerDeg);
-                String lbl = COMPASS_LABELS[i];
-                int lw = font.width(lbl);
-                gg.drawString(font, lbl, lx - lw / 2, by + 4, COMPASS_COLORS[i], false);
-            }
-            gg.disableScissor();
-
-            // Crisp cyan center pointer
-            gg.fill(cx, by - 1, cx + 1, by + 3, 0xFF5AE2FF);
-            gg.fill(cx, by + barH - 2, cx + 1, by + barH + 1, 0xFF5AE2FF);
-
-            // Pitch indicator badge when player crosses the 52-degree vertical Shift+Scroll threshold
-            if (pitch < -52.0f || pitch > 52.0f) {
-                String vBadge = pitch < -52.0f ? "§b↑上(+Y)" : "§6↓下(-Y)";
-                int vw = font.width(vBadge) + 8;
-                int vx = bx + barW + 4;
-                gg.fill(vx, by, vx + vw, by + barH, 0xC8101826);
-                gg.renderOutline(vx, by, vw, barH, pitch < -52.0f ? 0xFF5AE2FF : 0xFFFFA84D);
-                gg.drawString(font, vBadge, vx + 4, by + 4, 0xFFFFFFFF, false);
             }
         }
 
@@ -2242,7 +2188,7 @@ public final class ClientInit {
             if (s.caps.noClip) sb.append("穿块 ");
             if (s.caps.angelPlacement) sb.append("凌空 ");
             if (s.caps.fastPlace) sb.append("速放 ");
-            if (s.caps.infiniteReach) sb.append("长手 ");
+            if (s.caps.infiniteReach) sb.append("远距 ");
             if (s.caps.tinker) sb.append("微调 ");
             if (s.caps.noUpdates) sb.append("禁更 ");
             if (s.caps.forcePlace) sb.append("强放 ");

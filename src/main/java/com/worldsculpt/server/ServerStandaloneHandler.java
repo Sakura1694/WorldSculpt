@@ -1213,19 +1213,36 @@ public final class ServerStandaloneHandler {
                 ServerEvents.syncPlayerState(player, "已生成螺旋阵列共 " + allIds.size() + " 个实体并自动绑定为同一组（点任意成员可整组联动）", false);
             }
             case "billboard" -> {
-                String nextMode = "center";
+                if (displays.isEmpty()) return;
+                CompoundTag firstNbt = new CompoundTag();
+                displays.get(0).saveWithoutId(firstNbt);
+                String firstCur = firstNbt.getString("billboard");
+                String nextMode = "center".equals(firstCur) ? "vertical" : ("vertical".equals(firstCur) ? "fixed" : "center");
+
+                if (!"fixed".equals(nextMode)) {
+                    for (Display disp : displays) {
+                        CompoundTag pd = disp.getPersistentData();
+                        if (DisplayCollisionUtil.hasCollision(disp) || pd.getBoolean("ws_double") || pd.hasUUID("ws_pair")) {
+                            ServerEvents.syncPlayerState(player, "开启碰撞的实体或双格门仅支持固定朝向，请先「清碰撞」后再切换", true);
+                            return;
+                        }
+                    }
+                }
                 for (Display disp : displays) {
                     CompoundTag oldNbt = DisplayCollisionUtil.captureFullNbt(disp);
                     CompoundTag nbt = new CompoundTag();
                     disp.saveWithoutId(nbt);
-                    String cur = nbt.getString("billboard");
-                    nextMode = "center".equals(cur) ? "vertical" : ("vertical".equals(cur) ? "fixed" : "center");
                     nbt.putString("billboard", nextMode);
                     disp.load(nbt);
                     entityChanges.add(new SculptHistory.EntityChange(disp.getUUID(), oldNbt, DisplayCollisionUtil.captureFullNbt(disp)));
                 }
+                String modeCn = switch (nextMode) {
+                    case "center" -> "全向面向玩家 (center)";
+                    case "vertical" -> "水平跟随玩家 (vertical)";
+                    default -> "固定朝向 (fixed)";
+                };
                 SculptHistory.pushEntityChanges(player, level, "改朝向模式 (" + count + " 实体)", blockChanges, entityChanges);
-                ServerEvents.syncPlayerState(player, "已批量切换朝向模式: " + nextMode, false);
+                ServerEvents.syncPlayerState(player, "已批量切换朝向模式: " + modeCn, false);
             }
             case "update_text" -> {
                 int updated = 0;

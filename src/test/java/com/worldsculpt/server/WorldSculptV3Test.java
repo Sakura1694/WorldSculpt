@@ -422,7 +422,46 @@ public final class WorldSculptV3Test {
         check(Math.abs(onAxis0.position().distanceTo(new net.minecraft.world.phys.Vec3(5.5, 64.5, 5.5)) - 2.0) < 1e-4,
                 "spiral on-axis radOff push: " + onAxis0.position());
 
-        System.out.println("WorldSculpt v3 tests passed");
+        // v4.0.0: BlockAttributeLocalization Chinese dictionary, CompassHudRenderer 3 content modes & bounds, PaletteStorage defaults
+        check("含水".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropName("waterlogged"))
+                && "红石强度".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropName("power"))
+                && "内角左".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("shape", "inner_left"))
+                && "双层".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("type", "double"))
+                && "4 (90°)".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("rotation", "4")),
+                "BlockAttributeLocalization translations");
+
+        check("北(-Z)".equals(com.worldsculpt.client.CompassHudRenderer.getCardinalLabel(0, com.worldsculpt.client.CompassHudRenderer.CONTENT_BOTH))
+                && "北".equals(com.worldsculpt.client.CompassHudRenderer.getCardinalLabel(0, com.worldsculpt.client.CompassHudRenderer.CONTENT_DIR_ONLY))
+                && "-Z".equals(com.worldsculpt.client.CompassHudRenderer.getCardinalLabel(0, com.worldsculpt.client.CompassHudRenderer.CONTENT_XYZ_ONLY))
+                && "".equals(com.worldsculpt.client.CompassHudRenderer.getCardinalLabel(1, com.worldsculpt.client.CompassHudRenderer.CONTENT_XYZ_ONLY)),
+                "CompassHudRenderer 3 cardinal content modes");
+        check("§b↑上(+Y)".equals(com.worldsculpt.client.CompassHudRenderer.getPitchBadge(-60f, 0))
+                && "§b↑上".equals(com.worldsculpt.client.CompassHudRenderer.getPitchBadge(-60f, 1))
+                && "§6↓-Y".equals(com.worldsculpt.client.CompassHudRenderer.getPitchBadge(60f, 2))
+                && "".equals(com.worldsculpt.client.CompassHudRenderer.getPitchBadge(0f, 0)),
+                "CompassHudRenderer pitch badges");
+
+        var cfgDefaults = new com.worldsculpt.client.PaletteStorage.StorageData();
+        check(!cfgDefaults.compassUseCustomPos && !cfgDefaults.compassMinimalLine && cfgDefaults.compassContentMode == 0
+                && !cfgDefaults.hudMinimal && !cfgDefaults.attrUseCustomPos
+                && Math.abs(cfgDefaults.attrAlpha - 0.86f) < 1e-4f,
+                "PaletteStorage v4.0.0 defaults");
+        int[] defaultCompassBounds = com.worldsculpt.client.CompassHudRenderer.computeBounds(480, 270, cfgDefaults);
+        check(defaultCompassBounds[0] == (480 - com.worldsculpt.client.CompassHudRenderer.BAR_W) / 2
+                && defaultCompassBounds[1] == 4
+                && defaultCompassBounds[3] == com.worldsculpt.client.CompassHudRenderer.BAR_H_CARD,
+                "CompassHudRenderer default centered bounds");
+        cfgDefaults.compassMinimalLine = true;
+        cfgDefaults.compassUseCustomPos = true;
+        cfgDefaults.compassRelX = 0.25f;
+        cfgDefaults.compassRelY = 0.20f;
+        int[] customCompassBounds = com.worldsculpt.client.CompassHudRenderer.computeBounds(480, 270, cfgDefaults);
+        check(customCompassBounds[3] == com.worldsculpt.client.CompassHudRenderer.BAR_H_LINE
+                && customCompassBounds[1] == Math.round(0.20f * 270),
+                "CompassHudRenderer custom line bounds");
+
+        System.out.println("WorldSculpt v3+v4 tests passed");
     }
 }
+
 

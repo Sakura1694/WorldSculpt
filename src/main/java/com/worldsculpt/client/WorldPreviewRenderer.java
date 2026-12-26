@@ -89,6 +89,7 @@ public final class WorldPreviewRenderer {
                 || (!state.highlightMissingId.isEmpty() && System.currentTimeMillis() < state.highlightMissingUntilMs);
         boolean hasQuickTool = state.quickBuildMode != ClientState.QUICK_NONE || state.rulerStart != null;
         boolean hasSpiralPrev = state.displaySpiralPreviewActive && state.hasSelectedDisplays();
+        boolean hasAttrPrev = state.attrPreviewPos != null && state.attrPreviewState != null;
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
@@ -101,6 +102,7 @@ public final class WorldPreviewRenderer {
                 || hasMissingOverlay
                 || hasQuickTool
                 || hasSpiralPrev
+                || hasAttrPrev
                 || (displayActive && (!state.collisionBoxes.isEmpty() || state.hasSelectedDisplays() || state.hoveredDisplayEntityId >= 0 || state.displayPreviewActive))
                 || (proj.active && proj.visible);
         if (!hasAnyVisual) return;
@@ -161,6 +163,11 @@ public final class WorldPreviewRenderer {
         // 5.5 v3.3.0 Quick-Build (Line / Plane / Extend Wand) & 3D Ruler previews
         if (hasQuickTool) {
             renderQuickBuildAndRuler(poseStack, projMat, buffers, mc, state, overlayBoxes, xrayLines);
+        }
+
+        // 5.8 v4.0.0 BlockAttributeScreen live WYSIWYG world preview
+        if (hasAttrPrev) {
+            renderAttributeWorldPreview(poseStack, projMat, buffers, mc, state, overlayBoxes);
         }
 
         // 6. Display Entity hover highlight, multi-select gizmos & 3D Copy/Cut-Move preview (gated to Display Workshop!)
@@ -1520,6 +1527,61 @@ public final class WorldPreviewRenderer {
         }
         if (!invalidGhostDraws.isEmpty()) {
             GhostMeshVbo.renderSingleGhosts(ps, projMat, invalidGhostDraws, mc, 0.56f);
+        }
+    }
+
+    /** v4.0.0 Live WYSIWYG in-world preview for BlockAttributeScreen (including waterlogged overlay & double doors). */
+    private static void renderAttributeWorldPreview(PoseStack ps, Matrix4f projMat, MultiBufferSource.BufferSource buffers,
+                                                    Minecraft mc, ClientState state, List<OverlayBox> overlayBoxes) {
+        BlockPos pos = state.attrPreviewPos;
+        BlockState st = state.attrPreviewState;
+        if (pos == null || st == null || mc.level == null) return;
+
+        VertexConsumer lines = buffers.getBuffer(RenderType.lines());
+        List<GhostMeshVbo.SingleGhostEntry> ghosts = new ArrayList<>();
+
+        if (st.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
+            BlockState worldSt = mc.level.getBlockState(pos);
+            BlockPos lowerPos = (state.attrPreviewDisplayId < 0
+                    && worldSt.hasProperty(net.minecraft.world.level.block.DoorBlock.HALF)
+                    && worldSt.getValue(net.minecraft.world.level.block.DoorBlock.HALF) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER)
+                    ? pos.below() : pos;
+            BlockState lowerSt = st.setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER);
+            BlockState upperSt = st.setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+
+            if (state.attrPreviewDisplayId < 0) {
+                ghosts.add(new GhostMeshVbo.SingleGhostEntry(lowerPos, lowerSt, 0.80f, 0.96f, 1.0f));
+                ghosts.add(new GhostMeshVbo.SingleGhostEntry(lowerPos.above(), upperSt, 0.80f, 0.96f, 1.0f));
+                drawShapeWireframe(ps, lines, mc, lowerSt, lowerPos, 0.005, 0.35f, 0.96f, 1.0f, 0.95f);
+                drawShapeWireframe(ps, lines, mc, upperSt, lowerPos.above(), 0.005, 0.35f, 0.96f, 1.0f, 0.95f);
+            }
+            if (state.attrPreviewDoubleDoor) {
+                Direction beside = com.worldsculpt.common.DoorLayout.beside(lowerSt);
+                BlockState oppLower = com.worldsculpt.common.DoorLayout.opposite(lowerSt);
+                BlockState oppUpper = oppLower.setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+                BlockPos pairPos = lowerPos.relative(beside);
+                ghosts.add(new GhostMeshVbo.SingleGhostEntry(pairPos, oppLower, 0.70f, 0.98f, 0.86f));
+                ghosts.add(new GhostMeshVbo.SingleGhostEntry(pairPos.above(), oppUpper, 0.70f, 0.98f, 0.86f));
+                drawShapeWireframe(ps, lines, mc, oppLower, pairPos, 0.005, 0.30f, 1.0f, 0.72f, 0.95f);
+                drawShapeWireframe(ps, lines, mc, oppUpper, pairPos.above(), 0.005, 0.30f, 1.0f, 0.72f, 0.95f);
+            }
+        } else if (state.attrPreviewDisplayId < 0) {
+            ghosts.add(new GhostMeshVbo.SingleGhostEntry(pos, st, 0.80f, 0.96f, 1.0f));
+            drawShapeWireframe(ps, lines, mc, st, pos, 0.005, 0.35f, 0.96f, 1.0f, 0.95f);
+            if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
+                    && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
+                overlayBoxes.add(new OverlayBox(
+                        pos.getX() + 0.01f, pos.getY() + 0.01f, pos.getZ() + 0.01f,
+                        pos.getX() + 0.99f, pos.getY() + 0.89f, pos.getZ() + 0.99f,
+                        0.16f, 0.56f, 0.98f, 0.42f));
+            }
+        }
+
+        if (!ghosts.isEmpty()) {
+            GhostMeshVbo.renderSingleGhosts(ps, projMat, ghosts, mc, 0.80f);
         }
     }
 

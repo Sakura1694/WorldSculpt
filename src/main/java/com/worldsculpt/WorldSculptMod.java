@@ -28,6 +28,6 @@ public class WorldSculptMod {
 
     private void onCommonSetup(final FMLCommonSetupEvent event) {
         event.enqueueWork(SculptNetwork::register);
-        LOGGER.info("WorldSculpt (塑界工坊) v3.3.2 initialized.");
+        LOGGER.info("WorldSculpt (塑界工坊) v4.0.0 initialized.");
     }
 }

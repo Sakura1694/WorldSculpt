@@ -477,14 +477,14 @@ public class WorldSculptScreen extends Screen {
 
     private void buildLeftCapabilityRail(ClientState s) {
         int rx = left + 4;
-        int ry = top + 27;
-        int listTop = ry;
+        int listTop = top + 25;
         int step = 16;
         String noclipK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_NOCLIP);
         String repK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_REPLACE);
         String attrK = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
         String lightK = SculptKeybinds.shortName(SculptKeybinds.TOGGLE_LIGHT_OVERLAY);
 
+        // Group 1: 移动与建造 (0..3)
         addRailToggle(rx, listTop, "穿块飞行", s.caps.noClip,
                 "穿块飞行 (No Clip): 创造飞行时直接穿过方块" + (noclipK.isEmpty() ? "" : " [" + noclipK + "]"), () -> {
             s.caps.noClip = !s.caps.noClip; s.pushCapabilitiesToServer(s.caps.noClip ? "开启穿块飞行" : "关闭穿块飞行");
@@ -497,63 +497,69 @@ public class WorldSculptScreen extends Screen {
                 "快速放置 (Fast Place): 取消右键连放冷却", () -> {
             s.caps.fastPlace = !s.caps.fastPlace; s.pushCapabilitiesToServer(s.caps.fastPlace ? "开启快速放置" : "关闭快速放置");
         });
-        addRailToggle(rx, listTop + 3 * step, "无限手长", s.caps.infiniteReach,
-                "无限手长 (Infinite Reach): 远距离放置与破坏 (" + s.caps.reachDistance + "格)", () -> {
-            s.caps.infiniteReach = !s.caps.infiniteReach; s.pushCapabilitiesToServer(s.caps.infiniteReach ? "开启无限手长" : "关闭无限手长");
+        addRailToggle(rx, listTop + 3 * step, "远距触及", s.caps.infiniteReach,
+                "远距触及 (Reach): 远距离放置与破坏 (" + s.caps.reachDistance + "格，上限 256 格)", () -> {
+            s.caps.infiniteReach = !s.caps.infiniteReach; s.pushCapabilitiesToServer(s.caps.infiniteReach ? "开启远距触及" : "关闭远距触及");
         });
-        addRailToggle(rx, listTop + 4 * step, "方块微调", s.caps.tinker,
+
+        // Group 2: 放置控制 (4..10) — +3px subtle divider gap
+        int g2Top = listTop + 4 * step + 3;
+        addRailToggle(rx, g2Top, "方块微调", s.caps.tinker,
                 "方块微调 (Tinker): 右键直接循环方块朝向/半砖/连接属性", () -> {
             s.caps.tinker = !s.caps.tinker; s.pushCapabilitiesToServer(s.caps.tinker ? "开启方块微调" : "关闭方块微调");
         });
-        addRailToggle(rx, listTop + 5 * step, "禁止更新", s.caps.noUpdates,
+        addRailToggle(rx, g2Top + step, "禁止更新", s.caps.noUpdates,
                 "禁止更新 (No Updates): 放置/破坏不触发水、沙子、红石与栅栏联动", () -> {
             s.caps.noUpdates = !s.caps.noUpdates; s.pushCapabilitiesToServer(s.caps.noUpdates ? "开启禁止方块更新" : "关闭禁止方块更新");
         });
-        addRailToggle(rx, listTop + 6 * step, "强制放置", s.caps.forcePlace,
+        addRailToggle(rx, g2Top + 2 * step, "强制放置", s.caps.forcePlace,
                 "强制放置 (Force Place): 无视依附限制强行放置方块", () -> {
             s.caps.forcePlace = !s.caps.forcePlace; s.pushCapabilitiesToServer(s.caps.forcePlace ? "开启强制放置" : "关闭强制放置");
         });
-        addRailToggle(rx, listTop + 7 * step, "替换模式", s.caps.replaceMode,
+        addRailToggle(rx, g2Top + 3 * step, "替换模式", s.caps.replaceMode,
                 "替换模式 (Replace Mode): 右键方块直接替换材质并继承朝向" + (repK.isEmpty() ? "" : " [" + repK + "]"), () -> {
             s.caps.replaceMode = !s.caps.replaceMode; s.pushCapabilitiesToServer(s.caps.replaceMode ? "开启替换模式" : "关闭替换模式");
         });
-        addRailToggle(rx, listTop + 8 * step, "推土模式", s.caps.bulldozer,
+        addRailToggle(rx, g2Top + 4 * step, "推土模式", s.caps.bulldozer,
                 "推土机 (Bulldozer): 按住左键蓄力后高速连拆前方方块（可在建造页开启仅拆同材）", () -> {
             s.caps.bulldozer = !s.caps.bulldozer; s.pushCapabilitiesToServer(s.caps.bulldozer ? "开启推土机" : "关闭推土机");
         });
-        addRailToggle(rx, listTop + 9 * step, "流体交互", s.caps.fluidInteract,
+        addRailToggle(rx, g2Top + 5 * step, "流体交互", s.caps.fluidInteract,
                 "流体交互（默认关闭）: 开启后左键直接敲碎单格水/岩浆（支持对称与撤销），右键可直接贴水面放块", () -> {
             s.caps.fluidInteract = !s.caps.fluidInteract;
             s.pushCapabilitiesToServer(s.caps.fluidInteract ? "开启流体交互（左键破坏单格水/岩浆）" : "关闭流体交互");
         });
-        addRailToggle(rx, listTop + 10 * step, "完整选框", s.caps.fullHitbox,
+        addRailToggle(rx, g2Top + 6 * step, "完整选框", s.caps.fullHitbox,
                 "完整碰撞箱 (Full Hitbox): 临时把玻璃板/栅栏/铁栏杆/火把/半砖/楼梯等非完整装饰方块的选框扩成完整 1×1×1 方块，减少误触（自动排除箱子/工作台/门/拉杆等交互方块）", () -> {
             s.caps.fullHitbox = !s.caps.fullHitbox;
             s.pushCapabilitiesToServer(s.caps.fullHitbox ? "开启满盒（非完整装饰方块按 1×1×1 选框）" : "关闭满盒");
         });
-        addRailToggle(rx, listTop + 11 * step, "放置预览", s.placePreviewEnabled,
+
+        // Group 3: 辅助显示 (11..15) — +3px subtle divider gap
+        int g3Top = g2Top + 7 * step + 3;
+        addRailToggle(rx, g3Top, "放置预览", s.placePreviewEnabled,
                 "主位放置预览（默认关闭）: 开启后常规/凌空/替换模式均实时预览主手落位方块的真实朝向（自动识别单层积雪/草等可替换方块）", () -> {
             s.placePreviewEnabled = !s.placePreviewEnabled;
             PaletteStorage.get().placePreviewEnabled = s.placePreviewEnabled;
             PaletteStorage.save();
             s.showToast(s.placePreviewEnabled ? "已开启主位放置方块预览（暖金线框）" : "已关闭主位放置方块预览", false);
         });
-        addRailToggle(rx, listTop + 12 * step, "原版撤销", s.caps.vanillaUndo,
+        addRailToggle(rx, g3Top + step, "原版撤销", s.caps.vanillaUndo,
                 "创造原版撤销（默认开启）：自动记录创造模式下的原版拆方块（含箱子/告示牌 NBT）、放方块（含门/床双格）及水/岩浆桶倒收，直接用鼠标侧键或 Ctrl+Z 与模组操作按时间顺序共同撤销！", () -> {
             s.caps.vanillaUndo = !s.caps.vanillaUndo;
             s.pushCapabilitiesToServer(s.caps.vanillaUndo ? "已开启创造原版撤销（侧键/Ctrl+Z 通用）" : "已关闭创造原版撤销");
         });
-        addRailToggle(rx, listTop + 13 * step, "光照检测", s.lightOverlayEnabled,
+        addRailToggle(rx, g3Top + 2 * step, "光照检测", s.lightOverlayEnabled,
                 "刷怪光照检测" + (lightK.isEmpty() ? "" : " [" + lightK + "]") + "：周围 16 格可刷怪表面实时绘制红 X（全天刷怪）与黄 X（夜晚刷怪）", () -> {
             s.lightOverlayEnabled = !s.lightOverlayEnabled;
             s.showToast(s.lightOverlayEnabled ? "已开启刷怪光照检测 (红X全天/黄X夜晚)" : "已关闭刷怪光照检测", false);
         });
-        addRailToggle(rx, listTop + 14 * step, "群系边界", s.biomeOverlayEnabled,
+        addRailToggle(rx, g3Top + 3 * step, "群系边界", s.biomeOverlayEnabled,
                 "3D 群系边界显示：以青绿竖直面与金色水平分层标出周围群系分界，并在 HUD 显示脚下与准星群系（范围可在群系笔刷页调节）", () -> {
             s.biomeOverlayEnabled = !s.biomeOverlayEnabled;
             s.showToast(s.biomeOverlayEnabled ? "已开启 3D 群系边界显示" : "已关闭群系边界显示", false);
         });
-        addRailToggle(rx, listTop + 15 * step, "方块属性", false,
+        addRailToggle(rx, g3Top + 4 * step, "方块属性", false,
                 "优先编辑选中实体，未选实体时编辑方块或选区" + (attrK.isEmpty() ? "" : " [" + attrK + "]"), () -> {
             if (s.hasSelectedDisplays()) { openSelectedProperties(); return; }
             BlockHitResult hit = ClientState.raytraceBlock(ClientState.getToolReach());
@@ -2279,7 +2285,7 @@ public class WorldSculptScreen extends Screen {
             });
 
             addSubMenuBar(3, sy + 20, 36, 0, 0);
-            String[] symModes = {"X镜像", "Z镜像", "XZ四象限", "Y上下镜", "3D旋转轴", "线性阵列"};
+            String[] symModes = {"X镜像", "Z镜像", "XZ四象限", "Y镜像", "3D旋转轴", "线性阵列"};
             for (int i = 0; i < 6; i++) {
                 final int sm = i;
                 addRenderableWidget(Button.builder(Component.literal(state.caps.symmetryMode == sm ? "§e" + symModes[i] : symModes[i]), b -> {
@@ -2338,7 +2344,7 @@ public class WorldSculptScreen extends Screen {
                 addRenderableWidget(Button.builder(Component.literal("§bZ"), b -> {}).bounds(lx + 150, row2, 16, 16).build()).active = false;
                 addCompactNumberBox(lx + 167, row2, 36, 16, state.caps.arrayStepZ, -32, 32, v -> { state.caps.arrayStepZ = v; state.pushCapabilitiesToServer(""); });
             } else {
-                addNumericStepper(lx, cfgY + 6, "无限手长距离", state.caps.reachDistance, 8, 256,
+                addNumericStepper(lx, cfgY + 6, "远距触及(格)", state.caps.reachDistance, 8, 256,
                         v -> { state.caps.reachDistance = v; state.pushCapabilitiesToServer(""); }, 8);
             }
 
@@ -2346,15 +2352,8 @@ public class WorldSculptScreen extends Screen {
             addNumericStepper(lx, fy, "飞行速度%", Math.round(state.caps.flightSpeedMult * 100), 50, 400,
                     v -> { state.caps.flightSpeedMult = v / 100.0f; state.pushCapabilitiesToServer("飞行速度: " + v + "%"); }, 25);
 
-            String[] gms = {"生存", "创造", "冒险", "旁观"};
-            for (int i = 0; i < 4; i++) {
-                final int gm = i;
-                addRenderableWidget(Button.builder(Component.literal(gms[i]), b -> sendGamemode(gm))
-                        .bounds(lx + i * 61, fy + 22, 58, 16).build());
-            }
-
             String ak = SculptKeybinds.shortName(SculptKeybinds.EDIT_ATTRIBUTES);
-            addTipBtn(lx, fy + 42, 108, 16, state.caps.bulldozerSameBlockOnly ? "§a推土:仅拆同材✓" : "推土:拆全部",
+            addTipBtn(lx, fy + 24, 118, 17, state.caps.bulldozerSameBlockOnly ? "§a推土:仅拆同材✓" : "推土:拆全部",
                     "开启后按住推土机连拆时，只破坏与第一下敲到同种类的方块（拆脚手架绝不误伤建筑！）", b -> {
                 state.caps.bulldozerSameBlockOnly = !state.caps.bulldozerSameBlockOnly;
                 state.pushCapabilitiesToServer(state.caps.bulldozerSameBlockOnly ? "推土机过滤：仅拆同材质" : "推土机过滤：拆除全部");
@@ -2368,40 +2367,40 @@ public class WorldSculptScreen extends Screen {
                 } else {
                     state.showToast("请先对准方块或框选区域", true);
                 }
-            }).bounds(lx + 112, fy + 42, 128, 16).build());
+            }).bounds(lx + 122, fy + 24, 118, 17).build());
 
             // Clean 1-row Quick-Build & 3D Ruler bar (v3.3.0: Line / Plane / Builder's Wand / 3D Ruler)
-            int qy = fy + 64;
-            section(lx, qy - 2, "快捷建造与 3D 测距（创造/生存通用）");
-            int qby = qy + 11;
-            addTipBtn(lx, qby, 44, 16, state.quickBuildMode == ClientState.QUICK_LINE ? "§a[拉线]" : "拉线",
+            int qy = fy + 48;
+            section(lx, qy, "快捷建造与 3D 测距（创造/生存通用）");
+            int qby = qy + 14;
+            addTipBtn(lx, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_LINE ? "§a[拉线]" : "拉线",
                     "快捷拉线：右键定起点→看 3D 预览→再右键铺成直线（生存自动扣背包/分页背包材料，左键取消）", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_LINE ? ClientState.QUICK_NONE : ClientState.QUICK_LINE;
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 46, qby, 44, 16, state.quickBuildMode == ClientState.QUICK_PLANE ? "§a[铺面]" : "铺面",
+            addTipBtn(lx + 48, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_PLANE ? "§a[铺面]" : "铺面",
                     "快捷铺面：右键定对角起点→看 3D 预览→再右键一键铺墙/铺地板，最短轴固定在起点（生存扣料，创造可撤销）", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_PLANE ? ClientState.QUICK_NONE : ClientState.QUICK_PLANE;
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 92, qby, 44, 16, state.quickBuildMode == ClientState.QUICK_EXTEND_WAND ? "§a[延展]" : "延展",
+            addTipBtn(lx + 96, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_EXTEND_WAND ? "§a[延展]" : "延展",
                     "同面延展魔棒：对准墙/柱侧面自动识别相连同材质面，3D 预览并一键向外延展一整层！", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_EXTEND_WAND ? ClientState.QUICK_NONE : ClientState.QUICK_EXTEND_WAND;
                 state.quickBuildStart = null;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 138, qby, 44, 16, state.quickBuildMode == ClientState.QUICK_RULER ? "§b[测距]" : "测距",
+            addTipBtn(lx + 144, qby, 46, 17, state.quickBuildMode == ClientState.QUICK_RULER ? "§b[测距]" : "测距",
                     "3D 测距尺：右键定起点后实时绘制空间虚线，显示直线距离、ΔX/ΔY/ΔZ 与奇偶中心（左键清除）", b -> {
                 state.quickBuildMode = state.quickBuildMode == ClientState.QUICK_RULER ? ClientState.QUICK_NONE : ClientState.QUICK_RULER;
                 if (state.quickBuildMode != ClientState.QUICK_NONE) { state.toolMode = ClientState.ToolMode.NORMAL; onClose(); }
                 else { state.rulerStart = null; rebuildWidgetsForTab(); }
             });
-            addTipBtn(lx + 184, qby, 56, 16, state.quickBuildUsePalette ? "§d材:混色池" : "§f材:主手",
+            addTipBtn(lx + 192, qby, 48, 17, state.quickBuildUsePalette ? "§d混色池" : "§f主手材",
                     "切换创造快捷拉线/铺面/延展使用的材质来源：主手方块（保留朝向）或右侧混色池随机混排（生存固定用主手）", b -> {
                 state.quickBuildUsePalette = !state.quickBuildUsePalette;
                 rebuildWidgetsForTab();
@@ -2574,9 +2573,25 @@ public class WorldSculptScreen extends Screen {
                 return;
             }
 
-            // Row 1 (dy + 0): Swap Block / Item / Collision On / Off / Orbit Mode
-            int repY = dy;
-            addTipBtn(lx, repY, 46, 15, "§b换方块", "原位把选中实体换成右侧方块（位置/缩放/旋转完全不变）", b -> {
+            // v4.0.0 Minimalist Uniform Grid (Plan A): Default-collapsed Manual Collision Box foldout
+            if (state.displayManualBoxExpanded) {
+                addTipBtn(lx, dy, 240, 16, "§b▾ 返回变换与碰撞面板",
+                        "折叠手动碰撞箱编辑器，返回展示实体变换面板", b -> {
+                    state.displayManualBoxExpanded = false;
+                    rebuildWidgetsForTab();
+                });
+                section(lx, dy + 22, "手动局部碰撞箱（单位 1/16 格，-16 ~ 16）");
+                buildBoxEditor(lx, dy + 38, state);
+                return;
+            }
+
+            // Strictly uniform 240px grid: 4-col = {59, 58, 58, 59} (gap 2px); 6-col = {39, 38, 38, 38, 38, 39} (gap 2px)
+            int c4_0 = lx, c4_1 = lx + 61, c4_2 = lx + 121, c4_3 = lx + 181;
+            int c6_0 = lx, c6_1 = lx + 41, c6_2 = lx + 81, c6_3 = lx + 121, c6_4 = lx + 161, c6_5 = lx + 201;
+
+            // Row 1 (dy + 0, 4-col): Swap Block / Swap Item / Enable Collision / Clear Collision
+            int r1 = dy;
+            addTipBtn(c4_0, r1, 59, 15, "§b换方块", "原位把选中实体换成右侧方块（位置/缩放/旋转完全不变）", b -> {
                 if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
                 CompoundTag t = new CompoundTag();
                 t.putString("op", "modify");
@@ -2585,7 +2600,7 @@ public class WorldSculptScreen extends Screen {
                 t.putString("block", state.activePattern.isEmpty() ? "minecraft:stone_bricks" : state.activePattern.get(0).blockId);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
             });
-            addTipBtn(lx + 48, repY, 46, 15, "§b换物品", "原位把选中实体换成主手持物品（位置/缩放/旋转完全不变）", b -> {
+            addTipBtn(c4_1, r1, 58, 15, "§b换物品", "原位把选中实体换成主手持物品（位置/缩放/旋转完全不变）", b -> {
                 if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
                 CompoundTag t = new CompoundTag();
                 t.putString("op", "modify");
@@ -2594,8 +2609,8 @@ public class WorldSculptScreen extends Screen {
                 com.worldsculpt.client.ItemContours.attach(t, Minecraft.getInstance().player.getMainHandItem());
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
             });
-            addTipBtn(lx + 96, repY, 46, 15, "§a开碰撞", "启用移动、潜行与踏步碰撞，淡青线框显示实际范围", b -> enableCollision(state));
-            addTipBtn(lx + 144, repY, 46, 15, "清碰撞", "关闭选中实体的碰撞并同步所有玩家", b -> {
+            addTipBtn(c4_2, r1, 58, 15, "§a开碰撞", "启用移动、潜行与踏步碰撞，淡青线框显示实际范围", b -> enableCollision(state));
+            addTipBtn(c4_3, r1, 59, 15, "清碰撞", "关闭选中实体的碰撞并同步所有玩家", b -> {
                 if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
                 CompoundTag t = new CompoundTag();
                 t.putString("op", "modify");
@@ -2604,15 +2619,10 @@ public class WorldSculptScreen extends Screen {
                 t.putBoolean("enable", false);
                 SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
             });
-            addTipBtn(lx + 192, repY, 48, 15, state.displayOrbitRotate ? "§e转:公转" : "转:自转",
-                    "公转围绕选定中心点旋转整个组合；自转仅原地旋转各自朝向", b -> {
-                state.displayOrbitRotate = !state.displayOrbitRotate;
-                rebuildWidgetsForTab();
-            });
 
-            // Row 2 (dy + 17): Decimal Step EditBox + Batch XYZ Move
-            int my = dy + 17;
-            EditBox stepBox = new EditBox(font, lx, my, 42, 15, Component.literal("步长"));
+            // Row 2 (dy + 17, 4-col): Move Step Input / Orbit Mode / Pivot Mode / Scale Step
+            int r2 = dy + 17;
+            EditBox stepBox = new EditBox(font, c4_0, r2, 59, 15, Component.literal("步长"));
             stepBox.setValue(String.format(Locale.ROOT, "%.2f", state.displayMoveStep).replaceAll("0+$", "").replaceAll("\\.$", ""));
             stepBox.setMaxLength(5);
             stepBox.setFilter(s -> s.isEmpty() || s.matches("\\d*\\.?\\d*"));
@@ -2623,76 +2633,14 @@ public class WorldSculptScreen extends Screen {
                     if (v >= 0.01 && v <= 16.0) state.displayMoveStep = v;
                 } catch (NumberFormatException ignored) {}
             });
-            stepBox.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("移动步长为 0.01 到 16 格，影响六个方向按钮和 Shift + 滚轮。")));
+            stepBox.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("移动步长 (0.01 ~ 16 格)，影响下方方向按钮和 Shift + 滚轮")));
             registerEditBox(stepBox);
-            addTipBtn(lx + 45, my, 31, 15, "X-", "沿 X- 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(-state.displayMoveStep, 0, 0));
-            addTipBtn(lx + 77, my, 31, 15, "X+", "沿 X+ 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(state.displayMoveStep, 0, 0));
-            addTipBtn(lx + 110, my, 31, 15, "Y-", "沿 Y- 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(0, -state.displayMoveStep, 0));
-            addTipBtn(lx + 142, my, 31, 15, "Y+", "沿 Y+ 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(0, state.displayMoveStep, 0));
-            addTipBtn(lx + 175, my, 31, 15, "Z-", "沿 Z- 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(0, 0, -state.displayMoveStep));
-            addTipBtn(lx + 207, my, 33, 15, "Z+", "沿 Z+ 方向移动一个步长。Shift + 滚轮按视线方向移动。", b -> sendDispMove(0, 0, state.displayMoveStep));
-
-            // Row 3 (dy + 34): Adjustable Scale Step (synced with Alt+Scroll!) + Batch Scale
-            int scy = dy + 34;
-            float scStep = state.displayScaleStep;
-            String scStr = formatStep(scStep);
-            addTipBtn(lx, scy, 50, 15, "§b缩:" + scStr,
-                    "点击轮换缩放步长（0.05 / 0.1 / 0.2 / 0.5 / 1.0），与游戏内 Alt + 滚轮实时同步！", b -> {
-                if (state.displayScaleStep < 0.08f) state.displayScaleStep = 0.1f;
-                else if (state.displayScaleStep < 0.15f) state.displayScaleStep = 0.2f;
-                else if (state.displayScaleStep < 0.35f) state.displayScaleStep = 0.5f;
-                else if (state.displayScaleStep < 0.75f) state.displayScaleStep = 1.0f;
-                else state.displayScaleStep = 0.05f;
+            addTipBtn(c4_1, r2, 58, 15, state.displayOrbitRotate ? "§e转:公转" : "转:自转",
+                    "公转围绕选定中心点旋转整个组合；自转仅原地旋转各自朝向", b -> {
+                state.displayOrbitRotate = !state.displayOrbitRotate;
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 52, scy, 45, 15, "缩-" + scStr, "三轴等比缩小 " + scStr + "（游戏内可直接 Alt + 滚轮缩放）", b -> sendDispScale(-scStep, -scStep, -scStep));
-            addTipBtn(lx + 99, scy, 45, 15, "放+" + scStr, "三轴等比放大 " + scStr + "（游戏内可直接 Alt + 滚轮缩放）", b -> sendDispScale(scStep, scStep, scStep));
-            addTipBtn(lx + 146, scy, 47, 15, "拉高Y+", "仅增加竖向 Y 缩放 +" + scStr, b -> sendDispScale(0f, scStep, 0f));
-            addTipBtn(lx + 195, scy, 45, 15, "压扁Y-", "仅减少竖向 Y 缩放 -" + scStr, b -> sendDispScale(0f, -scStep, 0f));
-
-            // Row 4 (dy + 51): Batch Rotation + Mirror + Duplicate
-            int rty = dy + 51;
-            addTipBtn(lx, rty, 48, 15, "角:" + (int) state.displayRotStep + "°",
-                    "点击轮换旋转角度步长（15° / 45° / 90°）", b -> {
-                state.displayRotStep = (state.displayRotStep == 15f) ? 45f : (state.displayRotStep == 45f ? 90f : 15f);
-                rebuildWidgetsForTab();
-            });
-            for (int i = 0; i < 3; i++) {
-                int axis = i;
-                addTipBtn(lx + 50 + i * 31, rty, 29, 15, "转" + "XYZ".charAt(i),
-                        "点击按设定角度旋转，按住 Shift 反向旋转", b -> {
-                    float a = Screen.hasShiftDown() ? -state.displayRotStep : state.displayRotStep;
-                    sendDispRot(axis == 0 ? a : 0, axis == 1 ? a : 0, axis == 2 ? a : 0);
-                });
-            }
-            addTipBtn(lx + 143, rty, 31, 15, "镜X", "沿 X 轴镜像选中实体。快捷键 Shift+左", b -> sendDispSimple("mirror_x"));
-            addTipBtn(lx + 176, rty, 31, 15, "镜Z", "沿 Z 轴镜像选中实体。快捷键 Shift+右", b -> sendDispSimple("mirror_z"));
-            addTipBtn(lx + 209, rty, 31, 15, "复制", "在 +1X 方向复制一份并自动选中", b -> sendDispSimple("duplicate"));
-
-            // Row 5 (dy + 68): Snap / Reset / Cut-Move / Batch Delete
-            int uy = dy + 68;
-            addTipBtn(lx, uy, 58, 15, "对齐格网", "将每个实体的坐标吸附到最近的 1/4 格。保留旋转和缩放，可撤销。", b -> sendDispSimple("snap"));
-            addTipBtn(lx + 60, uy, 58, 15, "重置变换", "恢复默认大小和旋转，保留实体位置。", b -> sendDispSimple("reset_transform"));
-            addTipBtn(lx + 120, uy, 58, 15, "§e剪切移动", "进入移动预览：右键落位后自动关闭框（复制模式按住 Shift+右键连贴，Shift+左键关闭框）", b -> {
-                if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体再剪切移动", true); return; }
-                CompoundTag t = new CompoundTag();
-                t.putString("op", "cut");
-                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
-                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
-                onClose();
-            });
-            addTipBtn(lx + 180, uy, 60, 15, "§c批量删除", "删除全部已选中的展示实体与碰撞箱（支持一键撤销）", b -> {
-                if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
-                sendDispSimple("delete");
-                state.clearSelectedDisplays();
-                rebuildWidgetsForTab();
-            });
-
-            // Row 6 (dy + 85): Group / Ungroup / Pivot / Interactive / Full-Bright / Shadow
-            int gy = dy + 85;
-            addTipBtn(lx, gy, 36, 15, "编组", "以后点击任意成员即可一键选中整组", b -> sendDispSimple("group"));
-            addTipBtn(lx + 38, gy, 36, 15, "解组", "解除所选组的联动关系", b -> sendDispSimple("ungroup"));
-            addTipBtn(lx + 76, gy, 54, 15, new String[]{"组中心", "主实体", "准星心"}[state.pivot],
+            addTipBtn(c4_2, r2, 58, 15, new String[]{"组中心", "主实体", "准星心"}[state.pivot],
                     "点击轮换公转/螺旋中心（组中心 / 主实体 / 准星方块中心）", b -> {
                 state.pivot = (state.pivot + 1) % 3;
                 if (state.pivot == 2) {
@@ -2702,27 +2650,102 @@ public class WorldSculptScreen extends Screen {
                 state.displayOrbitRotate = true;
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 132, gy, 36, 15, "交互", "门/活板门/栅栏门/拉杆/红石灯/营火：退出编辑后可右键互动开关", b -> sendDispSimple("use_toggle"));
-            addTipBtn(lx + 170, gy, 34, 15, "§e常亮", "一键切换满亮度（15/15），彻底消除嵌入墙体时的发黑问题", b -> sendDispSimple("toggle_bright"));
-            addTipBtn(lx + 206, gy, 34, 15, "去影", "一键切换是否关闭展示实体脚底的地面圆形黑影", b -> sendDispSimple("toggle_shadow"));
+            float scStep = state.displayScaleStep;
+            String scStr = formatStep(scStep);
+            addTipBtn(c4_3, r2, 59, 15, "§b缩:" + scStr,
+                    "点击轮换缩放步长（0.05 / 0.1 / 0.2 / 0.5 / 1.0），与游戏内 Alt + 滚轮实时同步！", b -> {
+                if (state.displayScaleStep < 0.08f) state.displayScaleStep = 0.1f;
+                else if (state.displayScaleStep < 0.15f) state.displayScaleStep = 0.2f;
+                else if (state.displayScaleStep < 0.35f) state.displayScaleStep = 0.5f;
+                else if (state.displayScaleStep < 0.75f) state.displayScaleStep = 1.0f;
+                else state.displayScaleStep = 0.05f;
+                rebuildWidgetsForTab();
+            });
 
-            // Row 7 (dy + 102): Multi-Select Align X/Y/Z + Distribute + Save/Apply Transform
-            int ay = dy + 102;
-            addTipBtn(lx, ay, 32, 15, "齐X", "将所有选中展示实体的 X 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(0));
-            addTipBtn(lx + 34, ay, 32, 15, "齐Y", "将所有选中展示实体的 Y 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(1));
-            addTipBtn(lx + 68, ay, 32, 15, "齐Z", "将所有选中展示实体的 Z 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(2));
-            addTipBtn(lx + 102, ay, 36, 15, "§b等距", "选中 3 个及以上展示实体时，在首尾之间沿主轴均匀等距排开！", b -> sendDispSimple("distribute"));
-            addTipBtn(lx + 140, ay, 49, 15, "§b存变换", "记录首个选中展示实体的缩放比例与三维旋转角度", b -> {
+            // Row 3 (dy + 34, 6-col): Batch XYZ Move
+            int r3 = dy + 34;
+            addTipBtn(c6_0, r3, 39, 15, "X-", "沿 X- 方向移动一个步长（游戏内 Shift+滚轮按视线移动）", b -> sendDispMove(-state.displayMoveStep, 0, 0));
+            addTipBtn(c6_1, r3, 38, 15, "X+", "沿 X+ 方向移动一个步长", b -> sendDispMove(state.displayMoveStep, 0, 0));
+            addTipBtn(c6_2, r3, 38, 15, "Y-", "沿 Y- 方向移动一个步长", b -> sendDispMove(0, -state.displayMoveStep, 0));
+            addTipBtn(c6_3, r3, 38, 15, "Y+", "沿 Y+ 方向移动一个步长", b -> sendDispMove(0, state.displayMoveStep, 0));
+            addTipBtn(c6_4, r3, 38, 15, "Z-", "沿 Z- 方向移动一个步长", b -> sendDispMove(0, 0, -state.displayMoveStep));
+            addTipBtn(c6_5, r3, 39, 15, "Z+", "沿 Z+ 方向移动一个步长", b -> sendDispMove(0, 0, state.displayMoveStep));
+
+            // Row 4 (dy + 51, 4-col): Batch Scale
+            int r4 = dy + 51;
+            addTipBtn(c4_0, r4, 59, 15, "缩-" + scStr, "三轴等比缩小 " + scStr + "（游戏内可直接 Alt + 滚轮缩放）", b -> sendDispScale(-scStep, -scStep, -scStep));
+            addTipBtn(c4_1, r4, 58, 15, "放+" + scStr, "三轴等比放大 " + scStr + "（游戏内可直接 Alt + 滚轮缩放）", b -> sendDispScale(scStep, scStep, scStep));
+            addTipBtn(c4_2, r4, 58, 15, "拉高Y+", "仅增加竖向 Y 缩放 +" + scStr, b -> sendDispScale(0f, scStep, 0f));
+            addTipBtn(c4_3, r4, 59, 15, "压扁Y-", "仅减少竖向 Y 缩放 -" + scStr, b -> sendDispScale(0f, -scStep, 0f));
+
+            // Row 5 (dy + 68, 6-col): Batch Rotation & Mirror
+            int r5 = dy + 68;
+            addTipBtn(c6_0, r5, 39, 15, "角:" + (int) state.displayRotStep + "°",
+                    "点击轮换旋转角度步长（15° / 45° / 90°）", b -> {
+                state.displayRotStep = (state.displayRotStep == 15f) ? 45f : (state.displayRotStep == 45f ? 90f : 15f);
+                rebuildWidgetsForTab();
+            });
+            int[] rotXs = {c6_1, c6_2, c6_3};
+            for (int i = 0; i < 3; i++) {
+                int axis = i;
+                addTipBtn(rotXs[i], r5, 38, 15, "转" + "XYZ".charAt(i),
+                        "点击按设定角度旋转，按住 Shift 反向旋转", b -> {
+                    float a = Screen.hasShiftDown() ? -state.displayRotStep : state.displayRotStep;
+                    sendDispRot(axis == 0 ? a : 0, axis == 1 ? a : 0, axis == 2 ? a : 0);
+                });
+            }
+            addTipBtn(c6_4, r5, 38, 15, "镜X", "沿 X 轴镜像选中实体（快捷键 Shift+左）", b -> sendDispSimple("mirror_x"));
+            addTipBtn(c6_5, r5, 39, 15, "镜Z", "沿 Z 轴镜像选中实体（快捷键 Shift+右）", b -> sendDispSimple("mirror_z"));
+
+            // Row 6 (dy + 85, 4-col): Snap / Reset / Cut-Move / Batch Delete
+            int r6 = dy + 85;
+            addTipBtn(c4_0, r6, 59, 15, "对齐格网", "将每个实体的坐标吸附到最近的 1/4 格，保留旋转与缩放，可撤销", b -> sendDispSimple("snap"));
+            addTipBtn(c4_1, r6, 58, 15, "重置变换", "恢复默认大小与旋转，保留实体位置", b -> sendDispSimple("reset_transform"));
+            addTipBtn(c4_2, r6, 58, 15, "§e剪切移动", "进入移动预览：右键落位后自动关闭框（复制模式 Shift+右键连贴）", b -> {
+                if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体再剪切移动", true); return; }
+                CompoundTag t = new CompoundTag();
+                t.putString("op", "cut");
+                t.putIntArray("entityIds", state.getSelectedDisplayIdArray());
+                SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.DISPLAY_ENTITY_OP, t));
+                onClose();
+            });
+            addTipBtn(c4_3, r6, 59, 15, "§c批量删除", "删除全部已选中的展示实体与碰撞箱（支持一键撤销）", b -> {
+                if (!state.hasSelectedDisplays()) { state.showToast("请先选中展示实体", true); return; }
+                sendDispSimple("delete");
+                state.clearSelectedDisplays();
+                rebuildWidgetsForTab();
+            });
+
+            // Row 7 (dy + 102, 6-col): Group / Ungroup / Duplicate / Interactive / Bright / No-Shadow
+            int r7 = dy + 102;
+            addTipBtn(c6_0, r7, 39, 15, "编组", "以后点击任意成员即可一键选中整组", b -> sendDispSimple("group"));
+            addTipBtn(c6_1, r7, 38, 15, "解组", "解除所选组的联动关系", b -> sendDispSimple("ungroup"));
+            addTipBtn(c6_2, r7, 38, 15, "复制", "在 +1X 方向复制一份并自动选中", b -> sendDispSimple("duplicate"));
+            addTipBtn(c6_3, r7, 38, 15, "交互", "门/活板门/栅栏门/拉杆/红石灯/营火：退出编辑后可右键互动开关", b -> sendDispSimple("use_toggle"));
+            addTipBtn(c6_4, r7, 38, 15, "§e常亮", "一键切换满亮度（15/15），彻底消除嵌入墙体时的发黑问题", b -> sendDispSimple("toggle_bright"));
+            addTipBtn(c6_5, r7, 39, 15, "去影", "一键切换是否关闭展示实体脚底的地面圆形黑影", b -> sendDispSimple("toggle_shadow"));
+
+            // Row 8 (dy + 119, 6-col): Align X/Y/Z / Distribute / Save Transform / Apply Transform
+            int r8 = dy + 119;
+            addTipBtn(c6_0, r8, 39, 15, "齐X", "将所有选中展示实体的 X 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(0));
+            addTipBtn(c6_1, r8, 38, 15, "齐Y", "将所有选中展示实体的 Y 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(1));
+            addTipBtn(c6_2, r8, 38, 15, "齐Z", "将所有选中展示实体的 Z 坐标对齐到首个主实体（可撤销）", b -> sendDispAlign(2));
+            addTipBtn(c6_3, r8, 38, 15, "§b等距", "选中 3 个及以上展示实体时，在首尾之间沿主轴均匀等距排开！", b -> sendDispSimple("distribute"));
+            addTipBtn(c6_4, r8, 38, 15, "§b存变换", "记录首个选中展示实体的缩放比例与三维旋转角度", b -> {
                 copyPrimaryDisplayTransform(state);
                 rebuildWidgetsForTab();
             });
-            addTipBtn(lx + 191, ay, 49, 15, state.hasCopiedDisplayTransform ? "§a套变换" : "§7套变换",
+            addTipBtn(c6_5, r8, 39, 15, state.hasCopiedDisplayTransform ? "§a套变换" : "§7套变换",
                     "将已保存的缩放与旋转一键套用到所有当前选中的展示实体（保留坐标）", b -> {
                 applyCopiedDisplayTransform(state);
             });
 
-            // Rows 8-10 (dy + 119 .. dy + 168): Compact Manual Collision Box Editor (Zero overlap with bottom readout!)
-            buildBoxEditor(lx, dy + 119, state);
+            // Row 9 (dy + 138, full-width 240px): Collapsible Manual Collision Box trigger
+            addTipBtn(lx, dy + 138, 240, 15, "§7▸ 手动碰撞箱设置（点击展开）",
+                    "展开自定义局部 1/16 格碰撞箱微调面板", b -> {
+                state.displayManualBoxExpanded = true;
+                rebuildWidgetsForTab();
+            });
         } else {
             // Palette Library
             EditBox palBox = new EditBox(font, lx, ly + 25, 154, 16, Component.literal("色板名"));
@@ -3500,8 +3523,12 @@ public class WorldSculptScreen extends Screen {
         if (font.width(headerLabel) <= room)
             gg.drawCenteredString(font,headerLabel,left+68+room/2,y0+7,0xFFB6D5E8);
 
-        // Vertical column dividers
+        // Vertical column dividers + subtle horizontal left-rail group dividers
         gg.fill(left + RAIL_W + 2, top + 24, left + RAIL_W + 3, top + PANEL_H - 4, 0x555AE2FF);
+        if (!cfg.leftRailCollapsed) {
+            gg.fill(left + 6, top + 90, left + RAIL_W - 2, top + 91, 0x445AE2FF);
+            gg.fill(left + 6, top + 205, left + RAIL_W - 2, top + 206, 0x445AE2FF);
+        }
         if (!hidePicker) gg.fill(rightX - 5, top + 24, rightX - 4, top + PANEL_H - 4, 0x555AE2FF);
 
         // Level-1 category tab strip + glowing cyan divider
@@ -3629,7 +3656,7 @@ public class WorldSculptScreen extends Screen {
                 gg.drawString(font, "§7暂无 .wsent 模板（选中实体后输入名称点「保存选中」）", centerX + 4, top + 168, 0xFF8899AA, false);
             }
         } else if (activeTab == 6 && state.lastBuildSubTab == 1 && state.displaySubMode == 2) {
-            gg.fill(centerX + 3, top + PANEL_H - 28, centerX + CENTER_W - 3, top + PANEL_H - 27, applyUiAlpha(0x3B5572, Math.max(0.35f, cfg.uiAlpha)));
+            gg.fill(centerX + 3, top + PANEL_H - 30, centerX + CENTER_W - 3, top + PANEL_H - 29, applyUiAlpha(0x3B5572, Math.max(0.35f, cfg.uiAlpha)));
             String summary = formatPrimaryTransformSummary(state);
             net.minecraft.world.entity.Display prim = findPrimarySelectedDisplay(state);
             String line2 = prim != null
@@ -3637,10 +3664,10 @@ public class WorldSculptScreen extends Screen {
                             prim.getX(), prim.getY(), prim.getZ(),
                             state.hasCopiedDisplayTransform ? "§a| 已存变换" : "§7| Shift+滚轮微调")
                     : (state.hasCopiedDisplayTransform ? "§a已存变换 — 选中实体后点「套变换」" : "§7Shift+滚轮按视线微调 · Alt+滚轮缩放");
-            gg.drawString(font, font.plainSubstrByWidth(summary, CENTER_W - 6), centerX + 3, top + PANEL_H - 25, 0xFFE0EEFF, false);
-            gg.drawString(font, font.plainSubstrByWidth(line2, CENTER_W - 6), centerX + 3, top + PANEL_H - 15, 0xFF8EA4C0, false);
+            gg.drawString(font, font.plainSubstrByWidth(summary, CENTER_W - 6), centerX + 3, top + PANEL_H - 27, 0xFFE0EEFF, false);
+            gg.drawString(font, font.plainSubstrByWidth(line2, CENTER_W - 6), centerX + 3, top + PANEL_H - 17, 0xFF8EA4C0, false);
         } else if (activeTab == 6 && state.lastBuildSubTab == 1 && state.displaySubMode == 3) {
-            gg.fill(centerX + 3, top + PANEL_H - 28, centerX + CENTER_W - 3, top + PANEL_H - 27, applyUiAlpha(0x3B5572, Math.max(0.35f, cfg.uiAlpha)));
+            gg.fill(centerX + 3, top + PANEL_H - 30, centerX + CENTER_W - 3, top + PANEL_H - 29, applyUiAlpha(0x3B5572, Math.max(0.35f, cfg.uiAlpha)));
             int selCnt = state.selectedDisplayIds.size();
             String s1 = selCnt > 0
                     ? "§a母体: 已选 " + selCnt + " 个实体 §7→ 生成 " + (selCnt * com.worldsculpt.common.QuickBuildUtil.spiralCopies(selCnt, state.displaySpiralCount)) + " 个并自动编组"
@@ -3648,8 +3675,8 @@ public class WorldSculptScreen extends Screen {
             String s2 = (selCnt == 1 && state.pivot != 2 && Math.abs(state.displaySpiralRadiusOffset) < 0.05f)
                     ? "§e提示: 单实体想展开半径请调大「径偏」或切换「中心:准星心」"
                     : "§7开启 3D 预览可关闭面板环视效果 · 整组生成后支持同步微调与撤销";
-            gg.drawString(font, font.plainSubstrByWidth(s1, CENTER_W - 6), centerX + 3, top + PANEL_H - 25, 0xFFE0EEFF, false);
-            gg.drawString(font, font.plainSubstrByWidth(s2, CENTER_W - 6), centerX + 3, top + PANEL_H - 15, 0xFF8EA4C0, false);
+            gg.drawString(font, font.plainSubstrByWidth(s1, CENTER_W - 6), centerX + 3, top + PANEL_H - 27, 0xFFE0EEFF, false);
+            gg.drawString(font, font.plainSubstrByWidth(s2, CENTER_W - 6), centerX + 3, top + PANEL_H - 17, 0xFF8EA4C0, false);
         }
 
         MatTileHover hoveredMatTile = null;
