@@ -121,6 +121,7 @@ public final class S2CProjectionSyncPacket {
             SculptNetwork.sendToPlayer(player, new S2CProjectionSyncPacket(transferId, c, totalChunks, slice));
         }
         var session=com.worldsculpt.server.ServerSculptEngine.getSession(player);
+        session.projectionName = name;
         session.projectionId=transferId;
         session.projectionSource=cb;
         return payload.length;

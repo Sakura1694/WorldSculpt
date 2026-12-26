@@ -244,6 +244,8 @@ public final class ClientProjection {
         pendingSharedApply = sharedIncoming;
         CompoundTag t = new CompoundTag();
         t.putString("name", sharedIncoming.fileName);
+        t.putBoolean("shared", true);
+        t.putString("sender", sharedIncoming.senderName);
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.REQUEST_PROJECTION, t));
         ClientState.get().showToast("正在加载队友共享的投影「" + sharedIncoming.fileName + "」...", false);
     }

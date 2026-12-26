@@ -1085,7 +1085,7 @@ public final class WorldPreviewRenderer {
             }
         }
         brushPreviewCells = cells;
-        brushPreviewOverflow = overflow;
+        brushPreviewOverflow = overflow || cells.size() >= maxCells;
     }
 
     private static boolean isClientDrainable(BlockState st, boolean clearPlants, boolean clearWaterlogged) {
@@ -1595,6 +1595,12 @@ public final class WorldPreviewRenderer {
         // 2. Line / Plane / Builder's Wand Quick-Build Live Preview
         if (hit == null) return;
         BlockState previewState = resolveQuickBuildPreviewState(mc, state, hit);
+        if (survivalQuick) {
+            if (!(mc.player.getMainHandItem().getItem() instanceof BlockItem item)) return;
+            if (previewState == null || !previewState.is(item.getBlock())) previewState = item.getBlock().defaultBlockState();
+            previewState = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(previewState);
+            if (!com.worldsculpt.common.QuickBuildUtil.supportedSurvivalState(previewState)) return;
+        }
         List<BlockPos> rawTargets;
         if (state.quickBuildMode == ClientState.QUICK_EXTEND_WAND) {
             rawTargets = com.worldsculpt.common.QuickBuildUtil.computeExtendWand(
@@ -1721,8 +1727,7 @@ public final class WorldPreviewRenderer {
         Vec3 a1 = pivot.add(axDir.scale(axisSpan));
         xrayLines.add(new XrayLine(a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, 1.0f, 0.85f, 0.22f, 0.90f));
 
-        int count = Math.max(2, Math.min(64, state.displaySpiralCount));
-        if ((long) sources.size() * count > 256) count = Math.max(2, 256 / Math.max(1, sources.size()));
+        int count = com.worldsculpt.common.QuickBuildUtil.spiralCopies(sources.size(), state.displaySpiralCount);
 
         Display primary = sources.get(0);
         Vec3 prevTrace = null;

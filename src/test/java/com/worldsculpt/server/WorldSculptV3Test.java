@@ -375,6 +375,11 @@ public final class WorldSculptV3Test {
                 && linePts.get(linePts.size() - 1).equals(new BlockPos(4, 2, 0)), "quick line 3D: " + linePts.size());
         var planePts = com.worldsculpt.common.QuickBuildUtil.computePlane(new BlockPos(1, 5, 1), new BlockPos(4, 5, 3), 256);
         check(planePts.size() == 12 && planePts.stream().allMatch(p -> p.getY() == 5), "quick plane 4x3: " + planePts.size());
+        var snapped = com.worldsculpt.common.QuickBuildUtil.computePlane(BlockPos.ZERO, new BlockPos(2,2,2), 256);
+        check(snapped.size()==9 && snapped.stream().allMatch(pos -> pos.getY()==0), "flat plane at first corner");
+        check(com.worldsculpt.common.QuickBuildUtil.spiralCopies(129, 2) == 0
+                && com.worldsculpt.common.QuickBuildUtil.spiralCopies(128, 64) == 2
+                && com.worldsculpt.common.QuickBuildUtil.spiralCopies(100, 3) == 2, "spiral count cap");
         var spiralRes = com.worldsculpt.common.QuickBuildUtil.computeDisplaySpiralStep(
                 new net.minecraft.world.phys.Vec3(2.0, 0.0, 0.0),
                 new net.minecraft.world.phys.Vec3(0.0, 0.0, 0.0),

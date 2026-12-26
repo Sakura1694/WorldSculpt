@@ -29,7 +29,6 @@ public final class ServerEvents {
     private static final UUID REACH_MODIFIER_UUID = UUID.fromString("9e8c3e12-4a2b-41a9-9f44-82c5319f0042");
 
     private static final Map<UUID, BuilderCapabilities> PLAYER_CAPS = new ConcurrentHashMap<>();
-    private static final Map<UUID, List<String>> PLAYER_HISTORY = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> IN_SYMMETRY_OP = ThreadLocal.withInitial(() -> false);
 
     static boolean allowProjectionPlace(ServerPlayer player,java.util.List<net.minecraftforge.common.util.BlockSnapshot> snapshots) {
@@ -48,20 +47,8 @@ public final class ServerEvents {
         return PLAYER_CAPS.computeIfAbsent(player.getUUID(), id -> new BuilderCapabilities());
     }
 
-    public static void recordHistory(ServerPlayer player, String entry) {
-        List<String> list = PLAYER_HISTORY.computeIfAbsent(player.getUUID(), id -> new ArrayList<>());
-        synchronized (list) {
-            list.add(0, entry);
-            while (list.size() > 24) list.remove(list.size() - 1);
-        }
-    }
-
     public static List<String> getHistory(ServerPlayer player) {
-        List<String> list = PLAYER_HISTORY.get(player.getUUID());
-        if (list == null) return List.of();
-        synchronized (list) {
-            return new ArrayList<>(list);
-        }
+        return SculptHistory.labels(player.getUUID());
     }
 
     public static boolean hasBuilderPermission(ServerPlayer player) {
@@ -252,7 +239,6 @@ public final class ServerEvents {
         if (event.getEntity() instanceof ServerPlayer sp) {
             LargeEditScheduler.cleanupPlayer(sp.getUUID(), sp.getServer());
             PLAYER_CAPS.remove(sp.getUUID());
-            PLAYER_HISTORY.remove(sp.getUUID());
             PENDING_BUCKET_OPS.remove(sp.getUUID());
             ServerSculptEngine.cleanupPlayer(sp.getUUID());
             ServerStandaloneHandler.cleanupPlayer(sp.getUUID());
@@ -486,15 +472,27 @@ public final class ServerEvents {
                 event.setCanceled(true);
                 return;
             }
-            ProjectionLoanStorage.LoanedBlock unpaid = loans.consumeUnpaidOnBreak(level.dimension(), brokenPos);
-            if (unpaid != null) {
+            if (marker != null) {
                 event.setCanceled(true);
-                if (unpaid.partner()!=null) {
-                    var other=brokenPos.equals(unpaid.primary())?unpaid.partner():unpaid.primary();
-                    if (level.getBlockState(other).is(event.getState().getBlock()))
-                        SculptHistory.setBlockRaw(level,other,Blocks.AIR.defaultBlockState(),null,Block.UPDATE_CLIENTS|Block.UPDATE_KNOWN_SHAPE);
+                if (!level.mayInteract(sp, brokenPos)) return;
+                var other = marker.partner() == null ? null :
+                        (brokenPos.equals(marker.primary()) ? marker.partner() : marker.primary());
+                if (event.getState().hasBlockEntity() || level.getBlockEntity(brokenPos) != null
+                        || other != null && level.getBlockState(other).hasBlockEntity()) {
+                    ServerEvents.syncPlayerState(sp, "请先还清该方块的贷款再拆除，以保护容器和方块数据", true);
+                    return;
                 }
-                SculptHistory.setBlockRaw(level, brokenPos, Blocks.AIR.defaultBlockState(), null, Block.UPDATE_ALL);
+                int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+                var previous = other == null ? null : level.getBlockState(other);
+                if (other != null && (!previous.is(event.getState().getBlock())
+                        || !level.setBlock(other, Blocks.AIR.defaultBlockState(), flags))) return;
+                if (!level.setBlock(brokenPos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)
+                        || !level.getBlockState(brokenPos).isAir()) {
+                    if (other != null) level.setBlock(other, previous, flags);
+                    return;
+                }
+                var unpaid = loans.consumeUnpaidOnBreak(level.dimension(), brokenPos);
+                if (unpaid == null) return;
                 if (unpaid.paid()>0) {
                     var refundItem=com.worldsculpt.common.BlockItemResolver.resolveItemFromKey(unpaid.blockId());
                     if (refundItem != net.minecraft.world.item.Items.AIR) {

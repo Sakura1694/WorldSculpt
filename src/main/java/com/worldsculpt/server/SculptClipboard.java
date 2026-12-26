@@ -56,6 +56,8 @@ public final class SculptClipboard {
 
     private final Map<BlockPos, CompoundTag> blockEntities = new HashMap<>();
     private final List<SavedEntity> entities = new ArrayList<>();
+    // Only the local move operation may use these identities. Never serialize into exported files.
+    private final List<java.util.UUID> moveIds = new ArrayList<>();
     private final Map<String, List<Integer>> missingBlockPositions = new LinkedHashMap<>();
     private final Map<String, String> remappedMissingBlocks = new LinkedHashMap<>();
 
@@ -88,6 +90,24 @@ public final class SculptClipboard {
         paletteLookup.put(air, 0);
         // Zero-initialized by JVM => all AIR! Takes only 2 bytes/cell (4.2M cells = ~8.4 MB).
         this.blocksShort = new short[(int) vol];
+    }
+
+    /** Detach the projected blocks only. Do not share inventory NBT or spawnable entities. */
+    SculptClipboard projectionCopy() {
+        var copy = new SculptClipboard(sizeX, sizeY, sizeZ, BlockPos.ZERO, pos1RelX, pos1RelY, pos1RelZ);
+        copy.palette.clear();
+        copy.palette.addAll(palette);
+        copy.paletteLookup.putAll(paletteLookup);
+        if (blocksInt == null) System.arraycopy(blocksShort, 0, copy.blocksShort, 0, blocksShort.length);
+        else {
+            copy.blocksShort = null;
+            copy.blocksInt = blocksInt.clone();
+        }
+        copy.nonAirCount = nonAirCount;
+        missingBlockPositions.forEach((key, positions) ->
+                copy.missingBlockPositions.put(key, new ArrayList<>(positions)));
+        copy.remappedMissingBlocks.putAll(remappedMissingBlocks);
+        return copy;
     }
 
     private int index(int dx, int dy, int dz) {
@@ -182,6 +202,15 @@ public final class SculptClipboard {
         clean.remove("y");
         clean.remove("z");
         blockEntities.put(new BlockPos(dx, dy, dz), clean);
+    }
+
+    boolean matchesBlockEntity(ServerLevel level, BlockPos pos, int x, int y, int z) {
+        CompoundTag live = SculptHistory.captureBlockEntityNbt(level, pos);
+        if (live == null) return false;
+        live.remove("x");
+        live.remove("y");
+        live.remove("z");
+        return live.equals(getBlockEntity(x, y, z));
     }
 
     public Map<BlockPos, CompoundTag> getBlockEntities() {
@@ -373,6 +402,7 @@ public final class SculptClipboard {
                 CompoundTag tag = new CompoundTag();
                 if (e.save(tag)) {
                     tag.remove("UUID");
+                    cb.moveIds.add(e.getUUID());
                     cb.addEntity(new SavedEntity(
                             e.getX() - min.getX(),
                             e.getY() - min.getY(),
@@ -446,6 +476,34 @@ public final class SculptClipboard {
     /**
      * Spawns saved entities at the transformed paste origin and optionally records them for Undo.
      */
+    void moveEntities(ServerLevel level, int ox, int oy, int oz, int steps,
+                      boolean flipX, boolean flipZ, SculptHistory.EditBatch batch) {
+        for (int i = 0; i < moveIds.size(); ++i) {
+            Entity live = level.getEntity(moveIds.get(i));
+            if (live == null || live.isRemoved() || live.isPassenger() || live.isVehicle()
+                    || live instanceof Player) continue;
+            SavedEntity saved = entities.get(i);
+            // A mob that walked away or a picked-up item must never be recreated.
+            if (live.distanceToSqr(sourceMin.getX() + saved.relX(), sourceMin.getY() + saved.relY(),
+                    sourceMin.getZ() + saved.relZ()) > 0.01) continue;
+            CompoundTag before = DisplayCollisionUtil.captureFullNbt(live);
+            if (before.isEmpty()) continue;
+            double x = saved.relX() - .5, z = saved.relZ() - .5;
+            float yaw = live.getYRot() + steps * 90f;
+            for (int step = 0; step < steps; ++step) {
+                double tmp = x;
+                x = -z;
+                z = tmp;
+            }
+            if (flipX) { x = -x; yaw = -yaw; }
+            if (flipZ) { z = -z; yaw = 180f - yaw; }
+            live.moveTo(ox + x + .5, oy + saved.relY(), oz + z + .5, yaw, live.getXRot());
+            if (live instanceof net.minecraft.world.entity.Display display) DisplayCollisionUtil.refresh(display);
+            batch.addEntityChange(new SculptHistory.EntityChange(live.getUUID(), before,
+                    DisplayCollisionUtil.captureFullNbt(live)));
+        }
+    }
+
     public int pasteEntities(ServerLevel level, int originX, int originY, int originZ,
                              int steps, boolean flipX, boolean flipZ,
                              @Nullable List<SculptHistory.EntityChange> outUndo) {

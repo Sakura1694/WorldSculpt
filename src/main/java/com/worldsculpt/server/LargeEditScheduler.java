@@ -71,6 +71,9 @@ public final class LargeEditScheduler {
                 }
             } catch (Throwable ex) {
                 it.remove();
+                if (entry.getValue() instanceof PasteTask || entry.getValue() instanceof UndoRedoTask) {
+                    entry.getValue().onAbort(server);
+                }
                 ServerPlayer sp = server.getPlayerList().getPlayer(entry.getKey());
                 if (sp != null) {
                     ServerEvents.syncPlayerState(sp, "分帧任务异常中断: " + ex.getMessage(), true);
@@ -86,7 +89,7 @@ public final class LargeEditScheduler {
             final java.util.ArrayDeque<BlockPos> queue = new java.util.ArrayDeque<>(List.of(start));
             final java.util.Set<BlockPos> seen = new java.util.HashSet<>(List.of(start));
             public int percent() { return Math.min(99, seen.size()*100/((2*radius+1)*(2*radius+1)*depth)); }
-            public void onAbort(MinecraftServer server) { batch.commit(player,"灌填（中断）"); }
+            public void onAbort(MinecraftServer server) { batch.rollback(); }
             public boolean step(MinecraftServer server) {
                 if (player.serverLevel()!=level || !ServerEvents.hasBuilderPermission(player)) {
                     onAbort(server); return true;
@@ -146,7 +149,6 @@ public final class LargeEditScheduler {
         private final SculptHistory.EditBatch batch;
 
         // Phase 0: optional Cut-Move source clear
-        @Nullable private final List<BlockPos> cutClearPositions;
         private int cutCursor = 0;
 
         // Phase 1: clipboard (dy, dz, dx) scan
@@ -175,15 +177,23 @@ public final class LargeEditScheduler {
             this.originY = targetPos.getY() - tAnchor.getY();
             this.originZ = targetPos.getZ() - tAnchor.getZ();
             this.batch = new SculptHistory.EditBatch(level, true);
-
-            if (cutMove && cutSource != null && cutSource.isDefined()) {
-                List<BlockPos> clearList = new ArrayList<>();
-                cutSource.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> clearList.add(bp.immutable()));
-                this.cutClearPositions = clearList;
-            } else {
-                this.cutClearPositions = null;
+            long estimate = (ignoreAir ? cb.getNonAirCount() : cb.getVolume())
+                    + (cutMove ? cb.getNonAirCount() : 0L);
+            if (estimate > SculptHistory.MAX_CHANGED_BLOCKS)
+                throw new IllegalArgumentException("改动超出撤销容量，请分区粘贴");
+            if (cutMove) {
+                if (cutSource == null || !cutSource.isDefined())
+                    throw new IllegalArgumentException("剪切源失效，请重新选择");
+                BlockPos min = TransformUtil.computeMinTransformedCorner(cb.sizeX, cb.sizeY, cb.sizeZ, steps, flipX, flipZ)
+                        .offset(originX, originY, originZ);
+                BlockPos size = TransformUtil.computeTransformedSize(cb.sizeX, cb.sizeY, cb.sizeZ, steps);
+                BlockPos max = min.offset(size.getX()-1, size.getY()-1, size.getZ()-1);
+                if (!level.isInWorldBounds(min) || !level.isInWorldBounds(max)
+                        || !level.getWorldBorder().isWithinBounds(min) || !level.getWorldBorder().isWithinBounds(max))
+                    throw new IllegalArgumentException("移动目标越界，未修改世界");
             }
-            this.totalCells = Math.max(1L, cb.getVolume() + (cutClearPositions != null ? cutClearPositions.size() : 0L));
+
+            this.totalCells = Math.max(1L, cb.getVolume() * (cutMove ? 2L : 1L));
         }
 
         @Override
@@ -199,10 +209,25 @@ public final class LargeEditScheduler {
             int inspections = 0;
 
             // Phase 0: Clear cut source if Cut-Move
-            if (cutClearPositions != null && cutCursor < cutClearPositions.size()) {
+            if (cutMove) {
                 BlockState air = Blocks.AIR.defaultBlockState();
-                while (cutCursor < cutClearPositions.size()) {
-                    batch.setBlock(cutClearPositions.get(cutCursor++), air);
+                // Walk the captured palette incrementally instead of allocating millions of positions.
+                while (cutCursor < cb.getVolume()) {
+                    if (cutCursor > 0 && (cutCursor & 4095) == 0 && System.nanoTime() - startNs >= MAX_NANOS_PER_TICK) {
+                        notifyProgress(server, "正在检查原位置");
+                        return false;
+                    }
+                    int index = cutCursor++;
+                    int x = index % cb.sizeX, z = index / cb.sizeX % cb.sizeZ, y = index / cb.sizeX / cb.sizeZ;
+                    if (cb.isAirAt(x, y, z)) continue;
+                    BlockPos src = cb.sourceMin.offset(x, y, z);
+                    BlockState expected = cb.getBlock(x,y,z);
+                    if (!level.getBlockState(src).equals(expected) || (expected.hasBlockEntity()
+                            && !cb.matchesBlockEntity(level, src, x, y, z))) {
+                        throw new IllegalStateException("原位置已变化，已取消移动并回退");
+                    }
+                    if (!batch.setBlock(src, air) || !level.getBlockState(src).isAir())
+                        throw new IllegalStateException("原位置无法清除，已取消移动");
                     writes++;
                     if (writes >= MAX_OPS_PER_TICK || (writes & 1023) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK) {
                         notifyProgress(server, "正在分帧清除原位置");
@@ -229,9 +254,12 @@ public final class LargeEditScheduler {
                                 BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
                                 if (transformedState != null) {
                                     CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
-                                    if (batch.setBlock(worldPos, transformedState, beNbt)) {
-                                        writes++;
-                                    }
+                                    if (cutMove && level.getBlockState(worldPos).hasBlockEntity())
+                                        throw new IllegalStateException("目标含容器或方块实体，已取消移动");
+                                    if (batch.setBlock(worldPos, transformedState, beNbt)) writes++;
+                                    if (cutMove && (batch.hasHitLimit() || !level.getBlockState(worldPos).equals(transformedState)
+                                            || beNbt != null && !cb.matchesBlockEntity(level, worldPos, dx, dy, dz)))
+                                        throw new IllegalStateException("目标写入失败，已取消移动");
                                 }
                             }
                         }
@@ -251,12 +279,13 @@ public final class LargeEditScheduler {
 
             // Phase 2: Spawn saved entities & commit atomic Gzip Undo record
             List<SculptHistory.EntityChange> spawned = new ArrayList<>();
-            cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            if (cutMove) cb.moveEntities(level, originX, originY, originZ, steps, flipX, flipZ, batch);
+            else cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
             }
 
-            finishAndCommit(server, false);
+            finishAndCommit(server);
             return true;
         }
 
@@ -270,25 +299,29 @@ public final class LargeEditScheduler {
             }
         }
 
-        private void finishAndCommit(MinecraftServer server, boolean aborted) {
+        private void finishAndCommit(MinecraftServer server) {
             if (committed) return;
-            committed = true;
             ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
-            String verb = cutMove ? "移动建筑到 " : "粘贴蓝图到 ";
-            String histLabel = verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")"
-                    + (aborted ? " [中断]" : "");
-            if (sp != null) {
-                int placed = batch.commit(sp, histLabel);
-                String lim = batch.hasHitLimit() ? "（已达 2000 万单次上限）" : "";
-                sp.displayClientMessage(Component.literal("§a[塑界工坊] " + verb + "完成！共 " + placed + " 格（可一键完整撤销）"), true);
-                ServerEvents.syncPlayerState(sp, "已" + verb + "(" + targetPos.getX() + ", " + targetPos.getY()
-                        + ", " + targetPos.getZ() + ")，共 " + placed + " 格" + lim + "（支持完整撤销）", false);
+            if (sp == null) {
+                onAbort(server);
+                return;
             }
+            String verb = cutMove ? "移动建筑到 " : "粘贴蓝图到 ";
+            String histLabel = verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")";
+            int placed = batch.commit(sp, histLabel);
+            committed = true;
+            String lim = batch.hasHitLimit() ? "（已达 2000 万单次上限）" : "";
+            sp.displayClientMessage(Component.literal("§a[塑界工坊] " + verb + "完成！共 " + placed + " 格（可一键完整撤销）"), true);
+            ServerEvents.syncPlayerState(sp, "已" + verb + "(" + targetPos.getX() + ", " + targetPos.getY()
+                    + ", " + targetPos.getZ() + ")，共 " + placed + " 格" + lim + "（支持完整撤销）", false);
         }
 
         @Override
         public void onAbort(MinecraftServer server) {
-            finishAndCommit(server, true);
+            if (!committed) {
+                committed = true;
+                batch.rollback();
+            }
         }
     }
 
@@ -358,7 +391,13 @@ public final class LargeEditScheduler {
 
         @Override
         public void onAbort(MinecraftServer server) {
-            // Finish remaining auxiliary changes if aborted on disconnect
+            // Restore the processed prefix to the state before the interrupted replay.
+            for (int n = processed - 1; n >= 0; --n) {
+                int i = isRedo ? n : unpacked.count - 1 - n;
+                SculptHistory.setBlockStateFast(level, BlockPos.of(unpacked.posLongs[i]),
+                        unpacked.palette[isRedo ? unpacked.oldIdx[i] : unpacked.newIdx[i]], flags);
+            }
+            if (processed > 0) SculptHistory.restoreInterruptedBlockEntities(level, record, isRedo, unpacked, processed);
         }
     }
 }

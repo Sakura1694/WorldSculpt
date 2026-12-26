@@ -242,12 +242,33 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
         if (!free(target.first) || target.second!=null && !free(target.second)) return false;
         if (level.captureBlockSnapshots || !target.first.state.canSurvive(level,target.first.pos)) return false;
         var cells=target.second==null?List.of(target.first):List.of(target.first,target.second);
+        return placeChecked(player, level, cells);
+    }
+
+    // Use the same Forge snapshots, placement veto and rollback for all survival edits.
+    static boolean placeSingle(ServerPlayer player, ServerLevel level, BlockPos pos,
+                               BlockState state, BlockState replaceExpected) {
+        if (level.captureBlockSnapshots || !level.isInWorldBounds(pos) || !level.isLoaded(pos)
+                || !level.getWorldBorder().isWithinBounds(pos) || !level.mayInteract(player, pos)
+                || ProjectionLoanStorage.get(level.getServer()).outstanding(level.dimension(), pos)) return false;
+        BlockState current = level.getBlockState(pos);
+        if (replaceExpected == null ? (!current.isAir() && !current.canBeReplaced())
+                : !current.equals(replaceExpected)) return false;
+        if (current.hasBlockEntity() || !state.canSurvive(level, pos)
+                || !level.isUnobstructed(state, pos, CollisionContext.of(player))) return false;
+        return placeChecked(player, level, List.of(new Cell(pos, state)));
+    }
+
+    private static boolean placeChecked(ServerPlayer player, ServerLevel level, List<Cell> cells) {
         int start=level.capturedBlockSnapshots.size();
         List<BlockSnapshot> snapshots;
         boolean written=true;
         level.captureBlockSnapshots=true;
         try {
             for (var c:cells) if (!level.setBlock(c.pos,c.state,Block.UPDATE_ALL)) { written=false; break; }
+        } catch (RuntimeException failure) {
+            written = false;
+            com.worldsculpt.WorldSculptMod.LOGGER.warn("Placement failed, restoring snapshots", failure);
         } finally {
             level.captureBlockSnapshots=false;
             var captured=level.capturedBlockSnapshots.subList(start,level.capturedBlockSnapshots.size());

@@ -2290,7 +2290,7 @@ public final class ClientInit {
                 case BLUEPRINT -> "右确认/左锁" + (rotK.isEmpty() ? "" : " | " + rotK + "转")
                         + (mirrorStr.isEmpty() ? "" : " | " + mirrorStr) + " | Shift+轮移动";
                 case BRUSH -> s.waterToolActive
-                        ? "左键确认注水/抽水(看预览防漏水) | 右键撤销 | Shift+滚轮调半径"
+                        ? "左键确认注水/抽水（预览最多1200格，实际最多25000格） | 右键撤销 | Shift+滚轮调半径"
                         : "左键涂刷(可长按) | 右键撤销 | Shift+滚轮调半径";
                 case LIVE_PREVIEW -> {
                     if (s.liveSubMode == ClientState.LiveSubMode.GEOMETRY

@@ -81,8 +81,18 @@ public final class ServerSculptEngine {
         @Nullable public SculptClipboard clipboard = null;
         public String clipboardName = "剪贴板";
         public int projectionId=-1;
+        public String projectionName = "";
+        private UUID sharedBy;
+        private int shareId;
+        private long sharedUntil;
+        private void invite(ServerPlayer owner, int id) {
+            sharedBy = owner.getUUID();
+            shareId = id;
+            sharedUntil = owner.serverLevel().getGameTime() + 20 * 300;
+        }
         @Nullable public SculptClipboard projectionSource;
         @Nullable public SculptRegion pendingMoveSource = null;
+        @Nullable public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> moveDimension;
     }
 
     private static final Map<UUID, PlayerSession> SESSIONS = new ConcurrentHashMap<>();
@@ -833,6 +843,8 @@ public final class ServerSculptEngine {
         SculptClipboard clipboard = SculptClipboard.captureFromRegion(level, region, true, player.blockPosition());
         session.clipboard = clipboard;
         session.pendingMoveSource = isMoveMode ? region.copy() : null;
+        session.moveDimension = isMoveMode ? level.dimension() : null;
+        session.clipboardName = "剪贴板";
 
         int kind = isMoveMode ? S2CPreviewDataPacket.KIND_CLIPBOARD_MOVE : S2CPreviewDataPacket.KIND_CLIPBOARD_PASTE;
         S2CPreviewDataPacket preview = clipboard.buildPreviewPacket(kind);
@@ -872,29 +884,31 @@ public final class ServerSculptEngine {
         }
 
         long estBlocks = ignoreAir ? cb.getNonAirCount() : cb.getVolume();
-        if (cutMove && session.pendingMoveSource != null) {
-            estBlocks += session.pendingMoveSource.getVolume();
+        if (cutMove) {
+            if (session.pendingMoveSource == null || session.moveDimension == null
+                    || !session.moveDimension.equals(level.dimension())) {
+                syncState(player, "剪切移动只能在原维度完成，请重新选择，未修改世界", true);
+                return;
+            }
+            estBlocks += cb.getNonAirCount();
+        }
+        if (estBlocks > SculptHistory.MAX_CHANGED_BLOCKS) {
+            syncState(player, "预计改动超过单次撤销上限，请分区操作，未修改世界", true);
+            return;
         }
 
         // Automatically use tick-sliced placement for massive builds (> 100k blocks) to prevent lag/disconnects!
-        if (estBlocks > SculptHistory.TICK_SLICE_THRESHOLD || cb.getVolume() > 500_000L) {
+        if (cutMove || estBlocks > SculptHistory.TICK_SLICE_THRESHOLD || cb.getVolume() > 500_000L) {
             SculptRegion cutSrc = cutMove ? session.pendingMoveSource : null;
-            if (cutMove) session.pendingMoveSource = null;
             LargeEditScheduler.enqueuePaste(player, level, cb, targetPos, rotYSteps, flipX, flipZ,
                     ignoreAir, cutMove, cutSrc, new BlockPos(ax, ay, az));
+            if (cutMove) session.pendingMoveSource = null;
             String verb = cutMove ? "移动建筑" : "粘贴大型蓝图";
             syncState(player, "已启动分帧" + verb + "（约 " + estBlocks + " 格，完成后支持 100% 完整撤销）", false);
             return;
         }
 
         SculptHistory.EditBatch batch = newBatch(player, level);
-        if (cutMove && session.pendingMoveSource != null) {
-            SculptRegion src = session.pendingMoveSource;
-            session.pendingMoveSource = null;
-            BlockState air = Blocks.AIR.defaultBlockState();
-            src.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, bp -> batch.setBlock(bp, air));
-        }
-
         cb.paste(batch, level, targetPos, rotYSteps, flipX, flipZ, ignoreAir, true, new BlockPos(ax, ay, az));
         String verb = cutMove ? "已移动建筑到 " : "已粘贴蓝图到 ";
         int placed = batch.commit(player, verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")");
@@ -918,7 +932,6 @@ public final class ServerSculptEngine {
         }
         File outFile = SchemCodec.resolveSaveFile(clean);
         SchemCodec.writeSchem(cb, outFile);
-        ServerEvents.recordHistory(player, "保存蓝图: " + clean + ".schem");
         syncState(player, "已永久保存蓝图: " + clean + ".schem", false);
     }
 
@@ -943,7 +956,22 @@ public final class ServerSculptEngine {
 
     private static void handleRequestProjection(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
         String fileName = d.getString("name");
-        if (fileName != null && !fileName.isEmpty()) {
+        if (d.getBoolean("shared")) {
+            ServerPlayer owner = session.sharedBy == null ? null : player.server.getPlayerList().getPlayer(session.sharedBy);
+            PlayerSession from = owner == null ? null : getSession(owner);
+            if (from == null || owner.serverLevel() != player.serverLevel()
+                    || player.serverLevel().getGameTime() > session.sharedUntil
+                    || from.projectionId != session.shareId || from.projectionSource == null
+                    || from.projectionSource != from.clipboard || !fileName.equals(from.projectionName)
+                    || !owner.getScoreboardName().equals(d.getString("sender"))) {
+                syncState(player, "共享投影已变更或过期，请队友重新共享", true);
+                return;
+            }
+            session.clipboard = from.projectionSource.projectionCopy();
+            session.clipboardName = fileName;
+            session.pendingMoveSource = null;
+            session.sharedBy = null;
+        } else if (fileName != null && !fileName.isEmpty()) {
             File file = SchemCodec.resolveExistingFile(fileName);
             if (file == null || !file.exists()) {
                 syncState(player, "找不到蓝图文件: " + fileName, true);
@@ -1000,6 +1028,10 @@ public final class ServerSculptEngine {
     private static void handleRemapMissingBlocks(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
         if (session.clipboard == null || !session.clipboard.hasMissingBlocks()) {
             syncState(player, "当前蓝图没有缺失/不支持的方块需要替换", false);
+            return;
+        }
+        if (LargeEditScheduler.hasActiveTask(player.getUUID())) {
+            syncState(player, "等待当前任务完成后再替换方块", true);
             return;
         }
         boolean refreshProj = d.getBoolean("refreshProjection");
@@ -1315,7 +1347,15 @@ public final class ServerSculptEngine {
 
         // Case A: Same block, only facing/state differs -> adjust orientation/state in-place for free!
         if (current.getBlock() == targetState.getBlock()) {
-            if (!level.setBlock(pos, targetState, Block.UPDATE_ALL)) {
+            if (!player.isCreative() && (SurvivalProjectionFill.cost(current) != SurvivalProjectionFill.cost(targetState)
+                    || current.hasBlockEntity() || current.getFluidState().getType() != targetState.getFluidState().getType()
+                    || current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                    || current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART))) {
+                syncState(player, "修正涉及材料、含水、双格或方块数据，请手动调整", true);
+                return;
+            }
+            if (!(player.isCreative() ? level.setBlock(pos, targetState, Block.UPDATE_ALL)
+                    : SurvivalProjectionFill.placeSingle(player, level, pos, targetState, current))) {
                 syncState(player, "方块朝向/状态修改失败（可能受保护区或权限限制）", true);
                 return;
             }
@@ -1407,7 +1447,7 @@ public final class ServerSculptEngine {
             return;
         }
 
-        if (!level.setBlock(pos, placeState, Block.UPDATE_ALL)) {
+        if (!SurvivalProjectionFill.placeSingle(player, level, pos, placeState, null)) {
             if (consumed > 0) refundPlayerItems(player, blockItem, consumed);
             loans.abortIncompleteTransaction(pid, tx.txId());
             syncLoanState(player, loans);
@@ -1579,7 +1619,7 @@ public final class ServerSculptEngine {
                 continue;
             }
             BlockPos bp = validPos.get(i);
-            if (!level.setBlock(bp, validStates.get(i), Block.UPDATE_ALL)) {
+            if (!SurvivalProjectionFill.placeSingle(player, level, bp, validStates.get(i), null)) {
                 failedCount++;
                 continue;
             }
@@ -1662,8 +1702,10 @@ public final class ServerSculptEngine {
 
     private static void handleProjectionShare(ServerPlayer player, ServerLevel level, CompoundTag d) {
         String fileName = d.getString("file");
-        if (fileName.isEmpty()) {
-            syncState(player, "当前没有激活的蓝图投影可共享", true);
+        PlayerSession owner = getSession(player);
+        if (fileName.isEmpty() || !fileName.equals(owner.projectionName)
+                || owner.projectionSource == null || owner.projectionSource != owner.clipboard) {
+            syncState(player, "请先重新激活当前蓝图投影再共享", true);
             return;
         }
         int shareOx = d.contains("ox") ? d.getInt("ox") : d.getInt("originX");
@@ -1682,6 +1724,7 @@ public final class ServerSculptEngine {
             for (ServerPlayer other : level.players()) {
                 if (other == player) continue;
                 if (senderTeam.equals(other.getTeam())) {
+                    getSession(other).invite(player, owner.projectionId);
                     SculptNetwork.sendToPlayer(other, pkt);
                     sent++;
                 }
@@ -1695,6 +1738,7 @@ public final class ServerSculptEngine {
                 if (other == player) continue;
                 if (other.getTeam() != null) continue;
                 if (other.distanceToSqr(player) <= maxDistSq) {
+                    getSession(other).invite(player, owner.projectionId);
                     SculptNetwork.sendToPlayer(other, pkt);
                     sent++;
                 }
@@ -1835,8 +1879,8 @@ public final class ServerSculptEngine {
                 } else if (clearWaterlogged
                         && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
                         && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
-                    batch.setBlock(cur, st.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false));
-                    drained++;
+                    if (batch.drainWaterlogged(cur, st.setValue(
+                            net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false))) drained++;
                 }
 
                 BlockPos[] nexts = {cur.north(), cur.south(), cur.east(), cur.west(), cur.above(), cur.below()};
@@ -1940,8 +1984,13 @@ public final class ServerSculptEngine {
         int done = 0;
         String lastDesc = "";
         for (int i = 0; i < n; i++) {
+            if (LargeEditScheduler.hasActiveTask(player.getUUID())) break;
             String res = SculptHistory.undo(player);
             if (res == null) break;
+            if (LargeEditScheduler.hasActiveTask(player.getUUID())) {
+                syncState(player, "已回退 " + done + " 步，下一步" + res + "。后续步骤请完成后再选", false);
+                return;
+            }
             lastDesc = res;
             done++;
         }
@@ -2516,8 +2565,8 @@ public final class ServerSculptEngine {
         SculptClipboard cb = SculptClipboard.captureFromRegion(level, region, true, player.blockPosition());
         BlockPos oldMin = region.getMin();
         BlockPos oldMax = region.getMax();
-        int cx = (oldMin.getX() + oldMax.getX()) / 2;
-        int cz = (oldMin.getZ() + oldMax.getZ()) / 2;
+        int cx = Math.floorDiv(oldMin.getX() + oldMax.getX(), 2);
+        int cz = Math.floorDiv(oldMin.getZ() + oldMax.getZ(), 2);
 
         // Compute new transformed bounding box centered on (cx, oldMin.y, cz)
         BlockPos tMinRel = TransformUtil.computeMinTransformedCorner(cb.sizeX, cb.sizeY, cb.sizeZ, rotY, flipX, flipZ);
@@ -2528,29 +2577,54 @@ public final class ServerSculptEngine {
 
         SculptHistory.EditBatch batch = newBatch(player, level);
         BlockState air = Blocks.AIR.defaultBlockState();
-        // 1. Clear source region
-        region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, p -> {
-            if (!level.isInWorldBounds(p)) return;
-            if (!level.getBlockState(p).isAir()) {
-                batch.setBlock(p, air);
+        // Validate the entire destination before erasing even one source block.
+        for (int y = 0; y < cb.sizeY; y++) for (int z = 0; z < cb.sizeZ; z++) for (int x = 0; x < cb.sizeX; x++) {
+            if (cb.isAirAt(x, y, z)) continue;
+            if (cb.getBlock(x,y,z).hasBlockEntity() && cb.getBlockEntity(x,y,z) == null) {
+                syncState(player, "无法保存方块实体数据，已取消变换", true);
+                return;
             }
-        });
-        // 2. Place transformed blocks + block entity NBT
+            BlockPos pos = TransformUtil.apply(x, y, z, rotY, flipX, flipZ)
+                    .offset(targetOriginX, targetOriginY, targetOriginZ);
+            if (!level.isInWorldBounds(pos) || !region.contains(pos) && !level.getBlockState(pos).isAir()) {
+                syncState(player, "变换会越界或覆盖选区外方块，已取消：" + pos.toShortString(), true);
+                return;
+            }
+        }
         int placed = 0;
-        for (int dy = 0; dy < cb.sizeY; dy++) {
-            for (int dz = 0; dz < cb.sizeZ; dz++) {
-                for (int dx = 0; dx < cb.sizeX; dx++) {
-                    BlockState st = cb.getBlock(dx, dy, dz);
-                    if (st.isAir()) continue;
-                    BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
-                    BlockPos wp = new BlockPos(targetOriginX + t.getX(), targetOriginY + t.getY(), targetOriginZ + t.getZ());
-                    if (!level.isInWorldBounds(wp)) continue;
-                    BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
-                    CompoundTag be = cb.getBlockEntity(dx, dy, dz);
-                    batch.setBlock(wp, transformed, be);
-                    placed++;
+        try {
+            // 1. Clear source region
+            region.forEachBlock(SculptHistory.MAX_CHANGED_BLOCKS, p -> {
+                if (!level.isInWorldBounds(p)) return;
+                if (!level.getBlockState(p).isAir()) {
+                    if (!batch.setBlock(p, air) || !level.getBlockState(p).isAir())
+                        throw new IllegalStateException("无法清除原位置");
+                }
+            });
+            // 2. Place transformed blocks + block entity NBT
+            for (int dy = 0; dy < cb.sizeY; dy++) {
+                for (int dz = 0; dz < cb.sizeZ; dz++) {
+                    for (int dx = 0; dx < cb.sizeX; dx++) {
+                        BlockState st = cb.getBlock(dx, dy, dz);
+                        if (st.isAir()) continue;
+                        BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
+                        BlockPos wp = new BlockPos(targetOriginX + t.getX(), targetOriginY + t.getY(), targetOriginZ + t.getZ());
+                        if (!level.isInWorldBounds(wp)) continue;
+                        BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
+                        CompoundTag be = cb.getBlockEntity(dx, dy, dz);
+                        batch.setBlock(wp, transformed, be);
+                        if (!level.getBlockState(wp).equals(transformed)
+                                || be != null && !cb.matchesBlockEntity(level, wp, dx, dy, dz))
+                            throw new IllegalStateException("方块或容器数据无法完整写回");
+                        placed++;
+                    }
                 }
             }
+
+        } catch (RuntimeException failure) {
+            batch.rollback();
+            syncState(player, "变换已取消并回退：" + failure.getMessage(), true);
+            return;
         }
 
         String label = switch (mode) {

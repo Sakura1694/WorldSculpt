@@ -379,6 +379,14 @@ public final class SculptHistory {
 
     private SculptHistory() {}
 
+    static List<String> labels(UUID id) {
+        PlayerHistory h = get(id);
+        synchronized (h) {
+            return h.undoStack.stream().limit(24).map(r -> r.label)
+                    .map(label -> label.substring(0, Math.min(128, label.length()))).toList();
+        }
+    }
+
     public static void cleanupPlayer(UUID id) {
         HISTORIES.remove(id);
     }
@@ -484,7 +492,6 @@ public final class SculptHistory {
                 blockChanges != null ? blockChanges : List.of(),
                 List.of(),
                 entityChanges != null ? entityChanges : List.of()));
-        ServerEvents.recordHistory(player, label);
     }
 
     public static String undo(ServerPlayer player) {
@@ -493,13 +500,15 @@ public final class SculptHistory {
         }
         PlayerHistory h = get(player.getUUID());
         EditRecord rec;
+        ServerLevel level;
         synchronized (h) {
             if (h.undoStack.isEmpty()) return null;
-            rec = h.undoStack.pop();
-            h.redoStack.push(rec);
+            rec = h.undoStack.peek();
+            level = player.server.getLevel(rec.dimension);
+            if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            h.redoStack.push(h.undoStack.pop());
+            h.lastBrushKey = "";
         }
-        ServerLevel level = player.server.getLevel(rec.dimension);
-        if (level == null) level = player.serverLevel();
         if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
             LargeEditScheduler.enqueueUndoRedo(player, level, rec, false);
             return "正在分帧撤销：" + rec.label + "（共 " + rec.totalChanges() + " 处，防卡死队列执行中...）";
@@ -514,13 +523,15 @@ public final class SculptHistory {
         }
         PlayerHistory h = get(player.getUUID());
         EditRecord rec;
+        ServerLevel level;
         synchronized (h) {
             if (h.redoStack.isEmpty()) return null;
-            rec = h.redoStack.pop();
-            h.undoStack.push(rec);
+            rec = h.redoStack.peek();
+            level = player.server.getLevel(rec.dimension);
+            if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            h.undoStack.push(h.redoStack.pop());
+            h.lastBrushKey = "";
         }
-        ServerLevel level = player.server.getLevel(rec.dimension);
-        if (level == null) level = player.serverLevel();
         if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
             LargeEditScheduler.enqueueUndoRedo(player, level, rec, true);
             return "正在分帧重做：" + rec.label + "（共 " + rec.totalChanges() + " 处，防卡死队列执行中...）";
@@ -591,7 +602,7 @@ public final class SculptHistory {
     public static void setBlockStateFast(ServerLevel level, BlockPos pos, BlockState state, int flags) {
         if (!level.isInWorldBounds(pos)) return;
         BlockState cur = level.getBlockState(pos);
-        if (cur.hasBlockEntity()) {
+        if (cur.hasBlockEntity() && !cur.is(state.getBlock())) {
             BlockEntity existing = level.getBlockEntity(pos);
             if (existing != null) {
                 Clearable.tryClear(existing);
@@ -599,6 +610,22 @@ public final class SculptHistory {
             }
         }
         level.setBlock(pos, state, flags);
+    }
+
+    static void restoreInterruptedBlockEntities(ServerLevel level, EditRecord rec, boolean redo,
+                                                UnpackedBlocks blocks, int processed) {
+        if (rec.blockLog.beChanges.isEmpty()) return;
+        java.util.Map<Long, CompoundTag> restore = new java.util.HashMap<>();
+        var changes = rec.blockLog.beChanges;
+        for (int i = 0; i < changes.size(); i++) {
+            var c = changes.get(redo ? changes.size() - 1 - i : i);
+            restore.put(c.posLong(), redo ? c.oldBeNbt() : c.newBeNbt());
+        }
+        for (int i = 0; i < processed && !restore.isEmpty(); i++) {
+            long key = blocks.posLongs[redo ? i : blocks.count - 1 - i];
+            CompoundTag nbt = restore.remove(key);
+            if (nbt != null) restoreBlockEntityOnly(level, BlockPos.of(key), nbt);
+        }
     }
 
     private static void restoreBlockEntityOnly(ServerLevel level, BlockPos pos, @Nullable CompoundTag beNbt) {
@@ -778,6 +805,20 @@ public final class SculptHistory {
             if (ec != null) entityChanges.add(ec);
         }
 
+        /** Change only the state of a live container, without clearing its inventory or capabilities. */
+        boolean drainWaterlogged(BlockPos pos, BlockState dry) {
+            BlockState old = level.getBlockState(pos);
+            if (!old.is(dry.getBlock()) || old == dry || count >= MAX_CHANGED_BLOCKS) return false;
+            if (!old.hasBlockEntity()) return setBlock(pos, dry);
+            if (level.getBlockEntity(pos) == null || !level.setBlock(pos, dry, flags)) return false;
+            ensureCapacity(count + 1);
+            posArr[count] = pos.asLong();
+            oldIdxArr[count] = internPalette(palette, paletteLookup, old);
+            newIdxArr[count++] = internPalette(palette, paletteLookup, dry);
+            // Replay the property only. Inventory changes made after draining must survive undo.
+            return true;
+        }
+
         public boolean setBlock(BlockPos pos, BlockState newState) {
             return setBlock(pos, newState, null);
         }
@@ -829,6 +870,24 @@ public final class SculptHistory {
             return false;
         }
 
+        void rollback() {
+            // Reverse the actual prefix, including repeated positions in overlapping moves.
+            for (int i = count - 1; i >= 0; --i) {
+                BlockPos p = BlockPos.of(posArr[i]);
+                if (level.getBlockState(p).equals(palette.get(newIdxArr[i]))) {
+                    setBlockStateFast(level, p, palette.get(oldIdxArr[i]), flags);
+                }
+            }
+            for (int i = beChanges.size() - 1; i >= 0; --i) {
+                BeChange change = beChanges.get(i);
+                restoreBlockEntityOnly(level, BlockPos.of(change.posLong()), change.oldBeNbt());
+            }
+            for (int i = entityChanges.size() - 1; i >= 0; --i) {
+                EntityChange change = entityChanges.get(i);
+                applyEntityChange(level, change.uuid(), change.oldNbt());
+            }
+        }
+
         public int commitBrushStroke(ServerPlayer player, String brushKey, String historyLabel) {
             if (!dirtyBiomeChunks.isEmpty()) {
                 level.getChunkSource().chunkMap.resendBiomesForChunks(new ArrayList<>(dirtyBiomeChunks));
@@ -843,7 +902,6 @@ public final class SculptHistory {
                         new ArrayList<>(entityChanges)
                 );
                 pushBrushRecord(player, rec, brushKey);
-                ServerEvents.recordHistory(player, historyLabel);
             }
             return count;
         }
@@ -862,7 +920,6 @@ public final class SculptHistory {
                         new ArrayList<>(entityChanges)
                 );
                 pushRecord(player, rec);
-                ServerEvents.recordHistory(player, historyLabel);
             }
             return count;
         }

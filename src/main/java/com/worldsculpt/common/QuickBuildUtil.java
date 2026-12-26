@@ -76,13 +76,28 @@ public final class QuickBuildUtil {
         return out;
     }
 
-    /** Axis-aligned rectangle / wall / box between a and b (inclusive, capped cleanly). */
+    public static int spiralCopies(int sources, int requested) {
+        if (sources <= 0 || sources > 128) return 0;
+        return Math.min(256 / sources, Math.max(2, Math.min(64, requested)));
+    }
+
+    public static boolean supportedSurvivalState(BlockState state) {
+        return state != null && BlockItemResolver.cost(state) == 1
+                && !state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                && !state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART);
+    }
+
+    /** Snap the shortest axis to the first point. Prefer a horizontal floor on ties. */
     public static List<BlockPos> computePlane(BlockPos a, BlockPos b, int maxCount) {
         if (a == null || b == null) return List.of();
         int cap = Math.max(1, Math.min(MAX_PLANE_BLOCKS, maxCount));
         int minX = Math.min(a.getX(), b.getX()), maxX = Math.max(a.getX(), b.getX());
         int minY = Math.min(a.getY(), b.getY()), maxY = Math.max(a.getY(), b.getY());
         int minZ = Math.min(a.getZ(), b.getZ()), maxZ = Math.max(a.getZ(), b.getZ());
+        int dx = maxX - minX, dy = maxY - minY, dz = maxZ - minZ;
+        if (dy <= dx && dy <= dz) minY = maxY = a.getY();
+        else if (dx <= dz) minX = maxX = a.getX();
+        else minZ = maxZ = a.getZ();
         long est = (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
         List<BlockPos> out = new ArrayList<>((int) Math.min(cap, est));
         for (int y = minY; y <= maxY && out.size() < cap; y++) {

@@ -403,9 +403,7 @@ public final class ServerStandaloneHandler {
                 placeState = com.worldsculpt.common.BlockItemResolver.stripWaterlogged(parsed);
             }
         }
-        if (com.worldsculpt.common.BlockItemResolver.cost(placeState) != 1
-                || placeState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
-                || placeState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)) {
+        if (!com.worldsculpt.common.QuickBuildUtil.supportedSurvivalState(placeState)) {
             ServerEvents.syncPlayerState(player, "门、床、双层半砖等特殊方块请手动放置或使用蓝图填充", true);
             return;
         }
@@ -413,7 +411,8 @@ public final class ServerStandaloneHandler {
         List<BlockPos> valid = new ArrayList<>();
         double maxDistSq = 64.0 * 64.0;
         for (BlockPos p : rawTargets) {
-            if (!level.isInWorldBounds(p) || !level.isLoaded(p)) continue;
+            if (!level.isInWorldBounds(p) || !level.isLoaded(p)
+                    || !level.getWorldBorder().isWithinBounds(p) || !level.mayInteract(player, p)) continue;
             if (player.getEyePosition().distanceToSqr(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5) > maxDistSq) continue;
             BlockState prev = level.getBlockState(p);
             if (!prev.isAir() && !prev.canBeReplaced()) continue;
@@ -429,37 +428,59 @@ public final class ServerStandaloneHandler {
             return;
         }
 
-        PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, survItem, valid.size(), false);
-        if (res.status() != PlayerInventoryHelper.Status.OK) {
-            ServerEvents.syncPlayerState(player, "库存扣料暂停: " + res.message(), true);
-            return;
-        }
-        int budget = res.consumed();
-        if (budget <= 0) {
-            ServerEvents.syncPlayerState(player, "背包与分页背包中「" + survItem.getDescription().getString() + "」可用数量不足", true);
+        var ledger = ProjectionLoanStorage.get(level.getServer());
+        var id = player.getUUID();
+        var tx = ledger.beginTransaction(id, null, "QUICK_BUILD",
+                com.worldsculpt.common.BlockItemResolver.canonicalKey(block), valid.size());
+        if (tx == null) {
+            ServerEvents.syncPlayerState(player, "有待对账的库存操作，已暂停速建", true);
             return;
         }
         int placed = 0;
-        int failed = 0;
-        for (int i = 0; i < budget && i < valid.size(); i++) {
-            BlockPos p = valid.get(i);
-            if (level.setBlock(p, placeState, Block.UPDATE_ALL)) {
-                placed++;
-            } else {
-                failed++;
+        try {
+            PlayerInventoryHelper.ConsumeResult res = PlayerInventoryHelper.consumeForLoan(player, survItem, valid.size(), false);
+            if (res.status() != PlayerInventoryHelper.Status.OK) {
+                if (res.status() == PlayerInventoryHelper.Status.UNCERTAIN)
+                    ledger.markTransactionUncertain(id, tx.txId(), res.message());
+                else ledger.abortIncompleteTransaction(id, tx.txId());
+                ServerEvents.syncPlayerState(player, "库存扣料暂停: " + res.message(), true);
+                return;
             }
-        }
-        if (failed > 0) {
-            int rem = failed;
-            while (rem > 0) {
-                int give = Math.min(rem, survItem.getMaxStackSize());
-                player.getInventory().placeItemBackInInventory(new ItemStack(survItem, give));
-                rem -= give;
+            int budget = res.consumed();
+            if (budget < 0 || budget > valid.size()) throw new IllegalStateException("速建扣料数量异常");
+            if (budget == 0) {
+                ledger.abortIncompleteTransaction(id, tx.txId());
+                ServerEvents.syncPlayerState(player, "背包与分页背包中「" + survItem.getDescription().getString() + "」可用数量不足", true);
+                return;
             }
+
+            int failed = 0;
+            for (int i = 0; i < budget && i < valid.size(); i++) {
+                BlockPos p = valid.get(i);
+                if (SurvivalProjectionFill.placeSingle(player, level, p, placeState, null)) {
+                    placed++;
+                } else {
+                    failed++;
+                }
+            }
+            if (failed > 0) {
+                int rem = failed;
+                while (rem > 0) {
+                    int give = Math.min(rem, survItem.getMaxStackSize());
+                    player.getInventory().placeItemBackInInventory(new ItemStack(survItem, give));
+                    rem -= give;
+                }
+            }
+            ledger.completeTransaction(id, tx.txId(), null);
+        } catch (RuntimeException failure) {
+            ledger.markTransactionUncertain(id, tx.txId(), failure.toString());
+            com.worldsculpt.WorldSculptMod.LOGGER.error("Quick build settlement {}", tx.txId(), failure);
+            ServerEvents.syncPlayerState(player, "速建结算异常，已暂停扣料，等待对账", true);
+            return;
         }
         String modeName = "line".equals(mode) ? "生存拉线" : ("plane".equals(mode) ? "生存铺面" : "生存延展");
         ServerEvents.syncPlayerState(player, modeName + "已放置 " + placed + " 格"
-                + (placed < valid.size() ? ("（材料不足，剩余 " + (valid.size() - placed) + " 格未铺）") : ""), false);
+                + (placed < valid.size() ? ("（材料不足或放置受阻，剩余 " + (valid.size() - placed) + " 格未铺）") : ""), false);
     }
 
     private static void applySymmetrySet(ServerLevel level, BuilderCapabilities caps, BlockPos originPos,
@@ -1094,8 +1115,10 @@ public final class ServerStandaloneHandler {
                 float twistDeg = Math.max(-90f, Math.min(90f, tag.getFloat("twistDeg")));
                 int twistAxis = Math.max(0, Math.min(2, tag.getInt("twistAxis")));
 
-                if ((long) displays.size() * spiralCount > 256) {
-                    spiralCount = Math.max(2, 256 / Math.max(1, displays.size()));
+                spiralCount = com.worldsculpt.common.QuickBuildUtil.spiralCopies(displays.size(), spiralCount);
+                if (spiralCount == 0) {
+                    ServerEvents.syncPlayerState(player, "螺旋母体最多 128 个（含编组成员），请减少选择", true);
+                    return;
                 }
                 List<Vec3> origCenters = new ArrayList<>(displays.size());
                 Vec3 centerSum = Vec3.ZERO;
