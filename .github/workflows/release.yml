@@ -1,0 +1,108 @@
+name: Release WorldSculpt
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and attach JAR to (e.g. v3.3.2)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || '' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Build, run regression tests and verify Forge mixins
+        run: gradle --no-daemon clean build stepTest -x downloadAssets
+
+      - name: Verify JAR metadata, isolation and tag version
+        id: pkg
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          expected = os.environ["EXPECTED_VERSION"]
+          jars = sorted(Path("build/libs").glob("worldsculpt-*.jar"))
+          assert len(jars) == 1, f"Expected 1 JAR, found: {jars}"
+          jar_path = jars[0]
+          assert jar_path.name == f"worldsculpt-1.20.1-{expected}.jar", (
+              f"JAR name {jar_path.name} does not match tag version {expected}"
+          )
+          with ZipFile(jar_path) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert "worldsculpt.mixins.json" in names
+              mods_toml = z.read("META-INF/mods.toml").decode("utf-8")
+              assert re.search(rf'version\s*=\s*"{re.escape(expected)}"', mods_toml), (
+                  f"mods.toml version mismatch for {expected}"
+              )
+              for path in names:
+                  assert not path.startswith("dev/pages/"), f"Unexpected bundled dependency: {path}"
+                  if path.startswith("com/worldsculpt/server/") and path.endswith(".class"):
+                      assert b"net/minecraft/client/" not in z.read(path), f"Client ref in server class: {path}"
+          print(f"Verified {jar_path}")
+          PYTHON
+          JAR_NAME="worldsculpt-1.20.1-${EXPECTED_VERSION}.jar"
+          mkdir -p dist
+          cp "build/libs/${JAR_NAME}" "dist/${JAR_NAME}"
+          (cd dist && sha256sum "${JAR_NAME}" > SHA256.txt)
+          cat dist/SHA256.txt
+          echo "jar_path=dist/${JAR_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release with JAR & SHA256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          JAR_PATH: ${{ steps.pkg.outputs.jar_path }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$JAR_PATH" dist/SHA256.txt --clobber
+          else
+            gh release create "$TAG" "$JAR_PATH" dist/SHA256.txt \
+              --title "WorldSculpt ${VERSION} · 塑界工坊" \
+              --generate-notes
+          fi
