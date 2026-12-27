@@ -1,6 +1,7 @@
 package com.worldsculpt.server;
 
 import com.worldsculpt.WorldSculptMod;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
@@ -77,7 +78,12 @@ public final class SculptHistory {
         }
     }
 
-    public record BeChange(long posLong, @Nullable CompoundTag oldBeNbt, @Nullable CompoundTag newBeNbt) {}
+    // A position may occur several times in an overlapping move. Bind the NBT to its exact write.
+    public record BeChange(long posLong, @Nullable CompoundTag oldBeNbt, @Nullable CompoundTag newBeNbt, int index) {
+        public BeChange(long posLong, @Nullable CompoundTag oldBeNbt, @Nullable CompoundTag newBeNbt) {
+            this(posLong, oldBeNbt, newBeNbt, -1);
+        }
+    }
 
     public record BiomeChange(int quartX, int quartY, int quartZ, Holder<Biome> oldBiome, Holder<Biome> newBiome) {}
 
@@ -140,6 +146,17 @@ public final class SculptHistory {
         public static CompactBlockLog fromArrays(List<BlockState> paletteList, long[] pos, int[] oldI, int[] newI,
                                                  int count, List<BeChange> beChanges) {
             if (count <= 0) return EMPTY;
+            if (beChanges != null && !beChanges.isEmpty() && beChanges.get(0).index() < 0) {
+                // Compatibility with callers using the original sparse, ordered snapshot list.
+                List<BeChange> indexed = new ArrayList<>(beChanges.size());
+                int i = 0;
+                for (BeChange be : beChanges) {
+                    while (i < count && pos[i] != be.posLong()) i++;
+                    if (i == count) throw new IllegalArgumentException("容器快照与编辑记录不符");
+                    indexed.add(new BeChange(be.posLong(), be.oldBeNbt(), be.newBeNbt(), i++));
+                }
+                beChanges = indexed;
+            }
             BlockState[] pal = paletteList.toArray(new BlockState[0]);
             if (count > COMPRESS_THRESHOLD) {
                 try {
@@ -171,7 +188,7 @@ public final class SculptHistory {
                 oldI[i] = internPalette(pal, lookup, bc.oldState);
                 newI[i] = internPalette(pal, lookup, bc.newState);
                 if (bc.oldBeNbt != null || bc.newBeNbt != null) {
-                    bes.add(new BeChange(pl, bc.oldBeNbt, bc.newBeNbt));
+                    bes.add(new BeChange(pl, bc.oldBeNbt, bc.newBeNbt, i));
                 }
             }
             return fromArrays(pal, pos, oldI, newI, n, bes);
@@ -235,7 +252,9 @@ public final class SculptHistory {
                     : new ArrayList<>(first.beChanges.size() + second.beChanges.size());
             if (!bes.isEmpty() || !first.beChanges.isEmpty() || !second.beChanges.isEmpty()) {
                 bes.addAll(first.beChanges);
-                bes.addAll(second.beChanges);
+                for (BeChange be : second.beChanges) {
+                    bes.add(new BeChange(be.posLong(), be.oldBeNbt(), be.newBeNbt(), a.count + be.index()));
+                }
             }
             return fromArrays(pal, pos, oldI, newI, total, bes);
         }
@@ -506,14 +525,17 @@ public final class SculptHistory {
             rec = h.undoStack.peek();
             level = player.server.getLevel(rec.dimension);
             if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
+                LargeEditScheduler.enqueueUndoRedo(player, level, rec, false);
+            } else {
+                applyRecordSync(level, rec, false);
+            }
             h.redoStack.push(h.undoStack.pop());
             h.lastBrushKey = "";
         }
         if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
-            LargeEditScheduler.enqueueUndoRedo(player, level, rec, false);
             return "正在分帧撤销：" + rec.label + "（共 " + rec.totalChanges() + " 处，防卡死队列执行中...）";
         }
-        applyRecordSync(level, rec, false);
         return "已撤销：" + rec.label + "（恢复 " + rec.totalChanges() + " 处）";
     }
 
@@ -529,51 +551,108 @@ public final class SculptHistory {
             rec = h.redoStack.peek();
             level = player.server.getLevel(rec.dimension);
             if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
+                LargeEditScheduler.enqueueUndoRedo(player, level, rec, true);
+            } else {
+                applyRecordSync(level, rec, true);
+            }
             h.undoStack.push(h.redoStack.pop());
             h.lastBrushKey = "";
         }
         if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
-            LargeEditScheduler.enqueueUndoRedo(player, level, rec, true);
             return "正在分帧重做：" + rec.label + "（共 " + rec.totalChanges() + " 处，防卡死队列执行中...）";
         }
-        applyRecordSync(level, rec, true);
         return "已重做：" + rec.label + "（应用 " + rec.totalChanges() + " 处）";
+    }
+
+    static void replayAborted(UUID id, EditRecord record, boolean redo) {
+        PlayerHistory history = get(id);
+        synchronized (history) {
+            var moved = redo ? history.undoStack : history.redoStack;
+            var original = redo ? history.redoStack : history.undoStack;
+            if (moved.peek() == record) original.push(moved.pop());
+        }
+    }
+
+    static boolean sameSnapshot(@Nullable CompoundTag live, @Nullable CompoundTag expected) {
+        if (live == null || expected == null) return false;
+        if (live.equals(expected)) return true;
+        CompoundTag a = live.copy(), b = expected.copy();
+        for (String key : List.of("x", "y", "z")) {
+            a.remove(key);
+            b.remove(key);
+        }
+        return a.equals(b);
+    }
+
+    @Nullable
+    static BeChange snapshotAt(List<BeChange> snapshots, int index) {
+        int low = 0, high = snapshots.size() - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            BeChange be = snapshots.get(mid);
+            if (be.index() == index) return be;
+            if (be.index() < index) low = mid + 1;
+            else high = mid - 1;
+        }
+        return null;
+    }
+
+    private static boolean matchesSource(ServerLevel level, BlockPos pos, BlockState from, BlockState to,
+                                         @Nullable BeChange be, boolean redo) {
+        if (!level.isInWorldBounds(pos) || level.getBlockState(pos) != from) return false;
+        if (!from.hasBlockEntity()) return true;
+        // A pure property edit deliberately does not own the live inventory.
+        if (be == null) return from.is(to.getBlock());
+        return sameSnapshot(captureBlockEntityNbt(level, pos), redo ? be.oldBeNbt() : be.newBeNbt());
+    }
+
+    private static IllegalStateException conflict(BlockPos pos) {
+        return new IllegalStateException("方块或容器已变化，已停止回放：" + pos.toShortString());
+    }
+
+    static boolean replayBlock(ServerLevel level, BlockPos pos, BlockState from, BlockState to, int flags,
+                               @Nullable BeChange be, boolean redo, boolean verify) {
+        if (verify && !matchesSource(level, pos, from, to, be, redo)) return false;
+        setBlockStateFast(level, pos, to, flags);
+        if (be != null) restoreBlockEntityOnly(level, pos, redo ? be.newBeNbt() : be.oldBeNbt());
+        return true;
     }
 
     public static void applyRecordSync(ServerLevel level, EditRecord rec, boolean isRedo) {
         int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
         UnpackedBlocks ub = rec.blockLog.unpack();
-        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-        if (isRedo) {
-            for (int i = 0; i < ub.count; i++) {
-                mpos.set(ub.posLongs[i]);
-                setBlockStateFast(level, mpos, ub.palette[ub.newIdx[i]], flags);
+        var snapshots = rec.blockLog.beChanges;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        // Check the whole edit before the first write. Repeated positions start on the outermost side.
+        var seen = new LongOpenHashSet(ub.count);
+        var seenNbt = new LongOpenHashSet(snapshots.size());
+        for (int n = 0; n < ub.count; n++) {
+            int i = isRedo ? n : ub.count - 1 - n;
+            long key = ub.posLongs[i];
+            pos.set(key);
+            BlockState from = ub.palette[isRedo ? ub.oldIdx[i] : ub.newIdx[i]];
+            BlockState to = ub.palette[isRedo ? ub.newIdx[i] : ub.oldIdx[i]];
+            BeChange be = snapshotAt(snapshots, i);
+            boolean firstSnapshot = be != null && seenNbt.add(key);
+            if (seen.add(key)) {
+                if (!matchesSource(level, pos, from, to, be, isRedo)) throw conflict(pos);
+            } else if (firstSnapshot && from.hasBlockEntity() &&
+                    !sameSnapshot(captureBlockEntityNbt(level, pos), isRedo ? be.oldBeNbt() : be.newBeNbt())) {
+                throw conflict(pos);
             }
-        } else {
-            for (int i = ub.count - 1; i >= 0; i--) {
-                mpos.set(ub.posLongs[i]);
-                setBlockStateFast(level, mpos, ub.palette[ub.oldIdx[i]], flags);
-            }
+        }
+        for (int n = 0; n < ub.count; n++) {
+            int i = isRedo ? n : ub.count - 1 - n;
+            pos.set(ub.posLongs[i]);
+            replayBlock(level, pos, ub.palette[isRedo ? ub.oldIdx[i] : ub.newIdx[i]],
+                    ub.palette[isRedo ? ub.newIdx[i] : ub.oldIdx[i]], flags, snapshotAt(snapshots, i), isRedo, false);
         }
         applyAuxRecordChanges(level, rec, isRedo);
     }
 
-    /** Applies BlockEntities, Biomes, and Entities for an EditRecord (used by both Sync and Tick-Sliced Undo/Redo). */
+    /** Block entities are replayed with their block, never onto a later replacement. */
     public static void applyAuxRecordChanges(ServerLevel level, EditRecord rec, boolean isRedo) {
-        if (!rec.blockLog.beChanges.isEmpty()) {
-            List<BeChange> bes = rec.blockLog.beChanges;
-            if (isRedo) {
-                for (int i = 0; i < bes.size(); i++) {
-                    BeChange be = bes.get(i);
-                    restoreBlockEntityOnly(level, BlockPos.of(be.posLong()), be.newBeNbt());
-                }
-            } else {
-                for (int i = bes.size() - 1; i >= 0; i--) {
-                    BeChange be = bes.get(i);
-                    restoreBlockEntityOnly(level, BlockPos.of(be.posLong()), be.oldBeNbt());
-                }
-            }
-        }
         if (!rec.biomes.isEmpty()) {
             Set<LevelChunk> dirtyChunks = new HashSet<>();
             for (BiomeChange bc : rec.biomes) {
@@ -612,22 +691,6 @@ public final class SculptHistory {
         level.setBlock(pos, state, flags);
     }
 
-    static void restoreInterruptedBlockEntities(ServerLevel level, EditRecord rec, boolean redo,
-                                                UnpackedBlocks blocks, int processed) {
-        if (rec.blockLog.beChanges.isEmpty()) return;
-        java.util.Map<Long, CompoundTag> restore = new java.util.HashMap<>();
-        var changes = rec.blockLog.beChanges;
-        for (int i = 0; i < changes.size(); i++) {
-            var c = changes.get(redo ? changes.size() - 1 - i : i);
-            restore.put(c.posLong(), redo ? c.oldBeNbt() : c.newBeNbt());
-        }
-        for (int i = 0; i < processed && !restore.isEmpty(); i++) {
-            long key = blocks.posLongs[redo ? i : blocks.count - 1 - i];
-            CompoundTag nbt = restore.remove(key);
-            if (nbt != null) restoreBlockEntityOnly(level, BlockPos.of(key), nbt);
-        }
-    }
-
     private static void restoreBlockEntityOnly(ServerLevel level, BlockPos pos, @Nullable CompoundTag beNbt) {
         if (beNbt == null || !level.isInWorldBounds(pos)) return;
         BlockEntity created = level.getBlockEntity(pos);
@@ -638,6 +701,8 @@ public final class SculptHistory {
             copy.putInt("z", pos.getZ());
             created.load(copy);
             created.setChanged();
+            BlockState state = level.getBlockState(pos);
+            level.sendBlockUpdated(pos, state, state, Block.UPDATE_CLIENTS);
         }
     }
 
@@ -863,7 +928,7 @@ public final class SculptHistory {
             // Use the actual saved form (including defaults inserted by the block entity).
             CompoundTag placed = newState.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
             if (oldBe != null || placed != null) {
-                beChanges.add(new BeChange(posLong, oldBe, placed));
+                beChanges.add(new BeChange(posLong, oldBe, placed, count - 1));
             }
             return true;
         }
@@ -893,13 +958,8 @@ public final class SculptHistory {
             // Reverse the actual prefix, including repeated positions in overlapping moves.
             for (int i = count - 1; i >= 0; --i) {
                 BlockPos p = BlockPos.of(posArr[i]);
-                if (level.getBlockState(p).equals(palette.get(newIdxArr[i]))) {
-                    setBlockStateFast(level, p, palette.get(oldIdxArr[i]), flags);
-                }
-            }
-            for (int i = beChanges.size() - 1; i >= 0; --i) {
-                BeChange change = beChanges.get(i);
-                restoreBlockEntityOnly(level, BlockPos.of(change.posLong()), change.oldBeNbt());
+                replayBlock(level, p, palette.get(newIdxArr[i]), palette.get(oldIdxArr[i]), flags,
+                        snapshotAt(beChanges, i), false, true);
             }
             for (int i = entityChanges.size() - 1; i >= 0; --i) {
                 EntityChange change = entityChanges.get(i);

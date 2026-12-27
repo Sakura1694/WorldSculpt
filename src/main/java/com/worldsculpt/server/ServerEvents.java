@@ -408,7 +408,8 @@ public final class ServerEvents {
                 try {
                     List<SculptHistory.BlockChange> changes = new ArrayList<>();
                     changes.add(new SculptHistory.BlockChange(
-                            placedPos, event.getBlockSnapshot().getReplacedBlock(), null, placedState, null));
+                            placedPos, event.getBlockSnapshot().getReplacedBlock(), null, placedState,
+                            placedState.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, placedPos) : null));
                     for (BuilderCapabilities.SymmetryTarget t : targets) {
                         if (!level.isInWorldBounds(t.pos())) continue;
                         BlockState symState = TransformUtil.transformBlockState(placedState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());

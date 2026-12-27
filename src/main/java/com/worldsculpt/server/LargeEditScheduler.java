@@ -123,14 +123,16 @@ public final class LargeEditScheduler {
                                     BlockPos targetPos, int rotYSteps, boolean flipX, boolean flipZ,
                                     boolean ignoreAir, boolean cutMove, @Nullable SculptRegion cutSource,
                                     BlockPos anchorLocal) {
-        ACTIVE_TASKS.put(player.getUUID(), new PasteTask(
+        if (!enqueue(player.getUUID(), new PasteTask(
                 player.getUUID(), level, clipboard, targetPos.immutable(),
-                Math.floorMod(rotYSteps, 4), flipX, flipZ, ignoreAir, cutMove, cutSource, anchorLocal.immutable()));
+                Math.floorMod(rotYSteps, 4), flipX, flipZ, ignoreAir, cutMove, cutSource, anchorLocal.immutable())))
+            throw new IllegalStateException("已存在执行中的大型任务");
     }
 
     public static void enqueueUndoRedo(ServerPlayer player, ServerLevel level,
                                        SculptHistory.EditRecord record, boolean isRedo) {
-        ACTIVE_TASKS.put(player.getUUID(), new UndoRedoTask(player.getUUID(), level, record, isRedo));
+        if (!enqueue(player.getUUID(), new UndoRedoTask(player.getUUID(), level, record, isRedo)))
+            throw new IllegalStateException("已存在执行中的大型任务");
     }
 
     // ==================== TICK-SLICED BLUEPRINT PASTE TASK ====================
@@ -204,6 +206,9 @@ public final class LargeEditScheduler {
 
         @Override
         public boolean step(MinecraftServer server) {
+            ServerPlayer owner = server.getPlayerList().getPlayer(playerId);
+            if (owner == null || !owner.isAlive() || owner.serverLevel() != level || !ServerEvents.hasBuilderPermission(owner))
+                throw new IllegalStateException("玩家已离开或编辑权限已变化");
             long startNs = System.nanoTime();
             int writes = 0;
             int inspections = 0;
@@ -352,6 +357,9 @@ public final class LargeEditScheduler {
 
         @Override
         public boolean step(MinecraftServer server) {
+            ServerPlayer owner = server.getPlayerList().getPlayer(playerId);
+            if (owner == null || !owner.isAlive() || owner.serverLevel() != level || !ServerEvents.hasBuilderPermission(owner))
+                throw new IllegalStateException("玩家已离开或编辑权限已变化");
             long startNs = System.nanoTime();
             int writes = 0;
             int total = unpacked.count;
@@ -361,7 +369,11 @@ public final class LargeEditScheduler {
                 int idx = isRedo ? processed : (total - 1 - processed);
                 mpos.set(unpacked.posLongs[idx]);
                 BlockState st = unpacked.palette[isRedo ? unpacked.newIdx[idx] : unpacked.oldIdx[idx]];
-                SculptHistory.setBlockStateFast(level, mpos, st, flags);
+                BlockState from = unpacked.palette[isRedo ? unpacked.oldIdx[idx] : unpacked.newIdx[idx]];
+                if (!SculptHistory.replayBlock(level, mpos, from, st, flags,
+                        SculptHistory.snapshotAt(record.blockLog.beChanges, idx), isRedo, true)) {
+                    throw new IllegalStateException("方块或容器已变化：" + mpos.toShortString());
+                }
                 processed++;
                 writes++;
                 if (writes >= MAX_OPS_PER_TICK || ((writes & 1023) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK)) {
@@ -394,10 +406,12 @@ public final class LargeEditScheduler {
             // Restore the processed prefix to the state before the interrupted replay.
             for (int n = processed - 1; n >= 0; --n) {
                 int i = isRedo ? n : unpacked.count - 1 - n;
-                SculptHistory.setBlockStateFast(level, BlockPos.of(unpacked.posLongs[i]),
-                        unpacked.palette[isRedo ? unpacked.oldIdx[i] : unpacked.newIdx[i]], flags);
+                SculptHistory.replayBlock(level, BlockPos.of(unpacked.posLongs[i]),
+                        unpacked.palette[isRedo ? unpacked.newIdx[i] : unpacked.oldIdx[i]],
+                        unpacked.palette[isRedo ? unpacked.oldIdx[i] : unpacked.newIdx[i]], flags,
+                        SculptHistory.snapshotAt(record.blockLog.beChanges, i), !isRedo, true);
             }
-            if (processed > 0) SculptHistory.restoreInterruptedBlockEntities(level, record, isRedo, unpacked, processed);
+            SculptHistory.replayAborted(playerId, record, isRedo);
         }
     }
 }

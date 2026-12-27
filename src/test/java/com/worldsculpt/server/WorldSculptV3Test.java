@@ -292,6 +292,46 @@ public final class WorldSculptV3Test {
         System.out.println("PASS tinker links, inverse, waterlogging, independent sides, structures and normal properties");
     }
 
+    static void testReplaySnapshots() {
+        var snapshot = new CompoundTag();
+        snapshot.putString("id", "minecraft:chest");
+        var item = new CompoundTag();
+        item.putIntArray("payload", new int[] { -1, 0, Integer.MAX_VALUE });
+        item.putByte("Count", (byte) 17);
+        snapshot.put("nested", item);
+        var atDest = snapshot.copy();
+        atDest.putInt("x", 500); atDest.putInt("y", 63); atDest.putInt("z", -1);
+        check(SculptHistory.sameSnapshot(atDest, snapshot), "clipboard ignores top-level coordinates");
+        atDest.getCompound("nested").putByte("Count", (byte) 29);
+        check(!SculptHistory.sameSnapshot(atDest, snapshot), "refuse modified inventory");
+        check(!SculptHistory.sameSnapshot(null, snapshot), "missing container");
+        check(atDest.contains("x") && !snapshot.contains("x"), "snapshot comparison is read only");
+        var air = Blocks.AIR.defaultBlockState();
+        var chest = Blocks.CHEST.defaultBlockState();
+        var entries = new ArrayList<SculptHistory.BlockChange>();
+        Random random = new Random(20261227);
+        int total = 0;
+        for (int i = 0; i < SculptHistory.COMPRESS_THRESHOLD + 1; i++) {
+            var p = new BlockPos(random.nextInt(9), 100, 3);
+            boolean be = random.nextInt(32) == 0;
+            if (be) total++;
+            entries.add(new SculptHistory.BlockChange(p, air, null, be ? chest : Blocks.STONE.defaultBlockState(), be ? snapshot : null));
+        }
+        var first = SculptHistory.CompactBlockLog.fromList(entries);
+        check(first.isCompressed(), "large record compressed");
+        var both = SculptHistory.CompactBlockLog.concat(first, first);
+        check(both.beChanges.size() == 2 * total, "concatenation preserves sparse snapshots");
+        var blocks = both.unpack();
+        for (int i = 0; i < blocks.count; i++) {
+            var change = entries.get(i % entries.size());
+            var be = SculptHistory.snapshotAt(both.beChanges, i);
+            check((be != null) == (change.newBeNbt != null), "sparse lookup order");
+            if (be != null) check(be.posLong() == blocks.posLongs[i] && be.newBeNbt().equals(snapshot), "indexed NBT");
+        }
+        System.out.println("PASS replay conflict snapshot and compressed overlap, seed 20261227, "
+                + blocks.count + " writes, " + both.beChanges.size() + " container records");
+    }
+
     static void testHudFrames() {
         var cfg=new PaletteStorage.StorageData();
         int checked=0;
@@ -318,6 +358,7 @@ public final class WorldSculptV3Test {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
         testTinker();
+        testReplaySnapshots();
         testHudFrames();
         surveyTools();
         attributeTargets();
