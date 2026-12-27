@@ -411,11 +411,8 @@ public final class ServerEvents {
                             placedPos, event.getBlockSnapshot().getReplacedBlock(), null, placedState, null));
                     for (BuilderCapabilities.SymmetryTarget t : targets) {
                         if (!level.isInWorldBounds(t.pos())) continue;
-                        BlockState prev = level.getBlockState(t.pos());
-                        CompoundTag prevBe = prev.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, t.pos()) : null;
                         BlockState symState = TransformUtil.transformBlockState(placedState, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
-                        SculptHistory.setBlockRaw(level, t.pos(), symState, null, flags);
-                        changes.add(new SculptHistory.BlockChange(t.pos(), prev, prevBe, symState, null));
+                        SculptHistory.setManualBlock(level, t.pos(), symState, flags, changes);
                     }
                     SculptHistory.pushManualChanges(sp, level, "对称放置 (" + changes.size() + " 格)", changes);
                 } finally {

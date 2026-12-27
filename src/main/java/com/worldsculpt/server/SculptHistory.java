@@ -669,6 +669,21 @@ public final class SculptHistory {
         }
     }
 
+    /** State-only edits keep the live block entity. Only replacements own a snapshot. */
+    static void setManualBlock(ServerLevel level, BlockPos pos, BlockState state, int flags,
+                               List<BlockChange> changes) {
+        BlockState old = level.getBlockState(pos);
+        if (old == state) return;
+        boolean sameBlock = old.is(state.getBlock());
+        CompoundTag before = !sameBlock && old.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
+        if (old.hasBlockEntity() && !sameBlock && before == null) return;
+        setBlockRaw(level, pos, state, null, flags);
+        BlockState after = level.getBlockState(pos);
+        if (after == old) return;
+        CompoundTag placed = !sameBlock && after.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
+        changes.add(new BlockChange(pos, old, before, after, placed));
+    }
+
     /**
      * Safely writes a BlockState (+ optional BlockEntity NBT) without spilling container loot on the ground.
      */
@@ -676,7 +691,7 @@ public final class SculptHistory {
                                    @Nullable CompoundTag beNbt, int flags) {
         if (state == null || !level.isInWorldBounds(pos)) return;
         BlockState cur = level.getBlockState(pos);
-        if (cur.hasBlockEntity()) {
+        if (cur.hasBlockEntity() && !cur.is(state.getBlock())) {
             BlockEntity existing = level.getBlockEntity(pos);
             if (existing != null) {
                 try {
@@ -830,10 +845,12 @@ public final class SculptHistory {
                 return false;
             }
             BlockState oldState = level.getBlockState(pos);
-            if (oldState == newState && newBeNbt == null && !oldState.hasBlockEntity()) {
-                return false;
+            if (newBeNbt == null && oldState.is(newState.getBlock())) {
+                if (oldState == newState) return false;
+                if (oldState.hasBlockEntity()) return editProperties(pos, newState);
             }
             CompoundTag oldBe = oldState.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
+            if (oldState.hasBlockEntity() && oldBe == null) return false;
             long posLong = pos.asLong();
             setBlockRaw(level, pos, newState, newBeNbt, flags);
 
@@ -843,8 +860,10 @@ public final class SculptHistory {
             newIdxArr[count] = internPalette(palette, paletteLookup, newState);
             count++;
 
-            if (oldBe != null || newBeNbt != null) {
-                beChanges.add(new BeChange(posLong, oldBe, newBeNbt != null ? newBeNbt.copy() : null));
+            // Use the actual saved form (including defaults inserted by the block entity).
+            CompoundTag placed = newState.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
+            if (oldBe != null || placed != null) {
+                beChanges.add(new BeChange(posLong, oldBe, placed));
             }
             return true;
         }

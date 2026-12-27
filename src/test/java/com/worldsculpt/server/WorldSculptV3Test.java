@@ -274,6 +274,21 @@ public final class WorldSculptV3Test {
                 check(current==initial,"ordinary cycle "+key);
             }
         }
+        int wetCount = 0;
+        for (Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+            for (var state : block.getStateDefinition().getPossibleStates()) {
+                if (!state.hasProperty(BlockStateProperties.WATERLOGGED)
+                        || !state.getValue(BlockStateProperties.WATERLOGGED) || state.getFluidState().isEmpty()) continue;
+                var dry = ServerStandaloneHandler.drained(state);
+                check(dry == state.setValue(BlockStateProperties.WATERLOGGED, false), "drain preserves all other properties");
+                check(ServerStandaloneHandler.drained(dry) == dry, "repeat drain");
+                wetCount++;
+            }
+        }
+        check(wetCount > 100, "registry traversal");
+        check(ServerStandaloneHandler.drained(Blocks.WATER.defaultBlockState()).isAir(), "remove free water");
+        check(ServerStandaloneHandler.drained(Blocks.BARREL.defaultBlockState()).is(Blocks.BARREL), "dry barrel");
+        System.out.println("PASS drain preserves unrelated properties for " + wetCount + " wet states");
         System.out.println("PASS tinker links, inverse, waterlogging, independent sides, structures and normal properties");
     }
 

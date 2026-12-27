@@ -14,6 +14,8 @@ import net.minecraft.nbt.DoubleTag;
 import net.minecraft.nbt.FloatTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.Style;
 import net.minecraft.resources.ResourceLocation;
@@ -204,6 +206,7 @@ public final class ServerStandaloneHandler {
             ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限", true);
             return;
         }
+        if (!tag.contains("pos", Tag.TAG_LONG)) return;
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         String stateStr = tag.getString("state");
         ServerLevel level = player.serverLevel();
@@ -273,9 +276,16 @@ public final class ServerStandaloneHandler {
         if (!ServerEvents.hasBuilderPermission(player)) return;
         ServerLevel level = player.serverLevel();
         BuilderCapabilities caps = ServerEvents.getCaps(player);
+        if (!tag.contains("pos", Tag.TAG_LONG)) return;
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
-        if (!level.isInWorldBounds(pos)) return;
-        if (op.equals("tinker") && (!caps.tinker || !canEdit(player,pos))) {
+        if (!canEdit(player, pos)) return;
+        for (var t : caps.computeSymmetryTargets(pos)) {
+            if (!canEdit(player, t.pos())) {
+                ServerEvents.syncPlayerState(player, "对称位置不可编辑，未作修改", true);
+                return;
+            }
+        }
+        if (op.equals("tinker") && !caps.tinker) {
             ServerEvents.syncPlayerState(player,"未开启微调或此处不可编辑",true);
             return;
         }
@@ -283,14 +293,13 @@ public final class ServerStandaloneHandler {
 
         List<SculptHistory.BlockChange> changes = new ArrayList<>();
         BlockState current = level.getBlockState(pos);
-        CompoundTag currentBe = !op.equals("tinker") && current.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
+        if (!stillMatches(current, tag)) {
+            ServerEvents.syncPlayerState(player, "目标状态已变化，请重新操作", true);
+            return;
+        }
 
         switch (op) {
             case "tinker" -> {
-                if (!stillMatches(current,tag)) {
-                    ServerEvents.syncPlayerState(player,"目标状态已变化，请重新微调",true);
-                    return;
-                }
                 String key=tag.getString("property");
                 if (!tag.contains("property") && !current.getProperties().isEmpty()) {
                     var props=List.copyOf(current.getProperties());
@@ -307,8 +316,7 @@ public final class ServerStandaloneHandler {
                 BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
                 if (newState == null) return;
                 newState = copyMatchingProperties(current, newState);
-                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                SculptHistory.setManualBlock(level, pos, newState, flags, changes);
                 applySymmetrySet(level, caps, pos, newState, flags, changes);
                 SculptHistory.pushManualChanges(player, level, "替换模式", changes);
             }
@@ -320,8 +328,7 @@ public final class ServerStandaloneHandler {
                     BlockState parsed = parseBlockStateOrNull(exactState);
                     if (parsed != null && parsed.getBlock() == newState.getBlock()) newState = parsed;
                 }
-                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                SculptHistory.setManualBlock(level, pos, newState, flags, changes);
                 applySymmetrySet(level, caps, pos, newState, flags, changes);
                 SculptHistory.pushManualChanges(player, level, "angel_place".equals(op) ? "凌空放置" : "强制放置", changes);
             }
@@ -333,20 +340,20 @@ public final class ServerStandaloneHandler {
                     if (curKey == null || !curKey.toString().equals(filterId)) return;
                 }
                 BlockState air = Blocks.AIR.defaultBlockState();
-                SculptHistory.setBlockRaw(level, pos, air, null, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, air, null));
+                SculptHistory.setManualBlock(level, pos, air, flags, changes);
                 applySymmetrySet(level, caps, pos, air, flags, changes);
                 SculptHistory.pushManualChanges(player, level, "推土机拆除", changes);
             }
             case "break_fluid" -> {
                 if (current.getFluidState().isEmpty()) return;
-                BlockState nextState = current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
-                        && Boolean.TRUE.equals(current.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED))
-                        ? current.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false)
-                        : Blocks.AIR.defaultBlockState();
-                SculptHistory.setBlockRaw(level, pos, nextState, null, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, nextState, null));
-                applySymmetrySet(level, caps, pos, nextState, flags, changes);
+                SculptHistory.setManualBlock(level, pos, drained(current), flags, changes);
+                for (var t : caps.computeSymmetryTargets(pos)) {
+                    BlockState mirror = level.getBlockState(t.pos());
+                    // Drain each corresponding block in place. Never clone the source over a neighbour.
+                    if (mirror.is(current.getBlock()) && !mirror.getFluidState().isEmpty()) {
+                        SculptHistory.setManualBlock(level, t.pos(), drained(mirror), flags, changes);
+                    }
+                }
                 SculptHistory.pushManualChanges(player, level, "破坏流体", changes);
             }
             case "place_fluid" -> {
@@ -358,8 +365,7 @@ public final class ServerStandaloneHandler {
                     BlockState parsed = parseBlockStateOrNull(exactState);
                     if (parsed != null) newState = parsed;
                 }
-                SculptHistory.setBlockRaw(level, pos, newState, null, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, newState, null));
+                SculptHistory.setManualBlock(level, pos, newState, flags, changes);
                 applySymmetrySet(level, caps, pos, newState, flags, changes);
                 SculptHistory.pushManualChanges(player, level, "流体位放置", changes);
             }
@@ -427,9 +433,7 @@ public final class ServerStandaloneHandler {
                 BlockState prev = level.getBlockState(p);
                 BlockState next = pattern != null ? pattern.sample(rnd) : singleState;
                 if (next == null || next.equals(prev)) continue;
-                CompoundTag prevBe = prev.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, p) : null;
-                SculptHistory.setBlockRaw(level, p, next, null, flags);
-                changes.add(new SculptHistory.BlockChange(p, prev, prevBe, next, null));
+                SculptHistory.setManualBlock(level, p, next, flags, changes);
             }
             String modeName = "line".equals(mode) ? "快捷拉线" : ("plane".equals(mode) ? "快捷铺面" : "同面延展");
             if (!changes.isEmpty()) {
@@ -541,16 +545,21 @@ public final class ServerStandaloneHandler {
                 + (placed < valid.size() ? ("（材料不足或放置受阻，剩余 " + (valid.size() - placed) + " 格未铺）") : ""), false);
     }
 
+    static BlockState drained(BlockState state) {
+        if (state.getFluidState().isEmpty()) return state;
+        if (state.hasProperty(BlockStateProperties.WATERLOGGED)) {
+            return state.setValue(BlockStateProperties.WATERLOGGED, false);
+        }
+        return state.hasBlockEntity() ? state : Blocks.AIR.defaultBlockState();
+    }
+
     private static void applySymmetrySet(ServerLevel level, BuilderCapabilities caps, BlockPos originPos,
                                          BlockState state, int flags, List<SculptHistory.BlockChange> changes) {
         if (!caps.symmetryEnabled) return;
         for (BuilderCapabilities.SymmetryTarget t : caps.computeSymmetryTargets(originPos)) {
             if (!level.isInWorldBounds(t.pos())) continue;
-            BlockState prev = level.getBlockState(t.pos());
-            CompoundTag prevBe = prev.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, t.pos()) : null;
             BlockState sym = state.isAir() ? state : TransformUtil.transformBlockState(state, t.rotYSteps(), t.flipX(), t.flipZ(), t.flipY());
-            SculptHistory.setBlockRaw(level, t.pos(), sym, null, flags);
-            changes.add(new SculptHistory.BlockChange(t.pos(), prev, prevBe, sym, null));
+            SculptHistory.setManualBlock(level, t.pos(), sym, flags, changes);
         }
     }
 
