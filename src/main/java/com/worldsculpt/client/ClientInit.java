@@ -1509,6 +1509,7 @@ public final class ClientInit {
         @SubscribeEvent
         public void clearDisplays(net.minecraftforge.event.level.LevelEvent.Unload event) {
             if (event.getLevel().isClientSide()) {
+                ClientState.get().quickBuildStart = null;
                 ClientState.get().clearDisplays();
                 WorldPreviewRenderer.invalidateBiomes();
             }

@@ -235,7 +235,7 @@ public final class WorldSculptV3Test {
         check(ServerSculptEngine.attributeFilter(d)==null,"invalid target rejects whole request");
     }
 
-    static void testTinker() {
+    static void testTinker() throws IllegalAccessException {
         for (Block block : List.of(Blocks.OAK_FENCE,Blocks.GLASS_PANE,Blocks.IRON_BARS,Blocks.COBBLESTONE_WALL)) {
             var initial=block.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,true);
             int combinations=block==Blocks.COBBLESTONE_WALL ? 81 : 16;
@@ -275,17 +275,23 @@ public final class WorldSculptV3Test {
             }
         }
         int wetCount = 0;
-        for (Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+        // Forge does not populate its live registry in the standalone JavaExec test.
+        Set<Block> vanilla = new HashSet<>();
+        for (var field : Blocks.class.getFields()) {
+            if (Block.class.isAssignableFrom(field.getType()) && java.lang.reflect.Modifier.isStatic(field.getModifiers()))
+                vanilla.add((Block) field.get(null));
+        }
+        for (Block block : vanilla) {
             for (var state : block.getStateDefinition().getPossibleStates()) {
                 if (!state.hasProperty(BlockStateProperties.WATERLOGGED)
-                        || !state.getValue(BlockStateProperties.WATERLOGGED) || state.getFluidState().isEmpty()) continue;
+                        || !state.getValue(BlockStateProperties.WATERLOGGED)) continue;
                 var dry = ServerStandaloneHandler.drained(state);
                 check(dry == state.setValue(BlockStateProperties.WATERLOGGED, false), "drain preserves all other properties");
                 check(ServerStandaloneHandler.drained(dry) == dry, "repeat drain");
                 wetCount++;
             }
         }
-        check(wetCount > 100, "registry traversal");
+        check(wetCount > 100, "vanilla traversal " + vanilla.size() + " blocks, " + wetCount + " wet states");
         check(ServerStandaloneHandler.drained(Blocks.WATER.defaultBlockState()).isAir(), "remove free water");
         check(ServerStandaloneHandler.drained(Blocks.BARREL.defaultBlockState()).is(Blocks.BARREL), "dry barrel");
         System.out.println("PASS drain preserves unrelated properties for " + wetCount + " wet states");
@@ -359,6 +365,11 @@ public final class WorldSculptV3Test {
         net.minecraft.server.Bootstrap.bootStrap();
         testTinker();
         testReplaySnapshots();
+        for (var mode : net.minecraft.world.level.GameType.values()) {
+            check(ServerEvents.placementMode(mode) == (mode == net.minecraft.world.level.GameType.CREATIVE
+                    || mode == net.minecraft.world.level.GameType.SURVIVAL), "quick build / projection mode " + mode);
+        }
+        System.out.println("PASS survival and creative placement only");
         testHudFrames();
         surveyTools();
         attributeTargets();

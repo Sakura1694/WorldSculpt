@@ -117,12 +117,14 @@ public final class QuickBuildUtil {
      */
     public static List<BlockPos> computeExtendWand(Level level, BlockPos clicked, Direction face, int maxCount) {
         if (level == null || clicked == null || face == null) return List.of();
+        if (!level.isInWorldBounds(clicked) || !level.isLoaded(clicked)) return List.of();
         BlockState seed = level.getBlockState(clicked);
         if (seed.isAir()) return List.of();
         Block targetBlock = seed.getBlock();
         int cap = Math.max(1, Math.min(MAX_EXTEND_WAND_BLOCKS, maxCount));
 
         BlockPos firstOut = clicked.relative(face);
+        if (!level.isInWorldBounds(firstOut) || !level.isLoaded(firstOut)) return List.of();
         BlockState firstOutState = level.getBlockState(firstOut);
         if (!firstOutState.isAir() && !firstOutState.canBeReplaced()) return List.of();
 
@@ -142,7 +144,7 @@ public final class QuickBuildUtil {
         while (!queue.isEmpty() && result.size() < cap) {
             BlockPos cur = queue.poll();
             BlockPos extruded = cur.relative(face);
-            if (!level.isInWorldBounds(extruded)) continue;
+            if (!level.isInWorldBounds(extruded) || !level.isLoaded(extruded)) continue;
             BlockState extSt = level.getBlockState(extruded);
             if (!extSt.isAir() && !extSt.canBeReplaced()) continue;
 
@@ -153,7 +155,7 @@ public final class QuickBuildUtil {
                 BlockPos next = cur.relative(d);
                 if (!visited.add(next)) continue;
                 if (next.distManhattan(clicked) > 32) continue;
-                if (level.getBlockState(next).is(targetBlock)) {
+                if (level.isInWorldBounds(next) && level.isLoaded(next) && level.getBlockState(next).is(targetBlock)) {
                     queue.add(next);
                 }
             }

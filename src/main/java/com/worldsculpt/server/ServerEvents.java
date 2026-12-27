@@ -9,6 +9,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -59,7 +60,12 @@ public final class ServerEvents {
         ServerSculptEngine.syncState(player, statusMsg, isError);
     }
 
+    static boolean placementMode(GameType mode) {
+        return mode == GameType.SURVIVAL || mode == GameType.CREATIVE;
+    }
+
     public static void handlePacket(ServerPlayer player, C2SActionPacket pkt) {
+        if (!player.isAlive() || player.isRemoved() || player.server.getPlayerList().getPlayer(player.getUUID()) != player) return;
         switch (pkt.action) {
             case SYNC_CAPABILITIES -> ServerStandaloneHandler.handleSyncCapabilities(player, pkt.data);
             case SET_GAMEMODE -> ServerStandaloneHandler.handleSetGamemode(player, pkt.data);
@@ -232,6 +238,15 @@ public final class ServerEvents {
     public void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         LargeEditScheduler.tick(event.getServer());
+    }
+
+    @SubscribeEvent
+    public void onDimensionChanged(PlayerEvent.PlayerChangedDimensionEvent event) {
+        if (event.getEntity() instanceof ServerPlayer sp) {
+            LargeEditScheduler.cleanupPlayer(sp.getUUID(), sp.getServer());
+            PENDING_BUCKET_OPS.remove(sp.getUUID());
+            ServerSculptEngine.clearDimensionSelection(sp);
+        }
     }
 
     @SubscribeEvent

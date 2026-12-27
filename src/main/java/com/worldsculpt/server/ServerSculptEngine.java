@@ -28,6 +28,7 @@ import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerChunkCache;
@@ -101,6 +102,16 @@ public final class ServerSculptEngine {
 
     public static PlayerSession getSession(ServerPlayer player) {
         return SESSIONS.computeIfAbsent(player.getUUID(), id -> new PlayerSession());
+    }
+
+    static void clearDimensionSelection(ServerPlayer player) {
+        PlayerSession session = SESSIONS.get(player.getUUID());
+        if (session == null) return;
+        session.region.clear();
+        session.pendingMoveSource = null;
+        session.moveDimension = null;
+        sendMagicPreview(player, session.region);
+        syncState(player, "", false);
     }
 
     public static void cleanupPlayer(UUID id) {
@@ -328,8 +339,10 @@ public final class ServerSculptEngine {
     }
 
     private static void handleSelectPoint(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
+        if (!d.contains("pos", Tag.TAG_LONG)) return;
         boolean primary = d.getBoolean("primary");
         BlockPos pos = BlockPos.of(d.getLong("pos"));
+        if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)) return;
         int magicOp = d.getInt("magicOp");
         boolean singleBlock = d.getBoolean("magicSingleBlock");
         if (d.contains("magicMode")) session.region.setMagicMode(d.getInt("magicMode"));
@@ -1340,8 +1353,13 @@ public final class ServerSculptEngine {
 
     private static void handleProjectionLoanPlace(ServerPlayer player, ServerLevel level, CompoundTag d) {
         if (level.getServer() == null) return;
+        if (!ServerEvents.placementMode(player.gameMode.getGameModeForPlayer())) {
+            syncState(player, "仅生存或创造模式可放置投影", true);
+            return;
+        }
         UUID pid = player.getUUID();
         String reqId = d.getString("reqId");
+        if (reqId.isBlank() || reqId.length() > 64 || (!d.contains("chain", Tag.TAG_LIST) && !d.contains("pos", Tag.TAG_LONG))) return;
         ProjectionLoanStorage loans = ProjectionLoanStorage.get(level.getServer());
 
         if (loans.isRequestReplayed(pid, reqId)) {
@@ -1388,8 +1406,8 @@ public final class ServerSculptEngine {
             return;
         }
 
-        if (!level.isLoaded(pos)) {
-            syncState(player, "目标区块尚未加载，无法放置方块", true);
+        if (!level.isLoaded(pos) || !level.getWorldBorder().isWithinBounds(pos) || !level.mayInteract(player, pos)) {
+            syncState(player, "目标区块尚未加载或无权在此放置", true);
             return;
         }
         if (loans.outstanding(level.dimension(),pos)) {
@@ -1565,8 +1583,10 @@ public final class ServerSculptEngine {
         int limit = Math.min(256, chainTag.size());
         for (int i = 0; i < limit; i++) {
             CompoundTag item = chainTag.getCompound(i);
+            if (!item.contains("pos", Tag.TAG_LONG)) continue;
             BlockPos bp = BlockPos.of(item.getLong("pos"));
-            if (!level.isInWorldBounds(bp) || !level.isLoaded(bp) || !seen.add(bp)) continue;
+            if (!level.isInWorldBounds(bp) || !level.isLoaded(bp) || !seen.add(bp)
+                    || !level.getWorldBorder().isWithinBounds(bp) || !level.mayInteract(player, bp)) continue;
             if (player.getEyePosition().distanceToSqr(bp.getX() + 0.5, bp.getY() + 0.5, bp.getZ() + 0.5) > maxReachSq) {
                 continue;
             }

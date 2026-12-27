@@ -380,11 +380,19 @@ public final class ServerStandaloneHandler {
      *   items via PlayerInventoryHelper (vanilla + PocketPages 3.1.2) and refunding any failed setBlock!
      */
     private static void handleQuickBuild(ServerPlayer player, CompoundTag tag) {
+        if (!ServerEvents.placementMode(player.gameMode.getGameModeForPlayer())) {
+            ServerEvents.syncPlayerState(player, "仅生存或创造模式可快捷建造", true);
+            return;
+        }
+        if (!tag.contains("posA", Tag.TAG_LONG) || !tag.contains("posB", Tag.TAG_LONG)) return;
         ServerLevel level = player.serverLevel();
         String mode = tag.getString("mode"); // "line", "plane", "extend_wand"
         BlockPos posA = BlockPos.of(tag.getLong("posA"));
         BlockPos posB = BlockPos.of(tag.getLong("posB"));
+        if (!level.isInWorldBounds(posA) || !level.isInWorldBounds(posB)) return;
         int faceOrd = tag.getInt("face");
+        if ("extend_wand".equals(mode) && (!canEdit(player, posA) || !tag.contains("face", Tag.TAG_INT)
+                || faceOrd < 0 || faceOrd >= net.minecraft.core.Direction.values().length)) return;
         net.minecraft.core.Direction face = (faceOrd >= 0 && faceOrd < net.minecraft.core.Direction.values().length)
                 ? net.minecraft.core.Direction.values()[faceOrd] : net.minecraft.core.Direction.UP;
 
@@ -429,7 +437,7 @@ public final class ServerStandaloneHandler {
             java.util.Random rnd = new java.util.Random();
             List<SculptHistory.BlockChange> changes = new ArrayList<>(rawTargets.size());
             for (BlockPos p : rawTargets) {
-                if (!level.isInWorldBounds(p) || !level.isLoaded(p)) continue;
+                if (!canEdit(player, p)) continue;
                 BlockState prev = level.getBlockState(p);
                 BlockState next = pattern != null ? pattern.sample(rnd) : singleState;
                 if (next == null || next.equals(prev)) continue;
@@ -546,11 +554,11 @@ public final class ServerStandaloneHandler {
     }
 
     static BlockState drained(BlockState state) {
-        if (state.getFluidState().isEmpty()) return state;
         if (state.hasProperty(BlockStateProperties.WATERLOGGED)) {
             return state.setValue(BlockStateProperties.WATERLOGGED, false);
         }
-        return state.hasBlockEntity() ? state : Blocks.AIR.defaultBlockState();
+        if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) return Blocks.AIR.defaultBlockState();
+        return state.hasBlockEntity() || state.getFluidState().isEmpty() ? state : Blocks.AIR.defaultBlockState();
     }
 
     private static void applySymmetrySet(ServerLevel level, BuilderCapabilities caps, BlockPos originPos,
