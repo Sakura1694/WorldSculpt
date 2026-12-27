@@ -489,13 +489,13 @@ public final class ServerSculptEngine {
             if (st.isAir()) return;
             if (!filters.isEmpty() && !filters.contains(st.getBlock())) return;
             Property prop = st.getBlock().getStateDefinition().getProperty(propName);
-            if (prop == null || !st.hasProperty(prop)) return;
+            if (prop == null || !st.hasProperty(prop) || !com.worldsculpt.common.BlockTinker.editable(prop)) return;
+            if (!level.getWorldBorder().isWithinBounds(bp) || !level.mayInteract(player,bp)) return;
             Optional parsedVal = prop.getValue(propValStr);
             if (parsedVal.isPresent()) {
                 BlockState next = st.setValue(prop, (Comparable) parsedVal.get());
                 if (next != st) {
-                    CompoundTag be = st.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, bp) : null;
-                    batch.setBlock(bp, next, be);
+                    batch.editProperties(bp,next);
                 }
             }
         });
@@ -579,7 +579,9 @@ public final class ServerSculptEngine {
                 if (preserveStates) {
                     next = copyMatchingProperties(oldState, next);
                 }
-                if (batch.setBlock(bp, next) && reconnectList != null && !noUpdates && hasConnectableProperty(next)) {
+                boolean changed=oldState.is(next.getBlock()) && oldState.hasBlockEntity()
+                        ? batch.editProperties(bp,next) : batch.setBlock(bp,next);
+                if (changed && reconnectList != null && !noUpdates && hasConnectableProperty(next)) {
                     reconnectList.add(bp.immutable());
                 }
             }
@@ -595,7 +597,8 @@ public final class ServerSculptEngine {
                     updated = updated.updateShape(dir, level.getBlockState(nbPos), level, bp, nbPos);
                 }
                 if (updated != cur) {
-                    batch.setBlock(bp, updated);
+                    if (cur.is(updated.getBlock())) batch.editProperties(bp,updated);
+                    else batch.setBlock(bp,updated);
                 }
             }
         }
@@ -1933,7 +1936,7 @@ public final class ServerSculptEngine {
                 } else if (clearWaterlogged
                         && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)
                         && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) {
-                    if (batch.drainWaterlogged(cur, st.setValue(
+                    if (batch.editProperties(cur, st.setValue(
                             net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false))) drained++;
                 }
 

@@ -139,6 +139,7 @@ public final class ClientState {
 
     // Replace scan state & Batch Attribute scan state
     public long scanTotalVolume = 0L;
+    public boolean replaceTargetsChanged;
     public boolean scanSampled = false;
     public List<S2CSelectionScanPacket.BlockCount> scannedBlocks = new ArrayList<>();
     public final Set<String> selectedReplaceSources = new LinkedHashSet<>();
@@ -321,7 +322,12 @@ public final class ClientState {
     public Vec3 lockedDisplayPreviewTarget = Vec3.ZERO;
 
     // Tinker property index
-    public int tinkerPropIndex = 0;
+    final TinkerControl tinker = new TinkerControl();
+
+    public boolean tinkering() {
+        return caps.tinker && toolMode==ToolMode.NORMAL && quickBuildMode==QUICK_NONE
+                && !displayPreviewActive && !ClientProjection.get().positioningMode;
+    }
 
     // Persistent UI memory (prevents sub-tabs from resetting on screen reopen!)
     public int lastTab = 0;
@@ -831,6 +837,7 @@ public final class ClientState {
     }
 
     public void resetOnDisconnect() {
+        tinker.reset();
         stopQuickTool();
         serverSynced = false;
         hasSelection = false;
@@ -868,6 +875,7 @@ public final class ClientState {
         liveMeshDirty = true;
         scannedBlocks.clear();
         selectedReplaceSources.clear();
+        replaceTargetsChanged=false;
         selectionAttrEntries.clear();
     }
 
@@ -892,6 +900,7 @@ public final class ClientState {
         this.schematics = new ArrayList<>(pkt.schematics);
         this.historyEntries = new ArrayList<>(pkt.historyEntries);
         this.caps.readFromTag(pkt.capabilitiesTag);
+        if (!caps.tinker) tinker.reset();
         this.missingBlocks.clear();
         if (pkt.capabilitiesTag != null && pkt.capabilitiesTag.contains("wsMissingBlocks", 9)) {
             net.minecraft.nbt.ListTag ml = pkt.capabilitiesTag.getList("wsMissingBlocks", 8);
@@ -937,7 +946,10 @@ public final class ClientState {
         this.scannedBlocks = new ArrayList<>(pkt.entries);
         Set<String> validIds = new LinkedHashSet<>();
         for (S2CSelectionScanPacket.BlockCount bc : pkt.entries) validIds.add(bc.blockId());
-        this.selectedReplaceSources.retainAll(validIds);
+        // An empty replacement mask means every non-air block. A refresh must never broaden scope.
+        if (this.selectedReplaceSources.retainAll(validIds)) replaceTargetsChanged=true;
+        if (Minecraft.getInstance().screen instanceof com.worldsculpt.client.gui.WorldSculptScreen screen)
+            screen.refreshReplacement();
     }
 
     public void applySelectionAttrs(S2CSelectionAttrsPacket pkt) {

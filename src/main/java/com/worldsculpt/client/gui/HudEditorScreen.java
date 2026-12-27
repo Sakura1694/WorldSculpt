@@ -1,6 +1,7 @@
 package com.worldsculpt.client.gui;
 
 import com.worldsculpt.client.ClientState;
+import com.worldsculpt.client.HudFrame;
 import com.worldsculpt.client.HudControlLayout;
 import com.worldsculpt.client.CompassHudRenderer;
 import com.worldsculpt.client.PaletteStorage;
@@ -29,9 +30,7 @@ public final class HudEditorScreen extends Screen {
     private double dragOffsetY = 0;
     private boolean compassSnappedCenter = false;
 
-    private static final int SAMPLE_W = 216;
-    private static final int SAMPLE_H_FULL = 56;
-    private static final int SAMPLE_H_MIN = 44;
+    private static final int SAMPLE_W=HudFrame.WIDTH;
 
     public HudEditorScreen(@Nullable Screen parent) {
         super(Component.literal("HUD 与指南针自由编辑器"));
@@ -44,7 +43,7 @@ public final class HudEditorScreen extends Screen {
     }
 
     private int sampleHeight(PaletteStorage.StorageData cfg) {
-        return cfg.hudMinimal ? SAMPLE_H_MIN : SAMPLE_H_FULL;
+        return HudFrame.baseHeight(cfg)+(ClientState.get().biomeOverlayEnabled ? 15 : 0);
     }
 
     private HudControlLayout controls;
@@ -81,11 +80,11 @@ public final class HudEditorScreen extends Screen {
             cfg.hudScale = Math.min(1.6f, Math.round((cfg.hudScale + 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        addGlassBtn("透明-", false, () -> {
+        addGlassBtn("底色-", false, () -> {
             cfg.hudAlpha = Math.max(0.0f, Math.round((cfg.hudAlpha - 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
-        addGlassBtn("透明+", false, () -> {
+        addGlassBtn("底色+", false, () -> {
             cfg.hudAlpha = Math.min(1.0f, Math.round((cfg.hudAlpha + 0.1f) * 10f) / 10f);
             PaletteStorage.save();
         });
@@ -143,25 +142,14 @@ public final class HudEditorScreen extends Screen {
         });
     }
 
+    private HudFrame frame() {
+        var cfg=PaletteStorage.get();
+        return HudFrame.fit(cfg,width,height,sampleHeight(cfg),HudFrame.effectsBottom(Minecraft.getInstance()));
+    }
+
     private int[] computeHudPreviewRect() {
-        PaletteStorage.StorageData cfg = PaletteStorage.get();
-        int scaledW = Math.round(SAMPLE_W * cfg.hudScale);
-        int scaledH = Math.round(sampleHeight(cfg) * cfg.hudScale);
-        int x, y;
-        if (cfg.hudUseCustomPos) {
-            x = Math.round(cfg.hudRelX * width);
-            y = Math.round(cfg.hudRelY * height);
-        } else {
-            switch (cfg.hudPosition) {
-                case 1 -> { x = width - scaledW - 8; y = 8; }
-                case 2 -> { x = width - scaledW - 8; y = height - scaledH - 8; }
-                case 3 -> { x = 8; y = height - scaledH - 8; }
-                default -> { x = 112; y = 8; }
-            }
-        }
-        x = Math.max(2, Math.min(Math.max(2, width - scaledW - 2), x));
-        y = Math.max(2, Math.min(Math.max(2, height - scaledH - 2), y));
-        return new int[]{x, y, scaledW, scaledH};
+        var r=frame();
+        return new int[]{r.x(),r.y(),r.width(),r.height()};
     }
 
     @Override
@@ -215,8 +203,8 @@ public final class HudEditorScreen extends Screen {
                 return true;
             }
             if (dragTarget == DragTarget.HUD) {
-                int scaledW = Math.round(SAMPLE_W * cfg.hudScale);
-                int scaledH = Math.round(sampleHeight(cfg) * cfg.hudScale);
+                var r=frame();
+                int scaledW=r.width(), scaledH=r.height();
                 float nx = (float) Math.max(2.0, Math.min(Math.max(2.0, width - scaledW - 2), mx - dragOffsetX));
                 float ny = (float) Math.max(2.0, Math.min(Math.max(2.0, height - scaledH - 2), my - dragOffsetY));
                 cfg.hudUseCustomPos = true;
@@ -269,7 +257,8 @@ public final class HudEditorScreen extends Screen {
         int sampleH = sampleHeight(cfg);
         g.pose().pushPose();
         g.pose().translate(r[0], r[1], 0);
-        g.pose().scale(cfg.hudScale, cfg.hudScale, 1.0f);
+        float fitScale=frame().scale();
+        g.pose().scale(fitScale,fitScale,1);
 
         int alphaByte = Math.round(cfg.hudAlpha * 255f) & 0xFF;
         int bgCol = (alphaByte << 24) | 0x101622;
@@ -280,11 +269,12 @@ public final class HudEditorScreen extends Screen {
 
         ClientState st = ClientState.get();
         g.drawString(font, "塑界工坊 | " + st.toolMode.label + (cfg.hudVisible ? "" : " (已隐藏)"), 8, 5, st.toolMode.accentColor, false);
-        g.drawString(font, "材质: " + st.getActivePatternLabel(), 8, 17, 0xFFEAF2FA, false);
-        g.drawString(font, String.format("缩放 %.1fx | 透明 %d%% | 拖拽移动", cfg.hudScale, Math.round(cfg.hudAlpha * 100f)), 8, 29, 0xFF5AE2FF, false);
+        g.drawString(font, font.plainSubstrByWidth("材质  " + st.getActivePatternLabel(),SAMPLE_W-18), 8, 20, 0xFFEAF2FA, false);
+        g.drawString(font, String.format("实际缩放 %.2fx · 不透明度 %d%% · 拖动调整位置", fitScale, Math.round(cfg.hudAlpha * 100f)), 8, 36, 0xFF5AE2FF, false);
         if (!cfg.hudMinimal) {
-            g.drawString(font, "§7快捷键提示行（开启「极简HUD」可隐藏）", 8, 42, 0xFF8EA4C0, false);
+            g.drawString(font, "§7快捷键提示行（开启「极简HUD」可隐藏）", 8, 52, 0xFF8EA4C0, false);
         }
+        if (st.biomeOverlayEnabled) g.drawString(font,"群系信息",8,sampleH-12,0xFFA3D6E5,false);
         g.pose().popPose();
 
         // 3. Sleek dark-glass bottom control bar
@@ -293,7 +283,7 @@ public final class HudEditorScreen extends Screen {
         g.fill(barX, barY, barX + barW, barY + barH, 0xDF0E141E);
         g.fill(barX, barY, barX + barW, barY + 1, 0x995AE2FF);
         g.renderOutline(barX, barY, barW, barH, 0xAA2B405C);
-        String info = String.format("HUD 与指南针编辑  |  缩放 %.1fx  |  透明 %d%%  |  直接拖拽上方任意卡片调整位置",
+        String info = String.format("HUD 与指南针编辑  |  缩放 %.1fx  |  底色 %d%%  |  直接拖拽上方任意卡片调整位置",
                 cfg.hudScale, Math.round(cfg.hudAlpha * 100f));
         if (font.width(info) > barW - 10) info = "HUD 与指南针 · 拖动卡片调整位置";
         g.drawCenteredString(font, info, width / 2, barY + 5, 0xFFE8F4FF);

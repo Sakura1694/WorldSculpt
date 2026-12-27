@@ -3,6 +3,9 @@ package com.worldsculpt.server;
 import com.worldsculpt.client.CuboidMeasure;
 import com.worldsculpt.client.SurveyRuler;
 import com.worldsculpt.client.LightSurvey;
+import com.worldsculpt.client.HudFrame;
+import com.worldsculpt.client.PaletteStorage;
+import com.worldsculpt.client.CompassHudRenderer;
 import com.worldsculpt.network.S2CSelectionAttrsPacket;
 import com.worldsculpt.network.S2CSelectionAttrsPacket.AttrBlockEntry;
 import com.worldsculpt.common.BrushShape;
@@ -232,9 +235,75 @@ public final class WorldSculptV3Test {
         check(ServerSculptEngine.attributeFilter(d)==null,"invalid target rejects whole request");
     }
 
+    static void testTinker() {
+        for (Block block : List.of(Blocks.OAK_FENCE,Blocks.GLASS_PANE,Blocks.IRON_BARS,Blocks.COBBLESTONE_WALL)) {
+            var initial=block.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED,true);
+            int combinations=block==Blocks.COBBLESTONE_WALL ? 81 : 16;
+            check(BlockTinker.keys(initial).get(0).equals(BlockTinker.LINKS),"links first");
+            var current=initial;
+            Set<net.minecraft.world.level.block.state.BlockState> seen=new HashSet<>();
+            for (int n=0;n<combinations;n++) {
+                check(seen.add(current),"no two-state loop "+block);
+                check(current.getValue(BlockStateProperties.WATERLOGGED),"preserves water");
+                check(BlockTinker.describe(current,BlockTinker.LINKS).contains("/"+combinations),"localized combination count");
+                var next=BlockTinker.cycle(current,BlockTinker.LINKS,false);
+                check(BlockTinker.cycle(next,BlockTinker.LINKS,true)==current,"inverse");
+                current=next;
+            }
+            check(current==initial,"wrap");
+            for (String side:List.of("north","east","south","west")) {
+                var next=BlockTinker.cycle(initial,side,false);
+                check(next!=initial,"side changed");
+                for (var prop:initial.getProperties()) if (!prop.getName().equals(side))
+                    check(next.getValue(prop).equals(initial.getValue(prop)),"isolated property");
+            }
+        }
+        check(BlockTinker.keys(Blocks.STONE.defaultBlockState()).isEmpty(),"stone");
+        check(BlockTinker.keys(Blocks.OAK_STAIRS.defaultBlockState()).get(0).equals("facing"),"stairs");
+        check(BlockTinker.keys(Blocks.OAK_LOG.defaultBlockState()).get(0).equals("axis"),"log");
+        check(!BlockTinker.keys(Blocks.OAK_DOOR.defaultBlockState()).contains("half"),"door partner");
+        check(!BlockTinker.keys(Blocks.CHEST.defaultBlockState()).contains("type"),"chest partner");
+        var fence=Blocks.OAK_FENCE.defaultBlockState();
+        check(BlockTinker.cycle(fence,"invalid",false)==fence,"unknown key");
+        for (Block block : List.of(Blocks.OAK_LOG,Blocks.OAK_SLAB,Blocks.OAK_STAIRS,Blocks.STONE_BUTTON,Blocks.OAK_DOOR)) {
+            var initial=block.defaultBlockState();
+            for (String key:BlockTinker.keys(initial)) {
+                var current=initial;
+                for (int i=0;i<block.getStateDefinition().getProperty(key).getPossibleValues().size();i++)
+                    current=BlockTinker.cycle(current,key,false);
+                check(current==initial,"ordinary cycle "+key);
+            }
+        }
+        System.out.println("PASS tinker links, inverse, waterlogging, independent sides, structures and normal properties");
+    }
+
+    static void testHudFrames() {
+        var cfg=new PaletteStorage.StorageData();
+        int checked=0;
+        for (int width:new int[]{320,360,480,854,1920}) for(int height:new int[]{240,270,480,1080})
+        for(int corner=0;corner<4;corner++) for(int scale=6;scale<=16;scale++)
+        for(boolean minimal:new boolean[]{true,false}) for (boolean custom:new boolean[]{true,false}) {
+            cfg.hudPosition=corner;
+            cfg.hudScale=scale/10f;
+            cfg.hudMinimal=minimal;
+            cfg.hudUseCustomPos=custom;
+            cfg.hudRelX=.99f;
+            cfg.hudRelY=.98f;
+            var r=HudFrame.fit(cfg,width,height,HudFrame.baseHeight(cfg)+15,56);
+            check(r.x()>=2 && r.y()>=2 && r.x()+r.width()<=width-2 && r.y()+r.height()<=height-2,"HUD bounds");
+            int[] compass=CompassHudRenderer.computeBounds(width,height,cfg);
+            if (!custom) check(r.y()>=compass[1]+compass[3] || r.x()>=compass[0]+compass[2]
+                    || r.x()+r.width()<=compass[0],"automatic HUD avoids compass");
+            checked++;
+        }
+        System.out.println("PASS HUD geometry "+checked+" layouts");
+    }
+
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        testTinker();
+        testHudFrames();
         surveyTools();
         attributeTargets();
         System.out.println("4.1 survey, 12 edge centers, lighting and batch targets passed");
@@ -495,11 +564,11 @@ public final class WorldSculptV3Test {
                 "spiral on-axis radOff push: " + onAxis0.position());
 
         // v4.0.0: BlockAttributeLocalization Chinese dictionary, CompassHudRenderer 3 content modes & bounds, PaletteStorage defaults
-        check("含水".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropName("waterlogged"))
-                && "红石强度".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropName("power"))
-                && "内角左".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("shape", "inner_left"))
-                && "双层".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("type", "double"))
-                && "4 (90°)".equals(com.worldsculpt.client.BlockAttributeLocalization.translatePropValue("rotation", "4")),
+        check("含水".equals(com.worldsculpt.common.BlockAttributeLocalization.translatePropName("waterlogged"))
+                && "红石强度".equals(com.worldsculpt.common.BlockAttributeLocalization.translatePropName("power"))
+                && "内角左".equals(com.worldsculpt.common.BlockAttributeLocalization.translatePropValue("shape", "inner_left"))
+                && "双层".equals(com.worldsculpt.common.BlockAttributeLocalization.translatePropValue("type", "double"))
+                && "4 (90°)".equals(com.worldsculpt.common.BlockAttributeLocalization.translatePropValue("rotation", "4")),
                 "BlockAttributeLocalization translations");
 
         check("北(-Z)".equals(com.worldsculpt.client.CompassHudRenderer.getCardinalLabel(0, com.worldsculpt.client.CompassHudRenderer.CONTENT_BOTH))

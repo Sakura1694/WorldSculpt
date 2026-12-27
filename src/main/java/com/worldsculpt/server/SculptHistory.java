@@ -806,7 +806,7 @@ public final class SculptHistory {
         }
 
         /** Change only the state of a live container, without clearing its inventory or capabilities. */
-        boolean drainWaterlogged(BlockPos pos, BlockState dry) {
+        boolean editProperties(BlockPos pos, BlockState dry) {
             BlockState old = level.getBlockState(pos);
             if (!old.is(dry.getBlock()) || old == dry || count >= MAX_CHANGED_BLOCKS) return false;
             if (!old.hasBlockEntity()) return setBlock(pos, dry);
@@ -815,7 +815,7 @@ public final class SculptHistory {
             posArr[count] = pos.asLong();
             oldIdxArr[count] = internPalette(palette, paletteLookup, old);
             newIdxArr[count++] = internPalette(palette, paletteLookup, dry);
-            // Replay the property only. Inventory changes made after draining must survive undo.
+            // Replay the property only. Inventory changes made after the edit must survive undo.
             return true;
         }
 

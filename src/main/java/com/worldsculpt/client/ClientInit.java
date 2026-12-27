@@ -251,6 +251,7 @@ public final class ClientInit {
             if (state.lightOverlayEnabled) state.lightSurvey.tick(mc.level, mc.player.blockPosition(), PaletteStorage.get());
             else state.lightSurvey.reset();
             state.ruler.tick(mc.level.dimension(), mc.options.keyUse.isDown());
+            if (!mc.options.keyUse.isDown()) state.tinker.release();
             if (!state.measuring() && state.quickBuildMode == ClientState.QUICK_RULER) state.stopQuickTool();
             ClientProjection.get().clientTick();
 
@@ -967,6 +968,8 @@ public final class ClientInit {
 
         @SubscribeEvent
         public void onMouseButton(InputEvent.MouseButton.Pre event) {
+            if (event.getAction()==GLFW.GLFW_RELEASE && Minecraft.getInstance().options.keyUse.matchesMouse(event.getButton()))
+                ClientState.get().tinker.release();
             if (event.getAction() != GLFW.GLFW_PRESS) return;
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null || mc.screen != null) return;
@@ -1098,7 +1101,7 @@ public final class ClientInit {
                 return;
             }
 
-            if (event.isUseItem() && event.getHand()==net.minecraft.world.InteractionHand.MAIN_HAND && !mc.player.isShiftKeyDown()) {
+            if (!state.tinkering() && event.isUseItem() && event.getHand()==net.minecraft.world.InteractionHand.MAIN_HAND && !mc.player.isShiftKeyDown()) {
                 int id=state.aimedSwitch();
                 if (id>=0) {
                     CompoundTag t=new CompoundTag();
@@ -1428,19 +1431,11 @@ public final class ClientInit {
                     }
                 }
 
-                if (state.caps.tinker && hit != null) {
+                if (state.tinkering() && hit != null) {
                     event.setCanceled(true);
-                    event.setSwingHand(true);
-                    if (mc.player.isShiftKeyDown()) {
-                        state.tinkerPropIndex++;
-                        state.showToast("切换微调属性槽 #" + (state.tinkerPropIndex + 1), false);
-                        return;
-                    }
-                    CompoundTag t = new CompoundTag();
-                    t.putString("op", "tinker");
-                    t.putLong("pos", hit.getBlockPos().asLong());
-                    t.putInt("propIdx", state.tinkerPropIndex);
-                    SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.BUILDER_CLICK_OP, t));
+                    boolean main=event.getHand()==net.minecraft.world.InteractionHand.MAIN_HAND;
+                    event.setSwingHand(main && !Screen.hasShiftDown());
+                    if (main) state.tinker.use(state,hit.getBlockPos(),mc.level.getBlockState(hit.getBlockPos()));
                     return;
                 }
 
@@ -1733,7 +1728,7 @@ public final class ClientInit {
                     || state.caps.infiniteReach || state.caps.tinker || state.caps.noUpdates
                     || state.caps.forcePlace || state.caps.replaceMode || state.caps.bulldozer || state.caps.symmetryEnabled;
             PaletteStorage.StorageData cfg = PaletteStorage.get();
-            if (!state.measuring() && state.aimedSwitch()>=0)
+            if (!state.measuring() && !state.tinkering() && state.aimedSwitch()>=0)
                 event.getGuiGraphics().drawCenteredString(mc.font,"右键开关",mc.getWindow().getGuiScaledWidth()/2,
                         mc.getWindow().getGuiScaledHeight()-64,0xc0dcffff);
             boolean showCard = state.toolMode != ClientState.ToolMode.NORMAL || state.hasSelection || anyCapOn
@@ -1856,7 +1851,7 @@ public final class ClientInit {
             }
 
             if (showCard && cfg.hudVisible) {
-                int w = 262;
+                int w = HudFrame.WIDTH;
                 java.util.List<net.minecraft.util.FormattedCharSequence> invalidLines = java.util.List.of();
                 if (state.placePreviewInvalid) {
                     String reasonTag = (state.placePreviewInvalidReason != null && !state.placePreviewInvalidReason.isEmpty())
@@ -1864,35 +1859,13 @@ public final class ClientInit {
                     String warnText = "§c位置不合法" + reasonTag + "，若有需求请打开操作优化的强制放置功能";
                     invalidLines = font.split(net.minecraft.network.chat.Component.literal(warnText), w - 16);
                 }
-                int baseH = cfg.hudMinimal ? 52 : 66;
+                int baseH = HudFrame.baseHeight(cfg);
                 int biomeH = state.biomeOverlayEnabled ? 15 : 0;
                 int warnH = invalidLines.isEmpty() ? 0 : (invalidLines.size() * 10 + 7);
                 int h = baseH + biomeH + warnH;
-                float scale = Math.max(0.6f, Math.min(1.6f, cfg.hudScale));
-                int scaledW = Math.round(w * scale);
-                int scaledH = Math.round(h * scale);
-                int x, y;
-                if (cfg.hudUseCustomPos) {
-                    x = Math.round(cfg.hudRelX * screenW);
-                    y = Math.round(cfg.hudRelY * screenH);
-                } else {
-                    switch (cfg.hudPosition) {
-                        case 1 -> {
-                            x = screenW - scaledW - 10;
-                            boolean hasB = false, hasH = false;
-                            for (MobEffectInstance eff : mc.player.getActiveEffects()) {
-                                if (!eff.showIcon()) continue;
-                                if (eff.getEffect().isBeneficial()) hasB = true; else hasH = true;
-                            }
-                            y = hasH ? 56 : (hasB ? 32 : 10);
-                        }
-                        case 2 -> { x = screenW - scaledW - 10; y = screenH - scaledH - 10; }
-                        case 3 -> { x = 10; y = screenH - scaledH - 10; }
-                        default -> { x = Math.min(112, Math.max(8, screenW - scaledW - 8)); y = 8; }
-                    }
-                }
-                x = Math.max(2, Math.min(Math.max(2, screenW - scaledW - 2), x));
-                y = Math.max(2, Math.min(Math.max(2, screenH - scaledH - 2), y));
+                var frame=HudFrame.fit(cfg,screenW,screenH,h,HudFrame.effectsBottom(mc));
+                int x=frame.x(), y=frame.y();
+                float scale=frame.scale();
 
                 gg.pose().pushPose();
                 gg.pose().translate(x, y, 0);
@@ -1918,7 +1891,9 @@ public final class ClientInit {
                 String dirBadge = ClientState.formatDirectionCN(mc.player.getDirection());
                 gg.drawString(font, "塑界工坊 §7" + dirBadge, 9, 6, 0xFFE8F1FF, false);
                 String modeLabel;
-                if (state.displaySpiralPreviewActive) {
+                if (state.tinkering()) {
+                    modeLabel = "[方块微调]";
+                } else if (state.displaySpiralPreviewActive) {
                     modeLabel = "[实体螺旋预览]";
                 } else if (state.quickBuildMode == ClientState.QUICK_LINE) {
                     modeLabel = "[快捷拉线]";
@@ -2109,6 +2084,7 @@ public final class ClientInit {
         }
 
         private String buildHudInfoLine(ClientState s) {
+            if (s.tinkering()) return s.tinker.info(s);
             ClientProjection proj = ClientProjection.get();
             if (!s.displayPreviewActive && !s.hasSelectedDisplays() && proj.active && proj.positioningMode) {
                 return "投影定位: " + proj.name + " | 转" + (proj.rotY * 90) + "°"
@@ -2222,7 +2198,7 @@ public final class ClientInit {
             if (s.caps.replaceMode) sb.append("替换 ");
             if (s.caps.bulldozer) sb.append(s.caps.bulldozerSameBlockOnly ? "推土(同材) " : "推土 ");
             if (s.caps.fluidInteract) sb.append("流体 ");
-            if (s.placePreviewEnabled) sb.append("放置预览 ");
+            if (s.placePreviewEnabled && !s.tinkering()) sb.append("放置预览 ");
             if (s.caps.symmetryEnabled) sb.append(s.caps.symmetryHalfOffset ? "对称(缝) " : "对称 ");
             if (s.lightOverlayEnabled) sb.append("光照 ");
             if (s.biomeOverlayEnabled) sb.append("群系界 ");
@@ -2230,6 +2206,8 @@ public final class ClientInit {
         }
 
         private String buildHudHintLine(ClientState s) {
+            if (s.tinkering()) return "右键改值 · Shift+右键换属性 · Ctrl 反向";
+            if (s.measuring()) return s.ruler.locked() ? "左键退一步 · Shift+右键转选区" : "右键定点 · 左键退一步";
             ClientProjection proj = ClientProjection.get();
             String guiK = SculptKeybinds.shortNameOr(SculptKeybinds.OPEN_GUI, "面板");
             String rotK = buildRotKeyPair();

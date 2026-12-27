@@ -93,7 +93,7 @@ public final class WorldPreviewRenderer {
         boolean hasAnyVisual = state.hasSelection || state.pos1 != null
                 || state.toolMode != ClientState.ToolMode.NORMAL
                 || state.caps.symmetryEnabled
-                || state.placePreviewEnabled
+                || state.placePreviewEnabled || state.tinkering()
                 || state.caps.fluidInteract
                 || state.caps.fullHitbox
                 || state.lightOverlayEnabled
@@ -158,7 +158,7 @@ public final class WorldPreviewRenderer {
             renderSymmetryGuide(poseStack, buffers, mc, state, overlayBoxes);
         }
         if (state.toolMode == ClientState.ToolMode.NORMAL && state.quickBuildMode == ClientState.QUICK_NONE
-                && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract || state.caps.fullHitbox)) {
+                && (state.caps.symmetryEnabled || state.placePreviewEnabled || state.caps.fluidInteract || state.caps.fullHitbox || state.tinkering())) {
             renderNormalBuildPreviews(poseStack, projMat, buffers, mc, state, overlayBoxes);
         }
 
@@ -1405,6 +1405,12 @@ public final class WorldPreviewRenderer {
         BlockHitResult solidHit = state.caps.fullHitbox
                 ? ClientState.raytraceBlockFullHitbox(reach)
                 : ClientState.raytraceBlock(reach);
+        if (state.tinkering() && solidHit != null) {
+            BlockPos p=solidHit.getBlockPos();
+            drawWireBox(ps,lines,p.getX()-.003,p.getY()-.003,p.getZ()-.003,
+                    p.getX()+1.003,p.getY()+1.003,p.getZ()+1.003,.35f,.94f,1f,.95f);
+            return;
+        }
         boolean aimedFullHitboxDecor = state.caps.fullHitbox && solidHit != null && !aimedFluid
                 && ClientState.isFullHitboxDecorativeBlock(mc.level.getBlockState(solidHit.getBlockPos()), mc.level, solidHit.getBlockPos());
         if (aimedFullHitboxDecor) {

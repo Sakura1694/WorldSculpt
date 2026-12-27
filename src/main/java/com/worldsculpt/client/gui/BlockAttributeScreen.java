@@ -2,7 +2,7 @@ package com.worldsculpt.client.gui;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.worldsculpt.client.BlockAttributeLocalization;
+import com.worldsculpt.common.BlockAttributeLocalization;
 import com.worldsculpt.client.ClientState;
 import com.worldsculpt.client.PaletteStorage;
 import com.worldsculpt.common.DoorLayout;
@@ -244,7 +244,8 @@ public class BlockAttributeScreen extends Screen {
         if (singleState == null) return;
         boolean door = singleState.getBlock() instanceof DoorBlock;
         List<Property<?>> props = new ArrayList<>(singleState.getProperties());
-        if (door) props.remove(DoorBlock.HALF);
+        if (displayId < 0) props.removeIf(p -> !com.worldsculpt.common.BlockTinker.editable(p));
+        else if (door) props.remove(DoorBlock.HALF);
 
         int maxVis = 7;
         int maxScroll = Math.max(0, props.size() - maxVis);
@@ -350,6 +351,7 @@ public class BlockAttributeScreen extends Screen {
         for (var e : selected) {
             BlockState st = batchSamples.computeIfAbsent(e.blockId(), k -> ClientState.parseBlockState(e.sampleStateStr()));
             for (Property<?> p : st.getProperties()) {
+                if (!com.worldsculpt.common.BlockTinker.editable(p)) continue;
                 propMap.putIfAbsent(p.getName(), p);
                 defaultValMap.putIfAbsent(p.getName(), propertyValueName(p, st.getValue(p)));
             }
@@ -375,7 +377,8 @@ public class BlockAttributeScreen extends Screen {
                     if (!targets.isEmpty() && !targets.contains(entry.getKey())) continue;
                     BlockState st = entry.getValue();
                     Property<?> property = st.getBlock().getStateDefinition().getProperty(prop.getName());
-                    if (property != null && sampleId.isEmpty()) sampleId = entry.getKey();
+                    if (property==null || !com.worldsculpt.common.BlockTinker.editable(property)) continue;
+                    if (sampleId.isEmpty()) sampleId = entry.getKey();
                     entry.setValue(updateSample(st, property, nextVal));
                 }
                 CompoundTag t = new CompoundTag();
@@ -700,6 +703,7 @@ public class BlockAttributeScreen extends Screen {
         }
         t.putBoolean("doubleDoor", doubleDoor);
         t.putLong("pos", targetPos.asLong());
+        t.putString("expectedBlock", BlockStateParser.serialize(original));
         t.putString("state", BlockStateParser.serialize(singleState));
         SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.EDIT_BLOCK_STATE, t));
     }

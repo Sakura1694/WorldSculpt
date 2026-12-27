@@ -1,4 +1,4 @@
-package com.worldsculpt.client;
+package com.worldsculpt.common;
 
 import java.util.Map;
 

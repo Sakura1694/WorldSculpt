@@ -2,6 +2,7 @@ package com.worldsculpt.server;
 
 import com.worldsculpt.WorldSculptMod;
 import com.worldsculpt.common.BuilderCapabilities;
+import com.worldsculpt.common.BlockTinker;
 import com.worldsculpt.common.TransformUtil;
 import com.worldsculpt.network.S2CDisplayStatePacket;
 import com.worldsculpt.network.SculptNetwork;
@@ -138,6 +139,66 @@ public final class ServerStandaloneHandler {
         }
     }
 
+    private static boolean canEdit(ServerPlayer player, BlockPos pos) {
+        ServerLevel level = player.serverLevel();
+        return level.isInWorldBounds(pos) && level.isLoaded(pos)
+                && level.getWorldBorder().isWithinBounds(pos) && level.mayInteract(player,pos);
+    }
+
+    private static boolean stillMatches(BlockState current, CompoundTag tag) {
+        return !tag.contains("expectedBlock") || BlockStateParser.serialize(current).equals(tag.getString("expectedBlock"));
+    }
+
+    private static boolean structureChanged(BlockState old, BlockState next) {
+        if (!old.is(next.getBlock())) return false;
+        for (var property : old.getProperties()) {
+            if (!BlockTinker.editable(property) && !old.getValue(property).equals(next.getValue(property))) return true;
+        }
+        return false;
+    }
+
+    // Attribute edits change state in place. Raw replacement clears block entities and can empty
+    // a mirrored chest. Replay state only so later inventory changes survive undo and redo.
+    private static void editState(ServerPlayer player, BlockPos pos, BlockState current, BlockState next,
+                                  boolean pair, String label, String message) {
+        if (current.getBlock() instanceof DoorBlock && !current.hasBlockEntity()) {
+            editDoor(player,pos,current,next,pair);
+            return;
+        }
+        ServerLevel level=player.serverLevel();
+        var caps=ServerEvents.getCaps(player);
+        List<SculptHistory.BlockChange> edits=new ArrayList<>();
+        edits.add(new SculptHistory.BlockChange(pos,current,null,next,null));
+        for (var target : caps.computeSymmetryTargets(pos)) {
+            if (!canEdit(player,target.pos())) {
+                ServerEvents.syncPlayerState(player,"对称位置不可编辑，未作修改",true);
+                return;
+            }
+            var old=level.getBlockState(target.pos());
+            if (!old.is(current.getBlock()) && (!old.isAir() || next.hasBlockEntity())) {
+                ServerEvents.syncPlayerState(player,"对称位置已有其他方块，未作修改",true);
+                return;
+            }
+            var mirror=TransformUtil.transformBlockState(next,target.rotYSteps(),target.flipX(),target.flipZ(),target.flipY());
+            if (structureChanged(old,mirror)) {
+                ServerEvents.syncPlayerState(player,"对称位置的多格结构不匹配，未作修改",true);
+                return;
+            }
+            edits.add(new SculptHistory.BlockChange(target.pos(),old,null,mirror,null));
+        }
+        int flags=caps.noUpdates ? Block.UPDATE_CLIENTS|Block.UPDATE_KNOWN_SHAPE : Block.UPDATE_ALL;
+        List<SculptHistory.BlockChange> changes=new ArrayList<>();
+        for (var e:edits) {
+            if (e.oldState==e.newState) continue;
+            if (!level.setBlock(e.pos,e.newState,flags)) continue;
+            var after=level.getBlockState(e.pos);
+            if (after!=e.oldState) changes.add(new SculptHistory.BlockChange(e.pos,e.oldState,null,after,null));
+        }
+        if (!changes.isEmpty()) SculptHistory.pushManualChanges(player,level,label,changes);
+        if (level.getBlockState(pos)!=next) ServerEvents.syncPlayerState(player,"属性被方块更新重置，请检查邻接状态",true);
+        else ServerEvents.syncPlayerState(player,message,false);
+    }
+
     public static void handleEditBlockState(ServerPlayer player, CompoundTag tag) {
         if (!ServerEvents.hasBuilderPermission(player)) {
             ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限", true);
@@ -146,29 +207,20 @@ public final class ServerStandaloneHandler {
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         String stateStr = tag.getString("state");
         ServerLevel level = player.serverLevel();
-        if (!level.isInWorldBounds(pos)) return;
+        if (!canEdit(player,pos)) return;
 
         try {
             BlockState parsed = BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
             BlockState old = level.getBlockState(pos);
-            if (!parsed.is(old.getBlock())) {
+            if (!parsed.is(old.getBlock()) || !stillMatches(old,tag)) {
                 ServerEvents.syncPlayerState(player,"原方块已变化，请重新打开属性编辑",true);
                 return;
             }
-            if (old.getBlock() instanceof DoorBlock && !old.hasBlockEntity()) {
-                editDoor(player,pos,old,parsed,tag.getBoolean("doubleDoor"));
+            if (structureChanged(old,parsed)) {
+                ServerEvents.syncPlayerState(player,"不能单独改动多格结构或占用状态",true);
                 return;
             }
-            BuilderCapabilities caps = ServerEvents.getCaps(player);
-            int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
-
-            List<SculptHistory.BlockChange> changes = new ArrayList<>();
-            CompoundTag oldBe = old.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
-            level.setBlock(pos, parsed, flags);
-            changes.add(new SculptHistory.BlockChange(pos, old, oldBe, parsed, null));
-            applySymmetrySet(level, caps, pos, parsed, flags, changes);
-            SculptHistory.pushManualChanges(player, level, "编辑方块属性", changes);
-            ServerEvents.syncPlayerState(player, "已更新方块属性", false);
+            editState(player,pos,old,parsed,tag.getBoolean("doubleDoor"),"编辑方块属性","已更新方块属性");
         } catch (Throwable t) {
             ServerEvents.syncPlayerState(player, "方块属性无效: " + t.getMessage(), true);
         }
@@ -223,27 +275,33 @@ public final class ServerStandaloneHandler {
         BuilderCapabilities caps = ServerEvents.getCaps(player);
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         if (!level.isInWorldBounds(pos)) return;
+        if (op.equals("tinker") && (!caps.tinker || !canEdit(player,pos))) {
+            ServerEvents.syncPlayerState(player,"未开启微调或此处不可编辑",true);
+            return;
+        }
         int flags = caps.noUpdates ? (Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE) : Block.UPDATE_ALL;
 
         List<SculptHistory.BlockChange> changes = new ArrayList<>();
         BlockState current = level.getBlockState(pos);
-        CompoundTag currentBe = current.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
+        CompoundTag currentBe = !op.equals("tinker") && current.hasBlockEntity() ? SculptHistory.captureBlockEntityNbt(level, pos) : null;
 
         switch (op) {
             case "tinker" -> {
-                Collection<Property<?>> props = current.getProperties();
-                if (props.isEmpty()) {
-                    ServerEvents.syncPlayerState(player, "该方块没有可微调的属性", true);
+                if (!stillMatches(current,tag)) {
+                    ServerEvents.syncPlayerState(player,"目标状态已变化，请重新微调",true);
                     return;
                 }
-                int propIdx = Math.floorMod(tag.getInt("propIdx"), props.size());
-                Property<?> targetProp = new ArrayList<>(props).get(propIdx);
-                BlockState next = cycleProperty(current, targetProp);
-                level.setBlock(pos, next, flags);
-                changes.add(new SculptHistory.BlockChange(pos, current, currentBe, next, null));
-                applySymmetrySet(level, caps, pos, next, flags, changes);
-                SculptHistory.pushManualChanges(player, level, "方块微调", changes);
-                ServerEvents.syncPlayerState(player, "微调 " + targetProp.getName() + " = " + next.getValue(targetProp), false);
+                String key=tag.getString("property");
+                if (!tag.contains("property") && !current.getProperties().isEmpty()) {
+                    var props=List.copyOf(current.getProperties());
+                    key=props.get(Math.floorMod(tag.getInt("propIdx"),props.size())).getName();
+                }
+                BlockState next=BlockTinker.cycle(current,key,tag.getBoolean("reverse"));
+                if (next==current) {
+                    ServerEvents.syncPlayerState(player,"该属性不可单独微调",true);
+                    return;
+                }
+                editState(player,pos,current,next,false,"方块微调","微调 · "+BlockTinker.describe(next,key));
             }
             case "replace" -> {
                 BlockState newState = resolveHeldOrPatternState(player, tag.getString("fallbackBlock"));
@@ -516,15 +574,6 @@ public final class ServerStandaloneHandler {
             }
         }
         return null;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static <T extends Comparable<T>> BlockState cycleProperty(BlockState state, Property<T> prop) {
-        List<T> vals = new ArrayList<>(prop.getPossibleValues());
-        if (vals.size() <= 1) return state;
-        int idx = vals.indexOf(state.getValue(prop));
-        T next = vals.get((idx + 1) % vals.size());
-        return state.setValue(prop, next);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
