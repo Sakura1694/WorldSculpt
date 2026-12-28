@@ -68,6 +68,10 @@ public final class S2CProjectionSyncPacket {
      * Pure static method (server & unit-test friendly, zero client class refs).
      */
     public static byte[] encodeClipboardPayload(String name, SculptClipboard cb) throws IOException {
+        return encodeClipboardPayload(name, cb, false);
+    }
+
+    private static byte[] encodeClipboardPayload(String name, SculptClipboard cb, boolean authorized) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
         try (BufferedOutputStream bos = new BufferedOutputStream(
                 new GZIPOutputStream(baos, 65536) {{ def.setLevel(Deflater.BEST_SPEED); }}, 65536);
@@ -97,6 +101,7 @@ public final class S2CProjectionSyncPacket {
                 writeVarInt(dos, run);
                 i += run;
             }
+            if (authorized) com.worldsculpt.server.ProjectionInventory.summarize(cb).write(dos);
         }
         return baos.toByteArray();
     }
@@ -109,7 +114,9 @@ public final class S2CProjectionSyncPacket {
         return sendClipboard(player,name,cb,false);
     }
     public static int sendClipboard(ServerPlayer player, String name, SculptClipboard cb, boolean repaint) throws IOException {
-        byte[] payload = encodeClipboardPayload(name, cb);
+        boolean authorized = player.hasPermissions(2) ||
+                player.server.isSingleplayerOwner(player.getGameProfile());
+        byte[] payload = encodeClipboardPayload(name, cb, authorized);
         int transferId = NEXT_TRANSFER_ID.getAndIncrement() & 0x3fffffff;
         if (repaint) transferId |= 0x40000000;
         int totalChunks = Math.max(1, (payload.length + MAX_CHUNK_BYTES - 1) / MAX_CHUNK_BYTES);

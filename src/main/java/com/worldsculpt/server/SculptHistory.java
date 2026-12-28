@@ -93,7 +93,11 @@ public final class SculptHistory {
      * - newNbt == null -> entity was deleted (undo respawns, redo discards)
      * - both non-null  -> entity was modified in-place (undo loads oldNbt, redo loads newNbt)
      */
-    public record EntityChange(UUID uuid, @Nullable CompoundTag oldNbt, @Nullable CompoundTag newNbt) {}
+    public record EntityChange(UUID uuid, @Nullable CompoundTag oldNbt, @Nullable CompoundTag newNbt, boolean blueprint) {
+        public EntityChange(UUID uuid, @Nullable CompoundTag oldNbt, @Nullable CompoundTag newNbt) {
+            this(uuid, oldNbt, newNbt, false);
+        }
+    }
 
     /**
      * Unpacked primitive arrays used transiently during Undo/Redo playback.
@@ -621,6 +625,7 @@ public final class SculptHistory {
 
     public static void applyRecordSync(ServerLevel level, EditRecord rec, boolean isRedo) {
         int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+        BlueprintEntities.checkReplay(level, rec.entities, isRedo);
         UnpackedBlocks ub = rec.blockLog.unpack();
         var snapshots = rec.blockLog.beChanges;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
@@ -667,12 +672,12 @@ public final class SculptHistory {
         if (!rec.entities.isEmpty()) {
             if (isRedo) {
                 for (EntityChange ec : rec.entities) {
-                    applyEntityChange(level, ec.uuid(), ec.newNbt());
+                    applyEntityChange(level, ec, ec.newNbt());
                 }
             } else {
                 for (int i = rec.entities.size() - 1; i >= 0; i--) {
                     EntityChange ec = rec.entities.get(i);
-                    applyEntityChange(level, ec.uuid(), ec.oldNbt());
+                    applyEntityChange(level, ec, ec.oldNbt());
                 }
             }
         }
@@ -706,8 +711,18 @@ public final class SculptHistory {
         }
     }
 
-    private static void applyEntityChange(ServerLevel level, UUID uuid, @Nullable CompoundTag targetNbt) {
+    private static void applyEntityChange(ServerLevel level, EntityChange change, @Nullable CompoundTag targetNbt) {
+        UUID uuid = change.uuid();
         Entity existing = level.getEntity(uuid);
+        if (change.blueprint() && change.oldNbt()!=null && targetNbt!=null) {
+            // Reverse the transform only. Reloading a full snapshot would restore extracted cargo.
+            if (existing==null || existing.isRemoved()) return;
+            var pos = targetNbt.getList("Pos", Tag.TAG_DOUBLE);
+            var rot = targetNbt.getList("Rotation", Tag.TAG_FLOAT);
+            existing.moveTo(pos.getDouble(0),pos.getDouble(1),pos.getDouble(2),rot.getFloat(0),rot.getFloat(1));
+            if (existing instanceof net.minecraft.world.entity.Display display) DisplayCollisionUtil.refresh(display);
+            return;
+        }
         if (targetNbt == null) {
             if (existing instanceof net.minecraft.world.entity.Display d) DisplayCollisionUtil.forget(d);
             if (existing != null) existing.discard();
@@ -754,41 +769,32 @@ public final class SculptHistory {
      */
     public static void setBlockRaw(ServerLevel level, BlockPos pos, BlockState state,
                                    @Nullable CompoundTag beNbt, int flags) {
-        if (state == null || !level.isInWorldBounds(pos)) return;
+        trySetBlockRaw(level, pos, state, beNbt, flags);
+    }
+
+    private static boolean trySetBlockRaw(ServerLevel level, BlockPos pos, BlockState state,
+                                          @Nullable CompoundTag beNbt, int flags) {
+        if (state == null || !level.isInWorldBounds(pos)) return false;
+        if (beNbt != null && !BlueprintPlacement.validType(state, beNbt)) return false;
         BlockState cur = level.getBlockState(pos);
-        if (cur.hasBlockEntity() && !cur.is(state.getBlock())) {
-            BlockEntity existing = level.getBlockEntity(pos);
-            if (existing != null) {
-                try {
-                    Clearable.tryClear(existing);
-                } catch (Throwable ignored) {}
-                try {
-                    level.removeBlockEntity(pos);
-                } catch (Throwable ignored) {}
-            }
-        }
         try {
-            level.setBlock(pos, state, flags);
-        } catch (Throwable t) {
-            WorldSculptMod.LOGGER.warn("WorldSculpt setBlock failed at {} ({}): {}", pos, state, t.toString());
-            return;
-        }
-        if (beNbt != null && state.hasBlockEntity()) {
-            BlockEntity created = level.getBlockEntity(pos);
-            if (created != null) {
-                try {
-                    CompoundTag copy = beNbt.copy();
-                    copy.putInt("x", pos.getX());
-                    copy.putInt("y", pos.getY());
-                    copy.putInt("z", pos.getZ());
-                    created.load(copy);
-                    created.setChanged();
-                } catch (Throwable t) {
-                    // Cross-version (1.19/1.20.4/1.21) or modded schematic BlockEntity NBT mismatch:
-                    // keep the placed block intact instead of aborting the entire blueprint paste!
-                    WorldSculptMod.LOGGER.warn("WorldSculpt skipped incompatible BlockEntity NBT at {} ({}): {}", pos, state, t.toString());
-                }
+            if (cur.hasBlockEntity() && !cur.is(state.getBlock())) {
+                BlockEntity existing = level.getBlockEntity(pos);
+                if (existing == null) return false;
+                Clearable.tryClear(existing);
+                level.removeBlockEntity(pos);
             }
+            if (cur != state && !level.setBlock(pos, state, flags)) return false;
+            if (level.getBlockState(pos) != state) return false;
+            if (state.hasBlockEntity() && level.getBlockEntity(pos) == null) return false;
+            if (beNbt != null) {
+                restoreBlockEntityOnly(level, pos, beNbt);
+                if (!BlueprintPlacement.verified(beNbt, captureBlockEntityNbt(level, pos))) return false;
+            }
+            return true;
+        } catch (RuntimeException badData) {
+            WorldSculptMod.LOGGER.warn("WorldSculpt write failed at {} ({})", pos, state, badData);
+            return false;
         }
     }
 
@@ -851,9 +857,82 @@ public final class SculptHistory {
         private final List<EntityChange> entityChanges = new ArrayList<>();
         private final Set<LevelChunk> dirtyBiomeChunks = new HashSet<>();
         private boolean hitLimit = false;
+        private int protectedCells, failedWrites, unsupported;
+        private final boolean updateCircuit;
+        private boolean pastedCircuit;
+        @Nullable private ServerPlayer actor;
+
+        EditBatch owner(ServerPlayer owner) {
+            actor = owner;
+            return this;
+        }
+
+        private int spawned, entityTotal;
+        void entityResult(int count, int total) { spawned = count; entityTotal = total; }
+
+        String pasteReport() {
+            return (protectedCells == 0 ? "" : "，保留原方块实体 " + protectedCells + " 格")
+                    + (unsupported == 0 ? "" : "，跳过瞬态或不兼容数据 " + unsupported + " 格")
+                    + (failedWrites == 0 ? "" : "，写入失败 " + failedWrites + " 格")
+                    + (entityTotal == 0 ? "" : "，实体 " + spawned + "/" + entityTotal);
+        }
+
+        boolean pasteBlock(BlockPos pos, BlockState state, @Nullable CompoundTag nbt, boolean transformed, boolean sliced) {
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                    || actor != null && !level.mayInteract(actor, pos)) {
+                failedWrites++;
+                return false;
+            }
+            var old = level.getBlockState(pos);
+            // Even an empty destination may be the result of extraction from a previous paste.
+            if (old.hasBlockEntity()) {
+                protectedCells++;
+                return false;
+            }
+            if (BlueprintPlacement.transientPart(state) || BlueprintPlacement.transientPart(old)
+                    || transformed && !net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft")
+                    || nbt != null && (nbt.contains("LootTable") || nbt.contains("ForgeCaps")
+                        || (sliced || actor == null || !actor.isCreative()) && BlueprintPlacement.hasInventoryData(nbt))) {
+                unsupported++;
+                return false;
+            }
+            state = BlueprintPlacement.idle(state);
+            if (state.is(net.minecraft.world.level.block.Blocks.COMPARATOR) && nbt != null) {
+                nbt = nbt.copy();
+                nbt.putInt("OutputSignal", 0);
+            }
+            if (old == state && nbt == null) return false;
+            if (!setBlock(pos, state, nbt)) {
+                failedWrites++;
+                return false;
+            }
+            pastedCircuit |= updateCircuit && !sliced && BlueprintPlacement.circuit(state);
+            return true;
+        }
+
+        private void finishCircuit() {
+            if (!pastedCircuit) return;
+            pastedCircuit = false;
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            for (int i = 0; i < count; i++) {
+                var state = palette.get(newIdxArr[i]);
+                if (!BlueprintPlacement.circuit(state)) continue;
+                pos.set(posArr[i]);
+                if (level.getBlockState(pos).is(state.getBlock()))
+                    BlueprintPlacement.refresh(level, pos.immutable(), level.getBlockState(pos));
+            }
+            // Keep immediate connection changes in history; later external changes still veto replay.
+            for (int i = 0; i < count; i++) {
+                var state = palette.get(newIdxArr[i]);
+                if (!BlueprintPlacement.circuit(state)) continue;
+                var live = level.getBlockState(pos.set(posArr[i]));
+                if (live.is(state.getBlock())) newIdxArr[i] = internPalette(palette, paletteLookup, live);
+            }
+        }
 
         public EditBatch(ServerLevel level, boolean suppressNeighborUpdates) {
             this.level = level;
+            this.updateCircuit = !suppressNeighborUpdates;
             this.flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
         }
 
@@ -917,7 +996,15 @@ public final class SculptHistory {
             CompoundTag oldBe = oldState.hasBlockEntity() ? captureBlockEntityNbt(level, pos) : null;
             if (oldState.hasBlockEntity() && oldBe == null) return false;
             long posLong = pos.asLong();
-            setBlockRaw(level, pos, newState, newBeNbt, flags);
+            if (!trySetBlockRaw(level, pos, newState, newBeNbt, flags)) {
+                BlockState live = level.getBlockState(pos);
+                if (live == newState || live == oldState) {
+                    if (live != oldState) setBlockStateFast(level, pos, oldState, flags);
+                    if (oldBe != null && !sameSnapshot(captureBlockEntityNbt(level, pos), oldBe))
+                        restoreBlockEntityOnly(level, pos, oldBe);
+                }
+                return false;
+            }
 
             ensureCapacity(count + 1);
             posArr[count] = posLong;
@@ -963,7 +1050,7 @@ public final class SculptHistory {
             }
             for (int i = entityChanges.size() - 1; i >= 0; --i) {
                 EntityChange change = entityChanges.get(i);
-                applyEntityChange(level, change.uuid(), change.oldNbt());
+                applyEntityChange(level, change, change.oldNbt());
             }
         }
 
@@ -986,6 +1073,7 @@ public final class SculptHistory {
         }
 
         public int commit(ServerPlayer player, String historyLabel) {
+            finishCircuit();
             if (!dirtyBiomeChunks.isEmpty()) {
                 level.getChunkSource().chunkMap.resendBiomesForChunks(new ArrayList<>(dirtyBiomeChunks));
             }

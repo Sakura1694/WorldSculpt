@@ -363,6 +363,7 @@ public final class WorldSculptV3Test {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        ProjectionSafetyTest.run();
         testTinker();
         testReplaySnapshots();
         for (var mode : net.minecraft.world.level.GameType.values()) {

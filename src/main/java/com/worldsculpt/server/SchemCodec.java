@@ -169,6 +169,22 @@ public final class SchemCodec {
             root.put("BlockEntities", beList);
         }
 
+        ListTag entities = new ListTag();
+        for (SculptClipboard.SavedEntity entity : cb.getEntities()) {
+            if (!BlueprintEntities.included(entity.nbt())) continue;
+            CompoundTag tag = entity.nbt().copy();
+            BlueprintEntities.unlink(tag);
+            tag.putString("Id", tag.getString("id"));
+            tag.remove("id");
+            var position = new ListTag();
+            position.add(net.minecraft.nbt.DoubleTag.valueOf(entity.relX()));
+            position.add(net.minecraft.nbt.DoubleTag.valueOf(entity.relY()));
+            position.add(net.minecraft.nbt.DoubleTag.valueOf(entity.relZ()));
+            tag.put("Pos", position);
+            entities.add(tag);
+        }
+        if (!entities.isEmpty()) root.put("Entities", entities);
+
         if (outFile.getParentFile() != null) {
             outFile.getParentFile().mkdirs();
         }
@@ -260,7 +276,7 @@ public final class SchemCodec {
         for (ParsedRegion pr : regions) {
             CompoundTag r = pr.tag();
             ListTag paletteList = r.getList("BlockStatePalette", Tag.TAG_COMPOUND);
-            if (paletteList.isEmpty()) continue;
+            if (paletteList.isEmpty()) throw new IOException("Litematic 区域缺少调色板");
 
             BlockState[] palette = new BlockState[paletteList.size()];
             String[] missingIds = new String[paletteList.size()];
@@ -297,26 +313,25 @@ public final class SchemCodec {
                         int arrStart = (int) (bitStart >>> 6);
                         int arrEnd = (int) (((idx + 1L) * bits - 1L) >>> 6);
                         int bitOffset = (int) (bitStart & 63L);
-                        if (arrStart < 0 || arrStart >= blockStates.length) continue;
+                        if (arrStart < 0 || arrEnd >= blockStates.length)
+                            throw new IOException("Litematic 方块位数组不完整");
 
                         int palIdx;
                         if (arrStart == arrEnd) {
                             palIdx = (int) ((blockStates[arrStart] >>> bitOffset) & mask);
-                        } else if (arrEnd < blockStates.length) {
+                        } else {
                             int endOffset = 64 - bitOffset;
                             palIdx = (int) (((blockStates[arrStart] >>> bitOffset) | (blockStates[arrEnd] << endOffset)) & mask);
-                        } else {
-                            continue;
                         }
 
-                        if (palIdx >= 0 && palIdx < palette.length) {
-                            if (missingIds[palIdx] != null) {
-                                cb.recordMissingBlock(missingIds[palIdx], offX + lx, offY + ly, offZ + lz);
-                            } else {
-                                BlockState st = palette[palIdx];
-                                if (!st.isAir()) {
-                                    cb.setBlock(offX + lx, offY + ly, offZ + lz, st);
-                                }
+                        if (palIdx < 0 || palIdx >= palette.length)
+                            throw new IOException("Litematic 方块索引不在调色板中");
+                        if (missingIds[palIdx] != null) {
+                            cb.recordMissingBlock(missingIds[palIdx], offX + lx, offY + ly, offZ + lz);
+                        } else {
+                            BlockState st = palette[palIdx];
+                            if (!st.isAir()) {
+                                cb.setBlock(offX + lx, offY + ly, offZ + lz, st);
                             }
                         }
                     }
@@ -493,24 +508,32 @@ public final class SchemCodec {
                     : root.getList("TileEntities", Tag.TAG_COMPOUND);
         }
 
-        int maxIdx = 0;
+        if (blockData.length < total) throw new IOException("蓝图方块数据不完整");
+        int paletteSize = paletteTag.getAllKeys().size();
+        if (paletteSize == 0) throw new IOException("蓝图缺少调色板");
+        // Dense IDs use direct indexing. Sparse external IDs must not determine allocation size.
+        boolean dense = true;
         for (String key : paletteTag.getAllKeys()) {
             int id = paletteTag.getInt(key);
-            if (id > maxIdx) maxIdx = id;
+            if (!paletteTag.contains(key, Tag.TAG_INT) || id < 0)
+                throw new IOException("蓝图调色板编号无效");
+            if (id >= paletteSize) dense = false;
         }
-        BlockState[] paletteArr = new BlockState[maxIdx + 1];
-        String[] missingIds = new String[maxIdx + 1];
+        Map<Integer, Integer> remap = dense ? null : new LinkedHashMap<>();
+        BlockState[] paletteArr = new BlockState[paletteSize];
+        String[] missingIds = new String[paletteSize];
         for (String key : paletteTag.getAllKeys()) {
-            int id = paletteTag.getInt(key);
-            if (id >= 0 && id < paletteArr.length) {
-                BlockState parsed = parseBlockSpecLenient(key);
-                if (parsed != null) {
-                    paletteArr[id] = parsed;
-                } else {
-                    paletteArr[id] = Blocks.AIR.defaultBlockState();
-                    String baseId = extractBaseBlockId(key);
-                    if (!baseId.isEmpty()) missingIds[id] = baseId;
-                }
+            int rawId = paletteTag.getInt(key);
+            int id = remap == null ? rawId : remap.size();
+            if (paletteArr[id] != null || (remap != null && remap.putIfAbsent(rawId, id) != null))
+                throw new IOException("蓝图调色板编号重复");
+            BlockState parsed = parseBlockSpecLenient(key);
+            if (parsed != null) {
+                paletteArr[id] = parsed;
+            } else {
+                paletteArr[id] = Blocks.AIR.defaultBlockState();
+                String baseId = extractBaseBlockId(key);
+                if (!baseId.isEmpty()) missingIds[id] = baseId;
             }
         }
 
@@ -519,37 +542,46 @@ public final class SchemCodec {
         int cursor = 0;
         int cell = 0;
         int totalCells = width * height * length;
-        while (cursor < blockData.length && cell < totalCells) {
+        while (cell < totalCells) {
             int value = 0;
             int shift = 0;
-            while (cursor < blockData.length) {
+            while (true) {
+                if (cursor >= blockData.length) throw new IOException("蓝图方块数据不完整");
                 int b = blockData[cursor++] & 0xFF;
+                if (shift == 28 && (b & 0xF8) != 0) throw new IOException("蓝图方块编号超出范围");
                 value |= (b & 0x7F) << shift;
                 if ((b & 0x80) == 0) break;
                 shift += 7;
-                if (shift > 35) break;
             }
-            if (value >= 0 && value < paletteArr.length && paletteArr[value] != null) {
-                int y = cell / (width * length);
-                int rem = cell % (width * length);
-                int z = rem / width;
-                int x = rem % width;
-                if (missingIds[value] != null) {
-                    cb.recordMissingBlock(missingIds[value], x, y, z);
-                } else {
-                    cb.setBlock(x, y, z, paletteArr[value]);
-                }
+            if (remap != null) value = remap.getOrDefault(value, -1);
+            if (value < 0 || value >= paletteArr.length)
+                throw new IOException("蓝图方块编号不在调色板中");
+            int y = cell / (width * length);
+            int rem = cell % (width * length);
+            int z = rem / width;
+            int x = rem % width;
+            if (missingIds[value] != null) {
+                cb.recordMissingBlock(missingIds[value], x, y, z);
+            } else {
+                cb.setBlock(x, y, z, paletteArr[value]);
             }
             cell++;
         }
+        if (cursor != blockData.length) throw new IOException("蓝图方块数据超过声明体积");
 
         for (int i = 0; i < beList.size(); i++) {
             CompoundTag rawBe = beList.getCompound(i);
             int[] posArr = rawBe.getIntArray("Pos");
-            if (posArr.length != 3) continue;
+            if (posArr.length != 3 || !cb.inBounds(posArr[0],posArr[1],posArr[2]))
+                throw new IOException("方块实体坐标无效");
+            if (cb.getBlockEntity(posArr[0],posArr[1],posArr[2])!=null)
+                throw new IOException("方块实体坐标重复");
             CompoundTag data = (version >= 3 && rawBe.contains("Data", Tag.TAG_COMPOUND))
                     ? rawBe.getCompound("Data").copy()
                     : rawBe.copy();
+            if (rawBe.contains("Id", Tag.TAG_STRING) && data.contains("id", Tag.TAG_STRING)
+                    && !java.util.Objects.equals(ResourceLocation.tryParse(rawBe.getString("Id")), ResourceLocation.tryParse(data.getString("id"))))
+                throw new IOException("方块实体类型冲突");
             if (rawBe.contains("Id", Tag.TAG_STRING) && !data.contains("id", Tag.TAG_STRING)) {
                 data.putString("id", rawBe.getString("Id"));
             }
@@ -558,6 +590,17 @@ public final class SchemCodec {
             cb.putBlockEntity(posArr[0], posArr[1], posArr[2], data);
         }
 
+        var entities = root.getList("Entities", Tag.TAG_COMPOUND);
+        for (int i = 0; i < entities.size() && cb.getEntities().size() < 4096; i++) {
+            var raw = entities.getCompound(i);
+            ListTag pos = raw.getList("Pos", Tag.TAG_DOUBLE);
+            if (pos.size() != 3) continue;
+            var tag = version >= 3 && raw.contains("Data", Tag.TAG_COMPOUND) ? raw.getCompound("Data").copy() : raw.copy();
+            if (raw.contains("Id", Tag.TAG_STRING)) tag.putString("id", raw.getString("Id"));
+            tag.remove("Id");
+            tag.remove("Pos");
+            cb.addEntity(new SculptClipboard.SavedEntity(pos.getDouble(0), pos.getDouble(1), pos.getDouble(2), tag));
+        }
         return cb;
     }
 

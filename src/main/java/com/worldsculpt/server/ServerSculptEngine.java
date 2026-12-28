@@ -324,7 +324,7 @@ public final class ServerSculptEngine {
     }
 
     private static SculptHistory.EditBatch newBatch(ServerPlayer player, ServerLevel level) {
-        return new SculptHistory.EditBatch(level, ServerEvents.getCaps(player).noUpdates);
+        return new SculptHistory.EditBatch(level, ServerEvents.getCaps(player).noUpdates).owner(player);
     }
 
     // ==================== MULTI-SHAPE SELECTIONS ====================
@@ -711,7 +711,7 @@ public final class ServerSculptEngine {
         SculptHistory.EditBatch batch = newBatch(player, level);
         for (int c = 1; c <= safeCount; c++) {
             BlockPos destMin = min.offset(stepX * c, stepY * c, stepZ * c);
-            snap.paste(batch, level, destMin, 0, false, false, false, true, BlockPos.ZERO);
+            snap.paste(batch, level, destMin, 0, false, false, false, player.isCreative(), BlockPos.ZERO);
             if (batch.hasHitLimit()) break;
         }
         int affected = batch.commit(player, "沿" + directionNameCn(dir) + "堆叠×" + safeCount);
@@ -933,6 +933,7 @@ public final class ServerSculptEngine {
             return;
         }
         SculptClipboard cb = session.clipboard;
+        if (!d.contains("pos", Tag.TAG_LONG)) return;
         BlockPos targetPos = BlockPos.of(d.getLong("pos"));
         int rotYSteps = d.getInt("rotY");
         boolean flipX = d.getBoolean("flipX");
@@ -960,6 +961,10 @@ public final class ServerSculptEngine {
                 syncState(player, "剪切移动只能在原维度完成，请重新选择，未修改世界", true);
                 return;
             }
+            if (cb.getBlockEntities().values().stream().anyMatch(BlueprintPlacement::hasInventoryData)) {
+                syncState(player, "分帧移动前请先取出容器物品，未知库存和战利品不参与移动", true);
+                return;
+            }
             estBlocks += cb.getNonAirCount();
         }
         if (estBlocks > SculptHistory.MAX_CHANGED_BLOCKS) {
@@ -979,10 +984,10 @@ public final class ServerSculptEngine {
         }
 
         SculptHistory.EditBatch batch = newBatch(player, level);
-        cb.paste(batch, level, targetPos, rotYSteps, flipX, flipZ, ignoreAir, true, new BlockPos(ax, ay, az));
+        cb.paste(batch, level, targetPos, rotYSteps, flipX, flipZ, ignoreAir, player.isCreative(), new BlockPos(ax, ay, az));
         String verb = cutMove ? "已移动建筑到 " : "已粘贴蓝图到 ";
         int placed = batch.commit(player, verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")");
-        syncState(player, verb + "(" + targetPos.getX() + ", " + targetPos.getY() + ", " + targetPos.getZ() + ")（" + placed + " 格）", false);
+        syncState(player, verb + "(" + targetPos.getX() + ", " + targetPos.getY() + ", " + targetPos.getZ() + ")（" + placed + " 格" + batch.pasteReport() + "）", false);
     }
 
     private static void handleSchemSave(ServerPlayer player, ServerLevel level, PlayerSession session, String rawName)
@@ -1162,6 +1167,9 @@ public final class ServerSculptEngine {
             return;
         }
         SculptClipboard cb = session.clipboard;
+        if (!d.contains("originX", Tag.TAG_INT) || !d.contains("originY", Tag.TAG_INT)
+                || !d.contains("originZ", Tag.TAG_INT) || !d.contains("mode", Tag.TAG_INT)
+                || d.getInt("mode") < 0 || d.getInt("mode") > 2) return;
         int originX = d.getInt("originX");
         int originY = d.getInt("originY");
         int originZ = d.getInt("originZ");
@@ -1183,9 +1191,9 @@ public final class ServerSculptEngine {
                 return;
             }
             SculptHistory.EditBatch batch = newBatch(player, level);
-            cb.paste(batch, level, originPos, rotY, flipX, flipZ, ignoreAir, true, BlockPos.ZERO);
+            cb.paste(batch, level, originPos, rotY, flipX, flipZ, ignoreAir, player.isCreative(), BlockPos.ZERO);
             int placed = batch.commit(player, "投影一键粘贴整座: " + session.clipboardName);
-            syncState(player, "已一键粘贴整座投影（放置 " + placed + " 格，可撤销）", false);
+            syncState(player, "投影粘贴完成（放置 " + placed + " 格" + batch.pasteReport() + "）", false);
             return;
         }
 
@@ -1203,7 +1211,7 @@ public final class ServerSculptEngine {
                     worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
                     BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
                     CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
-                    batch.setBlock(worldPos, transformed, beNbt);
+                    batch.pasteBlock(worldPos, transformed, beNbt, rotY != 0 || flipX || flipZ, false);
                 }
             }
         }
@@ -1211,7 +1219,7 @@ public final class ServerSculptEngine {
                 ? ("投影补全第 " + (layerY + 1) + " 层: " + session.clipboardName)
                 : ("投影补全 1~" + (layerY + 1) + " 层: " + session.clipboardName);
         int placed = batch.commit(player, desc);
-        syncState(player, "已完成" + desc + "（更新 " + placed + " 格，可一键撤销）", false);
+        syncState(player, "已完成" + desc + "（更新 " + placed + " 格" + batch.pasteReport() + "）", false);
     }
 
     public static void syncLoanState(ServerPlayer player, ProjectionLoanStorage loans) {

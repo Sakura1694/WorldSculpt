@@ -213,6 +213,7 @@ public final class LargeEditScheduler {
             int writes = 0;
             int inspections = 0;
 
+            batch.owner(owner);
             // Phase 0: Clear cut source if Cut-Move
             if (cutMove) {
                 BlockState air = Blocks.AIR.defaultBlockState();
@@ -261,7 +262,8 @@ public final class LargeEditScheduler {
                                     CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
                                     if (cutMove && level.getBlockState(worldPos).hasBlockEntity())
                                         throw new IllegalStateException("目标含容器或方块实体，已取消移动");
-                                    if (batch.setBlock(worldPos, transformedState, beNbt)) writes++;
+                                    if (cutMove ? batch.setBlock(worldPos, transformedState, beNbt)
+                                            : batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, true)) writes++;
                                     if (cutMove && (batch.hasHitLimit() || !level.getBlockState(worldPos).equals(transformedState)
                                             || beNbt != null && !cb.matchesBlockEntity(level, worldPos, dx, dy, dz)))
                                         throw new IllegalStateException("目标写入失败，已取消移动");
@@ -285,7 +287,10 @@ public final class LargeEditScheduler {
             // Phase 2: Spawn saved entities & commit atomic Gzip Undo record
             List<SculptHistory.EntityChange> spawned = new ArrayList<>();
             if (cutMove) cb.moveEntities(level, originX, originY, originZ, steps, flipX, flipZ, batch);
-            else cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            else if (owner.isCreative()) {
+                int added = cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+                batch.entityResult(added, cb.getEntities().size());
+            }
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
             }
@@ -315,10 +320,10 @@ public final class LargeEditScheduler {
             String histLabel = verb + "(" + targetPos.getX() + "," + targetPos.getY() + "," + targetPos.getZ() + ")";
             int placed = batch.commit(sp, histLabel);
             committed = true;
-            String lim = batch.hasHitLimit() ? "（已达 2000 万单次上限）" : "";
-            sp.displayClientMessage(Component.literal("§a[塑界工坊] " + verb + "完成！共 " + placed + " 格（可一键完整撤销）"), true);
+            String lim = (batch.hasHitLimit() ? "（已达 2000 万单次上限）" : "") + batch.pasteReport();
+            sp.displayClientMessage(Component.literal("§a[塑界工坊] " + verb + "完成！共 " + placed + " 格" + lim), true);
             ServerEvents.syncPlayerState(sp, "已" + verb + "(" + targetPos.getX() + ", " + targetPos.getY()
-                    + ", " + targetPos.getZ() + ")，共 " + placed + " 格" + lim + "（支持完整撤销）", false);
+                    + ", " + targetPos.getZ() + ")，共 " + placed + " 格" + lim, false);
         }
 
         @Override
@@ -390,6 +395,7 @@ public final class LargeEditScheduler {
                 }
             }
 
+            BlueprintEntities.checkReplay(level, record.entities, isRedo);
             SculptHistory.applyAuxRecordChanges(level, record, isRedo);
             ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
             if (sp != null) {

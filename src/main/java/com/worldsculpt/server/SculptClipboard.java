@@ -93,8 +93,10 @@ public final class SculptClipboard {
     }
 
     /** Detach the projected blocks only. Do not share inventory NBT or spawnable entities. */
+    boolean sharedBlocksOnly;
     SculptClipboard projectionCopy() {
         var copy = new SculptClipboard(sizeX, sizeY, sizeZ, BlockPos.ZERO, pos1RelX, pos1RelY, pos1RelZ);
+        copy.sharedBlocksOnly=true;
         copy.palette.clear();
         copy.palette.addAll(palette);
         copy.paletteLookup.putAll(paletteLookup);
@@ -218,7 +220,13 @@ public final class SculptClipboard {
     }
 
     public void addEntity(SavedEntity entity) {
-        entities.add(entity);
+        if (entity == null || entities.size() >= 4096 || !BlueprintEntities.included(entity.nbt())
+                || !Double.isFinite(entity.relX()) || !Double.isFinite(entity.relY()) || !Double.isFinite(entity.relZ())
+                || entity.relX() < 0 || entity.relY() < 0 || entity.relZ() < 0
+                || entity.relX() >= sizeX || entity.relY() >= sizeY || entity.relZ() >= sizeZ) return;
+        CompoundTag safe = entity.nbt().copy();
+        BlueprintEntities.unlink(safe);
+        entities.add(new SavedEntity(entity.relX(), entity.relY(), entity.relZ(), safe));
     }
 
     public List<SavedEntity> getEntities() {
@@ -398,17 +406,23 @@ public final class SculptClipboard {
             AABB box = new AABB(min.getX(), min.getY(), min.getZ(), max.getX() + 1.0, max.getY() + 1.0, max.getZ() + 1.0);
             for (Entity e : level.getEntities((Entity) null, box, ent -> !(ent instanceof Player))) {
                 BlockPos ep = e.blockPosition();
-                if (!region.contains(ep)) continue;
+                if (!region.contains(ep) || e.isVehicle() || e.isPassenger() || cb.entities.size() >= 4096) continue;
                 CompoundTag tag = new CompoundTag();
                 if (e.save(tag)) {
-                    tag.remove("UUID");
-                    cb.moveIds.add(e.getUUID());
+                    if (e instanceof net.minecraft.world.entity.decoration.HangingEntity hanging) {
+                        BlockPos local = hanging.getPos().subtract(min);
+                        tag.putInt("TileX", local.getX());
+                        tag.putInt("TileY", local.getY());
+                        tag.putInt("TileZ", local.getZ());
+                    }
+                    int before = cb.entities.size();
                     cb.addEntity(new SavedEntity(
                             e.getX() - min.getX(),
                             e.getY() - min.getY(),
                             e.getZ() - min.getZ(),
                             tag
                     ));
+                    if (cb.entities.size() > before) cb.moveIds.add(e.getUUID());
                 }
             }
         }
@@ -456,7 +470,7 @@ public final class SculptClipboard {
                     BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
                     if (transformedState == null) continue;
                     CompoundTag beNbt = getBlockEntity(dx, dy, dz);
-                    if (batch.setBlock(worldPos, transformedState, beNbt)) {
+                    if (batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, false)) {
                         placed++;
                     }
                 }
@@ -465,7 +479,8 @@ public final class SculptClipboard {
 
         if (copyEntities && !entities.isEmpty()) {
             List<SculptHistory.EntityChange> spawned = new ArrayList<>();
-            pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            int added = pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            batch.entityResult(added, entities.size());
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
             }
@@ -481,7 +496,7 @@ public final class SculptClipboard {
         for (int i = 0; i < moveIds.size(); ++i) {
             Entity live = level.getEntity(moveIds.get(i));
             if (live == null || live.isRemoved() || live.isPassenger() || live.isVehicle()
-                    || live instanceof Player) continue;
+                    || live instanceof Player || live instanceof net.minecraft.world.entity.decoration.HangingEntity) continue;
             SavedEntity saved = entities.get(i);
             // A mob that walked away or a picked-up item must never be recreated.
             if (live.distanceToSqr(sourceMin.getX() + saved.relX(), sourceMin.getY() + saved.relY(),
@@ -500,7 +515,7 @@ public final class SculptClipboard {
             live.moveTo(ox + x + .5, oy + saved.relY(), oz + z + .5, yaw, live.getXRot());
             if (live instanceof net.minecraft.world.entity.Display display) DisplayCollisionUtil.refresh(display);
             batch.addEntityChange(new SculptHistory.EntityChange(live.getUUID(), before,
-                    DisplayCollisionUtil.captureFullNbt(live)));
+                    DisplayCollisionUtil.captureFullNbt(live), true));
         }
     }
 
@@ -530,8 +545,13 @@ public final class SculptClipboard {
                 double wy = originY + ry;
                 double wz = originZ + tz + 0.5;
 
+                String id = se.nbt().getString("id");
+                if (!BlueprintEntities.placeable(id) || !BlueprintEntities.included(se.nbt())
+                        || se.nbt().contains("LootTable") || BlueprintEntities.occupied(level, id, wx, wy, wz)) continue;
                 CompoundTag copyTag = se.nbt().copy();
-                copyTag.remove("UUID");
+                BlueprintEntities.unlink(copyTag);
+                copyTag.remove("Motion");
+                if (!BlueprintEntities.anchor(copyTag, this, originX, originY, originZ, steps, flipX, flipZ)) continue;
                 ListTag posList = new ListTag();
                 posList.add(DoubleTag.valueOf(wx));
                 posList.add(DoubleTag.valueOf(wy));
@@ -539,20 +559,25 @@ public final class SculptClipboard {
                 copyTag.put("Pos", posList);
 
                 Entity created = EntityType.loadEntityRecursive(copyTag, level, ent -> {
-                    ent.moveTo(wx, wy, wz, ent.getYRot() + steps * 90.0f, ent.getXRot());
+                    if (!(ent instanceof net.minecraft.world.entity.decoration.HangingEntity))
+                        ent.moveTo(wx, wy, wz, BlueprintEntities.yaw(ent.getYRot(), steps, flipX, flipZ), ent.getXRot());
                     return ent;
                 });
-                if (created != null && level.addFreshEntity(created)) {
-                    count++;
+                if (created instanceof net.minecraft.world.entity.decoration.HangingEntity hanging && !hanging.survives()) continue;
+                if (created == null || created instanceof Player || !level.addFreshEntity(created)) continue;
+                try {
                     if (outUndo != null) {
                         CompoundTag fullNbt = new CompoundTag();
-                        if (created.save(fullNbt)) {
-                            outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt));
-                        }
+                        if (!created.save(fullNbt)) { created.discard(); continue; }
+                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt, true));
                     }
+                    count++;
+                } catch (RuntimeException failure) {
+                    created.discard();
+                    throw failure;
                 }
-            } catch (Throwable ignored) {
-                // Skip incompatible/cross-version schematic entity instead of aborting paste
+            } catch (RuntimeException incompatible) {
+                com.worldsculpt.WorldSculptMod.LOGGER.warn("Skipped incompatible blueprint entity: {}", incompatible.toString());
             }
         }
         return count;

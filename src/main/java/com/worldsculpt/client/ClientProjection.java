@@ -37,6 +37,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
+import com.worldsculpt.common.ProjectionList;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -84,7 +85,8 @@ public final class ClientProjection {
 
     public record DecodedData(String name, int sizeX, int sizeY, int sizeZ,
                               BlockState[] palette, @Nullable short[] blocksShort, @Nullable int[] blocksInt,
-                              int nonAirCount) {}
+                              int nonAirCount, ProjectionList contents) {}
+    public ProjectionList contents = ProjectionList.NONE;
 
     public record RenderEntry(BlockPos worldPos, BlockState expectedState) {}
 
@@ -291,6 +293,7 @@ public final class ClientProjection {
     }
 
     public void resetAll() {
+        contents=ProjectionList.NONE;
         active = false;
         positioningMode = false;
         name = "";
@@ -385,11 +388,12 @@ public final class ClientProjection {
             int sy = dis.readInt();
             int sz = dis.readInt();
             long vol = (long) sx * sy * sz;
-            if (sx <= 0 || sy <= 0 || sz <= 0 || vol > 50_000_000L) {
+            if (sx <= 0 || sy <= 0 || sz <= 0 || (long)sx*sy > 50_000_000L || vol > 50_000_000L) {
                 throw new IOException("无效的投影尺寸: " + sx + "x" + sy + "x" + sz);
             }
             int palSize = readVarInt(dis);
-            BlockState[] pal = new BlockState[Math.max(1, palSize)];
+            if (palSize<=0 || palSize>1_000_000) throw new IOException("无效投影调色板");
+            BlockState[] pal = new BlockState[palSize];
             BlockState air = Blocks.AIR.defaultBlockState();
             for (int i = 0; i < palSize; i++) {
                 String ser = dis.readUTF();
@@ -405,8 +409,8 @@ public final class ClientProjection {
             while (cursor < total) {
                 int pid = readVarInt(dis);
                 int run = readVarInt(dis);
-                if (pid < 0 || pid >= pal.length) pid = 0;
-                int end = Math.min(total, cursor + Math.max(1, run));
+                if (pid < 0 || pid >= pal.length || run<=0 || run>total-cursor) throw new IOException("无效投影区段");
+                int end = cursor+run;
                 boolean isAir = (pid == 0) || pal[pid].isAir();
                 if (!isAir) nonAir += (end - cursor);
                 if (useInt) {
@@ -419,7 +423,7 @@ public final class ClientProjection {
                 }
                 cursor = end;
             }
-            return new DecodedData(bpName, sx, sy, sz, pal, sArr, iArr, nonAir);
+            return new DecodedData(bpName, sx, sy, sz, pal, sArr, iArr, nonAir, ProjectionList.read(dis));
         }
     }
 
@@ -442,6 +446,7 @@ public final class ClientProjection {
         int res = 0, shift = 0;
         while (true) {
             int b = in.readUnsignedByte();
+            if (shift==28 && (b&0xf8)!=0) throw new IOException("无效投影编号");
             res |= (b & 0x7F) << shift;
             if ((b & 0x80) == 0) return res;
             shift += 7;
@@ -450,6 +455,7 @@ public final class ClientProjection {
 
     private void applyDecoded(DecodedData d, boolean repaint) {
         this.name = d.name();
+        contents=d.contents();
         this.sizeX = d.sizeX();
         this.sizeY = d.sizeY();
         this.sizeZ = d.sizeZ();

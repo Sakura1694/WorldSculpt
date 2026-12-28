@@ -197,6 +197,9 @@ public class MaterialListScreen extends Screen {
 
         updateDynamicListBounds(proj);
 
+        addRenderableWidget(Button.builder(Component.literal("装填明细"), b ->
+                minecraft.setScreen(new ProjectionListScreen(this)))
+                .bounds(px+pw-143,py+ph-24,65,18).build()).active=!proj.contents.rows().isEmpty();
         addRenderableWidget(Button.builder(Component.literal("返回面板"), b -> onClose())
                 .bounds(px + pw - 74, py + ph - 24, 64, 18).build());
     }
@@ -316,7 +319,7 @@ public class MaterialListScreen extends Screen {
         }
 
         String footer = "§7共 " + filteredRows.size() + " 种 | 右键全局换为 "+ClientState.getBlockDisplayName(WorldSculptScreen.paintTarget())+" · 左键聚焦";
-        gg.drawString(font, font.plainSubstrByWidth(footer, pw - 96), px + 10, py + ph - 19, 0xFF8FA6C0, false);
+        gg.drawString(font, font.plainSubstrByWidth(footer, pw - 158), px + 10, py + ph - 19, 0xFF8FA6C0, false);
 
         super.render(gg, mouseX, mouseY, partialTick);
 
