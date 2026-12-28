@@ -66,6 +66,18 @@ public final class ServerEvents {
 
     public static void handlePacket(ServerPlayer player, C2SActionPacket pkt) {
         if (!player.isAlive() || player.isRemoved() || player.server.getPlayerList().getPlayer(player.getUUID()) != player) return;
+        String payloadErr = ServerPacketGuard.validatePayload(pkt);
+        if (payloadErr != null) {
+            syncPlayerState(player, payloadErr, true);
+            return;
+        }
+        ServerPacketGuard.Decision limit = ServerPacketGuard.checkRateLimit(player.getUUID(), pkt.action);
+        if (!limit.allowed()) {
+            if (limit.notifyPlayer()) {
+                syncPlayerState(player, limit.reason(), true);
+            }
+            return;
+        }
         switch (pkt.action) {
             case SYNC_CAPABILITIES -> ServerStandaloneHandler.handleSyncCapabilities(player, pkt.data);
             case SET_GAMEMODE -> ServerStandaloneHandler.handleSetGamemode(player, pkt.data);
@@ -305,6 +317,7 @@ public final class ServerEvents {
     @SubscribeEvent
     public void onServerStopping(net.minecraftforge.event.server.ServerStoppingEvent event) {
         LargeEditScheduler.onServerStopping(event.getServer());
+        ServerPacketGuard.clearAll();
     }
 
     @SubscribeEvent
@@ -338,6 +351,7 @@ public final class ServerEvents {
             LargeEditScheduler.cleanupPlayer(sp.getUUID(), sp.getServer());
             PLAYER_CAPS.remove(sp.getUUID());
             PENDING_BUCKET_OPS.remove(sp.getUUID());
+            ServerPacketGuard.cleanup(sp.getUUID());
             ServerSculptEngine.cleanupPlayer(sp.getUUID());
             ServerStandaloneHandler.cleanupPlayer(sp.getUUID());
         }
