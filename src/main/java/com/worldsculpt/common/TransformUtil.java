@@ -2,11 +2,14 @@ package com.worldsculpt.common;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Half;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.level.block.state.properties.SlabType;
 
 /**
@@ -93,6 +96,17 @@ public final class TransformUtil {
                 if (mirrored != null) st = mirrored;
             } catch (Throwable ignored) {}
         }
+        // Vanilla 1.20.1 DetectorRailBlock.rotate(CLOCKWISE_180) has a known bug turning NORTH_SOUTH into EAST_WEST.
+        // Compute the exact RailShape directly from transformed endpoint vectors for all BaseRailBlock types.
+        if (state.getBlock() instanceof BaseRailBlock rail) {
+            Property<RailShape> shapeProp = rail.getShapeProperty();
+            if (state.hasProperty(shapeProp) && st.hasProperty(shapeProp)) {
+                RailShape exact = transformRailShape(state.getValue(shapeProp), rotYSteps, flipX, flipZ);
+                if (exact != null && shapeProp.getPossibleValues().contains(exact)) {
+                    st = st.setValue(shapeProp, exact);
+                }
+            }
+        }
         if (flipY) {
             if (st.hasProperty(BlockStateProperties.HALF)) {
                 Half h = st.getValue(BlockStateProperties.HALF);
@@ -114,5 +128,42 @@ public final class TransformUtil {
             }
         }
         return st;
+    }
+
+    public static RailShape transformRailShape(RailShape shape, int rotYSteps, boolean flipX, boolean flipZ) {
+        BlockPos a, b;
+        switch (shape) {
+            case NORTH_SOUTH -> { a = new BlockPos(0, 0, -1); b = new BlockPos(0, 0, 1); }
+            case EAST_WEST -> { a = new BlockPos(-1, 0, 0); b = new BlockPos(1, 0, 0); }
+            case ASCENDING_EAST -> { a = new BlockPos(-1, 0, 0); b = new BlockPos(1, 1, 0); }
+            case ASCENDING_WEST -> { a = new BlockPos(-1, 1, 0); b = new BlockPos(1, 0, 0); }
+            case ASCENDING_NORTH -> { a = new BlockPos(0, 1, -1); b = new BlockPos(0, 0, 1); }
+            case ASCENDING_SOUTH -> { a = new BlockPos(0, 0, -1); b = new BlockPos(0, 1, 1); }
+            case SOUTH_EAST -> { a = new BlockPos(0, 0, 1); b = new BlockPos(1, 0, 0); }
+            case SOUTH_WEST -> { a = new BlockPos(0, 0, 1); b = new BlockPos(-1, 0, 0); }
+            case NORTH_WEST -> { a = new BlockPos(0, 0, -1); b = new BlockPos(-1, 0, 0); }
+            case NORTH_EAST -> { a = new BlockPos(0, 0, -1); b = new BlockPos(1, 0, 0); }
+            default -> { return shape; }
+        }
+        BlockPos ta = apply(a.getX(), a.getY(), a.getZ(), rotYSteps, flipX, flipZ);
+        BlockPos tb = apply(b.getX(), b.getY(), b.getZ(), rotYSteps, flipX, flipZ);
+        if (ta.getY() == 1 || tb.getY() == 1) {
+            BlockPos high = ta.getY() == 1 ? ta : tb;
+            if (high.getX() == 1) return RailShape.ASCENDING_EAST;
+            if (high.getX() == -1) return RailShape.ASCENDING_WEST;
+            if (high.getZ() == -1) return RailShape.ASCENDING_NORTH;
+            if (high.getZ() == 1) return RailShape.ASCENDING_SOUTH;
+        }
+        boolean north = ta.getZ() == -1 || tb.getZ() == -1;
+        boolean south = ta.getZ() == 1 || tb.getZ() == 1;
+        boolean east = ta.getX() == 1 || tb.getX() == 1;
+        boolean west = ta.getX() == -1 || tb.getX() == -1;
+        if (north && south) return RailShape.NORTH_SOUTH;
+        if (east && west) return RailShape.EAST_WEST;
+        if (south && east) return RailShape.SOUTH_EAST;
+        if (south && west) return RailShape.SOUTH_WEST;
+        if (north && west) return RailShape.NORTH_WEST;
+        if (north && east) return RailShape.NORTH_EAST;
+        return shape;
     }
 }

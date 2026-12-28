@@ -1201,17 +1201,21 @@ public final class ServerSculptEngine {
         int yEnd = layerY;
         SculptHistory.EditBatch batch = newBatch(player, level);
         BlockPos.MutableBlockPos worldPos = new BlockPos.MutableBlockPos();
-        for (int dy = yStart; dy <= yEnd; dy++) {
-            for (int dz = 0; dz < cb.sizeZ; dz++) {
-                for (int dx = 0; dx < cb.sizeX; dx++) {
-                    if (ignoreAir && cb.isAirAt(dx, dy, dz)) continue;
-                    BlockState st = cb.getBlock(dx, dy, dz);
-                    if (ignoreAir && st.isAir()) continue;
-                    BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
-                    worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
-                    BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
-                    CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
-                    batch.pasteBlock(worldPos, transformed, beNbt, rotY != 0 || flipX || flipZ, false);
+        for (int pass = 0; pass < 2; pass++) {
+            boolean deferredPass = (pass == 1);
+            for (int dy = yStart; dy <= yEnd; dy++) {
+                for (int dz = 0; dz < cb.sizeZ; dz++) {
+                    for (int dx = 0; dx < cb.sizeX; dx++) {
+                        if (ignoreAir && cb.isAirAt(dx, dy, dz)) continue;
+                        BlockState st = cb.getBlock(dx, dy, dz);
+                        if (ignoreAir && st.isAir()) continue;
+                        if (BlueprintPlacement.isDeferredPlacement(st) != deferredPass) continue;
+                        BlockPos t = TransformUtil.apply(dx, dy, dz, rotY, flipX, flipZ);
+                        worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                        BlockState transformed = TransformUtil.transformBlockState(st, rotY, flipX, flipZ);
+                        CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
+                        batch.pasteBlock(worldPos, transformed, beNbt, rotY != 0 || flipX || flipZ, false);
+                    }
                 }
             }
         }

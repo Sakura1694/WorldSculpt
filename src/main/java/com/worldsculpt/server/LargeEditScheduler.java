@@ -385,9 +385,10 @@ public final class LargeEditScheduler {
                                     BlockPos targetPos, int rotYSteps, boolean flipX, boolean flipZ,
                                     boolean ignoreAir, boolean cutMove, @Nullable SculptRegion cutSource,
                                     BlockPos anchorLocal) {
+        boolean suppressUpdates = ServerEvents.getCaps(player).noUpdates;
         PasteTask task = new PasteTask(
                 player.getUUID(), level, clipboard, targetPos.immutable(),
-                Math.floorMod(rotYSteps, 4), flipX, flipZ, ignoreAir, cutMove, cutSource, anchorLocal.immutable());
+                Math.floorMod(rotYSteps, 4), flipX, flipZ, ignoreAir, cutMove, cutSource, anchorLocal.immutable(), suppressUpdates);
         checkUnreconciledJournal(level.getServer(), task.leases());
         if (!enqueue(player.getUUID(), task)) {
             throw new IllegalStateException("已存在执行中的大型任务");
@@ -425,16 +426,17 @@ public final class LargeEditScheduler {
         // Phase 0: optional Cut-Move source clear
         private int cutCursor = 0;
 
-        // Phase 1: clipboard (dy, dz, dx) scan
+        // Phase 1: two-pass clipboard (pass 0 = support blocks, pass 1 = attached/dynamic redstone)
         private final long totalCells;
         private long scannedCells = 0;
+        private int pastePass = 0;
         private int curY = 0, curZ = 0, curX = 0;
         private int ticksRun = 0;
         private boolean committed = false;
 
         PasteTask(UUID playerId, ServerLevel level, SculptClipboard cb, BlockPos targetPos,
                   int steps, boolean flipX, boolean flipZ, boolean ignoreAir, boolean cutMove,
-                  @Nullable SculptRegion cutSource, BlockPos anchorLocal) {
+                  @Nullable SculptRegion cutSource, BlockPos anchorLocal, boolean suppressUpdates) {
             this.taskId = (cutMove ? "move-" : "paste-") + UUID.randomUUID().toString().substring(0, 8);
             this.playerId = playerId;
             this.level = level;
@@ -451,7 +453,7 @@ public final class LargeEditScheduler {
             this.originX = targetPos.getX() - tAnchor.getX();
             this.originY = targetPos.getY() - tAnchor.getY();
             this.originZ = targetPos.getZ() - tAnchor.getZ();
-            this.batch = new SculptHistory.EditBatch(level, true);
+            this.batch = new SculptHistory.EditBatch(level, suppressUpdates);
             long estimate = (ignoreAir ? cb.getNonAirCount() : cb.getVolume())
                     + (cutMove ? cb.getNonAirCount() : 0L);
             if (estimate > SculptHistory.MAX_CHANGED_BLOCKS)
@@ -479,7 +481,7 @@ public final class LargeEditScheduler {
                         srcMax.getX(), srcMax.getY(), srcMax.getZ(), "CUT_MOVE_SRC"));
             }
             this.leases = List.copyOf(leaseList);
-            this.totalCells = Math.max(1L, cb.getVolume() * (cutMove ? 2L : 1L));
+            this.totalCells = Math.max(1L, cb.getVolume() * (cutMove ? 3L : 2L));
         }
 
         void recordJournalStart(@Nullable MinecraftServer server) {
@@ -543,49 +545,57 @@ public final class LargeEditScheduler {
                 }
             }
 
-            // Phase 1: Paste clipboard cells
+            // Phase 1: Two-pass clipboard cells (Pass 0 = support blocks, Pass 1 = attached/dynamic redstone)
             int sx = cb.sizeX, sy = cb.sizeY, sz = cb.sizeZ;
             BlockPos.MutableBlockPos worldPos = new BlockPos.MutableBlockPos();
-            while (curY < sy) {
-                while (curZ < sz) {
-                    while (curX < sx) {
-                        int dx = curX++, dy = curY, dz = curZ;
-                        scannedCells++;
-                        inspections++;
+            while (pastePass < 2) {
+                boolean deferredPass = (pastePass == 1);
+                while (curY < sy) {
+                    while (curZ < sz) {
+                        while (curX < sx) {
+                            int dx = curX++, dy = curY, dz = curZ;
+                            scannedCells++;
+                            inspections++;
 
-                        if (!ignoreAir || !cb.isAirAt(dx, dy, dz)) {
-                            BlockState st = cb.getBlock(dx, dy, dz);
-                            if (st != null && (!ignoreAir || !st.isAir())) {
-                                BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
-                                worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
-                                if (!level.isLoaded(worldPos)) {
-                                    throw new IllegalStateException("目标区块未加载，已安全中止并回退");
-                                }
-                                BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
-                                if (transformedState != null) {
-                                    CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
-                                    if (cutMove && level.getBlockState(worldPos).hasBlockEntity())
-                                        throw new IllegalStateException("目标含容器或方块实体，已取消移动");
-                                    if (cutMove ? batch.setBlock(worldPos, transformedState, beNbt)
-                                            : batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, true)) writes++;
-                                    if (cutMove && (batch.hasHitLimit() || !level.getBlockState(worldPos).equals(transformedState)
-                                            || beNbt != null && !cb.matchesBlockEntity(level, worldPos, dx, dy, dz)))
-                                        throw new IllegalStateException("目标写入失败，已取消移动");
+                            if (!ignoreAir || !cb.isAirAt(dx, dy, dz)) {
+                                BlockState st = cb.getBlock(dx, dy, dz);
+                                if (st != null && (!ignoreAir || !st.isAir())
+                                        && BlueprintPlacement.isDeferredPlacement(st) == deferredPass) {
+                                    BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
+                                    worldPos.set(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                                    if (!level.isLoaded(worldPos)) {
+                                        throw new IllegalStateException("目标区块未加载，已安全中止并回退");
+                                    }
+                                    BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
+                                    if (transformedState != null) {
+                                        CompoundTag beNbt = cb.getBlockEntity(dx, dy, dz);
+                                        if (cutMove && level.getBlockState(worldPos).hasBlockEntity())
+                                            throw new IllegalStateException("目标含容器或方块实体，已取消移动");
+                                        if (cutMove ? batch.setBlock(worldPos, transformedState, beNbt)
+                                                : batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, true)) writes++;
+                                        if (cutMove && (batch.hasHitLimit() || !level.getBlockState(worldPos).equals(transformedState)
+                                                || beNbt != null && !cb.matchesBlockEntity(level, worldPos, dx, dy, dz)))
+                                            throw new IllegalStateException("目标写入失败，已取消移动");
+                                    }
                                 }
                             }
-                        }
 
-                        if (writes >= MAX_OPS_PER_TICK
-                                || ((inspections & 4095) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK)) {
-                            notifyProgress(server, cutMove ? "正在分帧移动建筑" : "正在分帧粘贴蓝图");
-                            return false;
+                            if (writes >= MAX_OPS_PER_TICK
+                                    || ((inspections & 4095) == 0 && (System.nanoTime() - startNs) >= MAX_NANOS_PER_TICK)) {
+                                notifyProgress(server, cutMove ? "正在分帧移动建筑" : "正在分帧粘贴蓝图");
+                                return false;
+                            }
                         }
+                        curX = 0;
+                        curZ++;
                     }
-                    curX = 0;
-                    curZ++;
+                    curZ = 0;
+                    curY++;
                 }
+                curY = 0;
                 curZ = 0;
-                curY++;
+                curX = 0;
+                pastePass++;
             }
 
             // Phase 2: Spawn saved entities & commit atomic Gzip Undo record

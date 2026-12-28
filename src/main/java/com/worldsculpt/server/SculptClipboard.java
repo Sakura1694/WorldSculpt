@@ -459,19 +459,23 @@ public final class SculptClipboard {
         int originZ = targetPos.getZ() - tAnchor.getZ();
 
         int placed = 0;
-        for (int dy = 0; dy < sizeY; dy++) {
-            for (int dz = 0; dz < sizeZ; dz++) {
-                for (int dx = 0; dx < sizeX; dx++) {
-                    if (ignoreAir && isAirAt(dx, dy, dz)) continue;
-                    BlockState st = getBlock(dx, dy, dz);
-                    if (st == null || (ignoreAir && st.isAir())) continue;
-                    BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
-                    BlockPos worldPos = new BlockPos(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
-                    BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
-                    if (transformedState == null) continue;
-                    CompoundTag beNbt = getBlockEntity(dx, dy, dz);
-                    if (batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, false)) {
-                        placed++;
+        for (int pass = 0; pass < 2; pass++) {
+            boolean deferredPass = (pass == 1);
+            for (int dy = 0; dy < sizeY; dy++) {
+                for (int dz = 0; dz < sizeZ; dz++) {
+                    for (int dx = 0; dx < sizeX; dx++) {
+                        if (ignoreAir && isAirAt(dx, dy, dz)) continue;
+                        BlockState st = getBlock(dx, dy, dz);
+                        if (st == null || (ignoreAir && st.isAir())) continue;
+                        if (BlueprintPlacement.isDeferredPlacement(st) != deferredPass) continue;
+                        BlockPos t = TransformUtil.apply(dx, dy, dz, steps, flipX, flipZ);
+                        BlockPos worldPos = new BlockPos(originX + t.getX(), originY + t.getY(), originZ + t.getZ());
+                        BlockState transformedState = TransformUtil.transformBlockState(st, steps, flipX, flipZ);
+                        if (transformedState == null) continue;
+                        CompoundTag beNbt = getBlockEntity(dx, dy, dz);
+                        if (batch.pasteBlock(worldPos, transformedState, beNbt, steps != 0 || flipX || flipZ, false)) {
+                            placed++;
+                        }
                     }
                 }
             }

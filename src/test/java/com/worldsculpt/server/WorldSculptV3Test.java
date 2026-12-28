@@ -365,6 +365,7 @@ public final class WorldSculptV3Test {
         net.minecraft.server.Bootstrap.bootStrap();
         ProjectionSafetyTest.run();
         LargeEditResilienceTest.run();
+        DynamicRedstoneTest.run();
         testTinker();
         testReplaySnapshots();
         for (var mode : net.minecraft.world.level.GameType.values()) {

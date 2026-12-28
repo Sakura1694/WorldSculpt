@@ -942,7 +942,7 @@ public final class SculptHistory {
                 failedWrites++;
                 return false;
             }
-            pastedCircuit |= updateCircuit && !sliced && BlueprintPlacement.circuit(state);
+            pastedCircuit |= updateCircuit && BlueprintPlacement.circuit(state);
             return true;
         }
 
@@ -950,12 +950,41 @@ public final class SculptHistory {
             if (!pastedCircuit) return;
             pastedCircuit = false;
             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            // Step 1: Resolve redstone wire connections before evaluating signals
             for (int i = 0; i < count; i++) {
                 var state = palette.get(newIdxArr[i]);
-                if (!BlueprintPlacement.circuit(state)) continue;
+                if (!state.is(net.minecraft.world.level.block.Blocks.REDSTONE_WIRE)) continue;
                 pos.set(posArr[i]);
-                if (level.isLoaded(pos) && level.getBlockState(pos).is(state.getBlock()))
-                    BlueprintPlacement.refresh(level, pos.immutable(), level.getBlockState(pos));
+                if (level.isLoaded(pos) && level.getBlockState(pos).is(state.getBlock())) {
+                    BlueprintPlacement.refreshWireShape(level, pos.immutable(), level.getBlockState(pos));
+                }
+            }
+            // Step 2: Refresh passive circuits and powered/activator/detector rails while locking blueprint RailShape
+            for (int i = 0; i < count; i++) {
+                var state = palette.get(newIdxArr[i]);
+                if (!BlueprintPlacement.isPassiveCircuit(state) && !BlueprintPlacement.isRail(state)) continue;
+                pos.set(posArr[i]);
+                if (level.isLoaded(pos) && level.getBlockState(pos).is(state.getBlock())) {
+                    BlueprintPlacement.refreshPassive(level, pos.immutable(), state);
+                }
+            }
+            // Step 3: Keep pasted observers quiet so neighbor updates from paste do not trigger false pulses
+            for (int i = 0; i < count; i++) {
+                var state = palette.get(newIdxArr[i]);
+                if (!BlueprintPlacement.isObserver(state)) continue;
+                pos.set(posArr[i]);
+                if (level.isLoaded(pos)) {
+                    BlueprintPlacement.stabilizeObserver(level, pos.immutable());
+                }
+            }
+            // Step 4: Refresh actuators (pistons/dispensers/droppers) only after passive signals and observers settle
+            for (int i = 0; i < count; i++) {
+                var state = palette.get(newIdxArr[i]);
+                if (!BlueprintPlacement.isActuator(state)) continue;
+                pos.set(posArr[i]);
+                if (level.isLoaded(pos) && level.getBlockState(pos).is(state.getBlock())) {
+                    BlueprintPlacement.refreshActuator(level, pos.immutable(), state);
+                }
             }
             // Keep immediate connection changes in history; later external changes still veto replay.
             for (int i = 0; i < count; i++) {
