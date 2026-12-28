@@ -144,7 +144,8 @@ public final class ServerStandaloneHandler {
     private static boolean canEdit(ServerPlayer player, BlockPos pos) {
         ServerLevel level = player.serverLevel();
         return level.isInWorldBounds(pos) && level.isLoaded(pos)
-                && level.getWorldBorder().isWithinBounds(pos) && level.mayInteract(player,pos);
+                && level.getWorldBorder().isWithinBounds(pos) && level.mayInteract(player,pos)
+                && !LargeEditScheduler.isLockedByOther(level.dimension(), pos, player.getUUID());
     }
 
     private static boolean stillMatches(BlockState current, CompoundTag tag) {

@@ -21,6 +21,7 @@ import java.util.*;
 
 /** Server-owned projection, bottom up. Never carry a debit, snapshot or placement across ticks. */
 final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
+    private final String taskId;
     private final ServerPlayer player;
     private final ServerLevel level;
     private final SculptClipboard source;
@@ -28,7 +29,9 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
     private final int projection, rotation, end, begin;
     private final boolean flipX,flipZ,borrow;
     private final BlockPos origin;
+    private final List<LargeEditScheduler.RegionLease> leases;
     private int cursor;
+    private boolean finished = false;
     private final Bill bill=new Bill();
     private final Map<Block,List<Target>> pending=new LinkedHashMap<>();
     record Cell(BlockPos pos,BlockState state) {}
@@ -59,8 +62,13 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
             return;
         }
         var task=new SurvivalProjectionFill(player,session,request,loans);
-        if (!LargeEditScheduler.enqueue(id,task)) {
-            ServerEvents.syncPlayerState(player,"已有任务进行中，请等待结算",true);
+        try {
+            if (!LargeEditScheduler.enqueue(id,task)) {
+                ServerEvents.syncPlayerState(player,"已有任务进行中，请等待结算",true);
+                return;
+            }
+        } catch (IllegalStateException conflict) {
+            ServerEvents.syncPlayerState(player,conflict.getMessage(),true);
             return;
         }
         loans.recordCompletedRequestId(id,req);
@@ -68,6 +76,7 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
     }
 
     private SurvivalProjectionFill(ServerPlayer p,ServerSculptEngine.PlayerSession session,CompoundTag t,ProjectionLoanStorage ledger) {
+        taskId="sfill-"+UUID.randomUUID().toString().substring(0,8);
         player=p;
         level=p.serverLevel();
         loans=ledger;
@@ -82,10 +91,23 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
         int area=source.sizeX*source.sizeZ;
         begin=cursor=range[0]*area;
         end=range[1]*area;
+        BlockPos minCorner=TransformUtil.computeMinTransformedCorner(source.sizeX,source.sizeY,source.sizeZ,rotation,flipX,flipZ).offset(origin);
+        BlockPos size=TransformUtil.computeTransformedSize(source.sizeX,source.sizeY,source.sizeZ,rotation);
+        BlockPos maxCorner=minCorner.offset(size.getX()-1,size.getY()-1,size.getZ()-1);
+        leases=List.of(new LargeEditScheduler.RegionLease(
+                taskId,p.getUUID(),level.dimension(),
+                minCorner.getX(),minCorner.getY(),minCorner.getZ(),
+                maxCorner.getX(),maxCorner.getY(),maxCorner.getZ(),"SURVIVAL_FILL"));
     }
 
-    @Override public int percent() { return (int)(100L*(cursor-begin)/(end-begin)); }
-    @Override public void onAbort(MinecraftServer server) {}
+    @Override public String taskId() { return taskId; }
+    @Override public List<LargeEditScheduler.RegionLease> leases() { return leases; }
+    @Override public int percent() { return (int)(100L*(cursor-begin)/Math.max(1,end-begin)); }
+    @Override public void onAbort(MinecraftServer server) {
+        if (!finished) {
+            finish("生存填充任务已中断（已完成批次已独立结算，未跨帧保留扣款）");
+        }
+    }
 
     @Override public boolean step(MinecraftServer server) {
         var session=ServerSculptEngine.getSession(player);
@@ -126,6 +148,7 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
     private boolean free(Cell c) {
         var p=c.pos;
         return level.isInWorldBounds(p) && level.isLoaded(p) && level.getWorldBorder().isWithinBounds(p)
+                && !LargeEditScheduler.isLockedByOther(level.dimension(),p,player.getUUID())
                 && level.getBlockState(p).isAir() && !loans.outstanding(level.dimension(),p)
                 && level.mayInteract(player,p) && level.isUnobstructed(c.state,p,CollisionContext.empty());
     }
@@ -250,6 +273,7 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
                                BlockState state, BlockState replaceExpected) {
         if (level.captureBlockSnapshots || !level.isInWorldBounds(pos) || !level.isLoaded(pos)
                 || !level.getWorldBorder().isWithinBounds(pos) || !level.mayInteract(player, pos)
+                || LargeEditScheduler.isLockedByOther(level.dimension(), pos, player.getUUID())
                 || ProjectionLoanStorage.get(level.getServer()).outstanding(level.dimension(), pos)) return false;
         BlockState current = level.getBlockState(pos);
         if (replaceExpected == null ? (!current.isAir() && !current.canBeReplaced())
@@ -298,16 +322,20 @@ final class SurvivalProjectionFill implements LargeEditScheduler.TickTask {
     }
 
     private boolean finish(String status) {
+        if (finished) return true;
+        finished = true;
         var ids=new LinkedHashSet<>(bill.unfilled.keySet());
         ids.removeIf(key->bill.missing(key)==0);
         ids.addAll(bill.debt.keySet());
         var rows=ids.stream().map(id->new S2CFillReport.Row(id,bill.missing(id),bill.debt.getOrDefault(id,0))).toList();
-        for (int i=0;i<Math.max(1,rows.size());i+=128) {
-            int stop=Math.min(i+128,rows.size());
-            SculptNetwork.sendToPlayer(player,new S2CFillReport(projection,i==0,stop==rows.size(),bill.placed,bill.paid,bill.borrowed,
-                    bill.skipped,status,rows.subList(i,stop)));
+        if (player.connection != null && !player.hasDisconnected()) {
+            for (int i=0;i<Math.max(1,rows.size());i+=128) {
+                int stop=Math.min(i+128,rows.size());
+                SculptNetwork.sendToPlayer(player,new S2CFillReport(projection,i==0,stop==rows.size(),bill.placed,bill.paid,bill.borrowed,
+                        bill.skipped,status,rows.subList(i,stop)));
+            }
+            ServerSculptEngine.syncLoanState(player,loans);
         }
-        ServerSculptEngine.syncLoanState(player,loans);
         return true;
     }
 }

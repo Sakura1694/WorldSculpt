@@ -99,6 +99,12 @@ public final class SculptHistory {
         }
     }
 
+    public record RollbackSummary(int totalWritten, int restored, int skippedConflicts, int skippedUnloaded) {
+        public boolean clean() {
+            return skippedConflicts == 0 && skippedUnloaded == 0;
+        }
+    }
+
     /**
      * Unpacked primitive arrays used transiently during Undo/Redo playback.
      */
@@ -115,6 +121,24 @@ public final class SculptHistory {
             this.oldIdx = oldIdx;
             this.newIdx = newIdx;
             this.count = count;
+        }
+
+        @Nullable
+        public BlockPos[] computeBounds() {
+            if (count <= 0 || posLongs == null || posLongs.length == 0) return null;
+            int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+            int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+            for (int i = 0; i < count; i++) {
+                long pl = posLongs[i];
+                int x = BlockPos.getX(pl), y = BlockPos.getY(pl), z = BlockPos.getZ(pl);
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (z < minZ) minZ = z;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+                if (z > maxZ) maxZ = z;
+            }
+            return new BlockPos[]{new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ)};
         }
     }
 
@@ -529,6 +553,11 @@ public final class SculptHistory {
             rec = h.undoStack.peek();
             level = player.server.getLevel(rec.dimension);
             if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            UnpackedBlocks preUnpack = rec.blockLog.count > 0 ? rec.blockLog.unpack() : null;
+            BlockPos[] bounds = preUnpack != null ? preUnpack.computeBounds() : null;
+            if (bounds != null && LargeEditScheduler.hasRegionConflict(rec.dimension, bounds[0], bounds[1], player.getUUID())) {
+                throw new IllegalStateException("该区域正有其他大型建造/回放任务执行，已取消撤销以防冲突");
+            }
             if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
                 LargeEditScheduler.enqueueUndoRedo(player, level, rec, false);
             } else {
@@ -555,6 +584,11 @@ public final class SculptHistory {
             rec = h.redoStack.peek();
             level = player.server.getLevel(rec.dimension);
             if (level == null) throw new IllegalStateException("原维度未加载，操作已取消");
+            UnpackedBlocks preUnpack = rec.blockLog.count > 0 ? rec.blockLog.unpack() : null;
+            BlockPos[] bounds = preUnpack != null ? preUnpack.computeBounds() : null;
+            if (bounds != null && LargeEditScheduler.hasRegionConflict(rec.dimension, bounds[0], bounds[1], player.getUUID())) {
+                throw new IllegalStateException("该区域正有其他大型建造/回放任务执行，已取消重做以防冲突");
+            }
             if (rec.blockLog.count > TICK_SLICE_THRESHOLD) {
                 LargeEditScheduler.enqueueUndoRedo(player, level, rec, true);
             } else {
@@ -604,7 +638,7 @@ public final class SculptHistory {
 
     private static boolean matchesSource(ServerLevel level, BlockPos pos, BlockState from, BlockState to,
                                          @Nullable BeChange be, boolean redo) {
-        if (!level.isInWorldBounds(pos) || level.getBlockState(pos) != from) return false;
+        if (!level.isInWorldBounds(pos) || !level.isLoaded(pos) || level.getBlockState(pos) != from) return false;
         if (!from.hasBlockEntity()) return true;
         // A pure property edit deliberately does not own the live inventory.
         if (be == null) return from.is(to.getBlock());
@@ -878,7 +912,9 @@ public final class SculptHistory {
         }
 
         boolean pasteBlock(BlockPos pos, BlockState state, @Nullable CompoundTag nbt, boolean transformed, boolean sliced) {
-            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+            UUID actorId = actor != null ? actor.getUUID() : null;
+            if (!level.isInWorldBounds(pos) || !level.isLoaded(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                    || LargeEditScheduler.isLockedByOther(level.dimension(), pos, actorId)
                     || actor != null && !level.mayInteract(actor, pos)) {
                 failedWrites++;
                 return false;
@@ -918,14 +954,16 @@ public final class SculptHistory {
                 var state = palette.get(newIdxArr[i]);
                 if (!BlueprintPlacement.circuit(state)) continue;
                 pos.set(posArr[i]);
-                if (level.getBlockState(pos).is(state.getBlock()))
+                if (level.isLoaded(pos) && level.getBlockState(pos).is(state.getBlock()))
                     BlueprintPlacement.refresh(level, pos.immutable(), level.getBlockState(pos));
             }
             // Keep immediate connection changes in history; later external changes still veto replay.
             for (int i = 0; i < count; i++) {
                 var state = palette.get(newIdxArr[i]);
                 if (!BlueprintPlacement.circuit(state)) continue;
-                var live = level.getBlockState(pos.set(posArr[i]));
+                pos.set(posArr[i]);
+                if (!level.isLoaded(pos)) continue;
+                var live = level.getBlockState(pos);
                 if (live.is(state.getBlock())) newIdxArr[i] = internPalette(palette, paletteLookup, live);
             }
         }
@@ -966,6 +1004,9 @@ public final class SculptHistory {
 
         /** Change only the state of a live container, without clearing its inventory or capabilities. */
         boolean editProperties(BlockPos pos, BlockState dry) {
+            UUID actorId = actor != null ? actor.getUUID() : null;
+            if (!level.isInWorldBounds(pos) || !level.isLoaded(pos)
+                    || LargeEditScheduler.isLockedByOther(level.dimension(), pos, actorId)) return false;
             BlockState old = level.getBlockState(pos);
             if (!old.is(dry.getBlock()) || old == dry || count >= MAX_CHANGED_BLOCKS) return false;
             if (!old.hasBlockEntity()) return setBlock(pos, dry);
@@ -983,7 +1024,9 @@ public final class SculptHistory {
         }
 
         public boolean setBlock(BlockPos pos, BlockState newState, @Nullable CompoundTag newBeNbt) {
-            if (!level.isInWorldBounds(pos)) return false;
+            UUID actorId = actor != null ? actor.getUUID() : null;
+            if (!level.isInWorldBounds(pos) || !level.isLoaded(pos)
+                    || LargeEditScheduler.isLockedByOther(level.dimension(), pos, actorId)) return false;
             if (count >= MAX_CHANGED_BLOCKS) {
                 hitLimit = true;
                 return false;
@@ -1042,16 +1085,41 @@ public final class SculptHistory {
         }
 
         void rollback() {
+            rollbackDetailed();
+        }
+
+        RollbackSummary rollbackDetailed() {
+            int restored = 0;
+            int skippedConflicts = 0;
+            int skippedUnloaded = 0;
             // Reverse the actual prefix, including repeated positions in overlapping moves.
             for (int i = count - 1; i >= 0; --i) {
                 BlockPos p = BlockPos.of(posArr[i]);
-                replayBlock(level, p, palette.get(newIdxArr[i]), palette.get(oldIdxArr[i]), flags,
-                        snapshotAt(beChanges, i), false, true);
+                try {
+                    if (!level.isLoaded(p)) {
+                        skippedUnloaded++;
+                        continue;
+                    }
+                    if (replayBlock(level, p, palette.get(newIdxArr[i]), palette.get(oldIdxArr[i]), flags,
+                            snapshotAt(beChanges, i), false, true)) {
+                        restored++;
+                    } else {
+                        skippedConflicts++;
+                    }
+                } catch (RuntimeException ex) {
+                    skippedConflicts++;
+                    WorldSculptMod.LOGGER.warn("Rollback skipped conflict at {}: {}", p, ex.toString());
+                }
             }
             for (int i = entityChanges.size() - 1; i >= 0; --i) {
-                EntityChange change = entityChanges.get(i);
-                applyEntityChange(level, change, change.oldNbt());
+                try {
+                    EntityChange change = entityChanges.get(i);
+                    applyEntityChange(level, change, change.oldNbt());
+                } catch (RuntimeException ex) {
+                    WorldSculptMod.LOGGER.warn("Rollback skipped entity change {}: {}", i, ex.toString());
+                }
             }
+            return new RollbackSummary(count, restored, skippedConflicts, skippedUnloaded);
         }
 
         public int commitBrushStroke(ServerPlayer player, String brushKey, String historyLabel) {

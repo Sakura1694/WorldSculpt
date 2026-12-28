@@ -98,8 +98,62 @@ public final class ServerEvents {
                                                     .requires(src -> src.hasPermission(2))
                                                     .executes(ctx -> runLoanClear(ctx.getSource(),
                                                             net.minecraft.commands.arguments.EntityArgument.getPlayer(ctx, "player"), true)))))
+                            .then(net.minecraft.commands.Commands.literal("recovery")
+                                    .executes(ctx -> runRecoveryCheck(ctx.getSource()))
+                                    .then(net.minecraft.commands.Commands.literal("clear")
+                                            .executes(ctx -> runRecoveryClear(ctx.getSource(), false))
+                                            .then(net.minecraft.commands.Commands.literal("all")
+                                                    .requires(src -> src.hasPermission(2))
+                                                    .executes(ctx -> runRecoveryClear(ctx.getSource(), true)))))
             );
         }
+    }
+
+    private static int runRecoveryCheck(net.minecraft.commands.CommandSourceStack source) {
+        LargeEditJournalStorage journal = LargeEditJournalStorage.get(source.getServer());
+        if (journal == null) return 0;
+        ServerPlayer caller = source.getPlayer();
+        boolean isOp = source.hasPermission(2);
+        List<LargeEditJournalStorage.JournalEntry> list = (isOp || caller == null)
+                ? journal.getUnreconciledEntries()
+                : journal.getUnreconciledForPlayer(caller.getUUID());
+        if (list.isEmpty()) {
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                    "§a[塑界工坊] 未发现待核对的分帧崩溃/异常中断记录。"), false);
+            return 1;
+        }
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                "§e[塑界工坊] 检测到 " + list.size() + " 条未核对的分帧中断记录（核对现场后可执行 /ws recovery clear）："), false);
+        int limit = Math.min(20, list.size());
+        for (int i = 0; i < limit; i++) {
+            var e = list.get(i);
+            String line = (i + 1) + ". [" + e.status() + "] " + e.kind() + " | 维度 " + e.dimension().location()
+                    + " | 区域 " + e.minPos().toShortString() + " ~ " + e.maxPos().toShortString()
+                    + " | 已写入 " + e.writtenBlocks() + " | " + e.note();
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal("§7" + line), false);
+        }
+        return list.size();
+    }
+
+    private static int runRecoveryClear(net.minecraft.commands.CommandSourceStack source, boolean all) {
+        LargeEditJournalStorage journal = LargeEditJournalStorage.get(source.getServer());
+        if (journal == null) return 0;
+        int cleared;
+        if (all) {
+            if (!source.hasPermission(2)) {
+                source.sendFailure(net.minecraft.network.chat.Component.literal("§c[塑界工坊] 清除全部玩家恢复记录需要 OP 权限"));
+                return 0;
+            }
+            cleared = journal.clearAllUnreconciled();
+        } else {
+            ServerPlayer caller = source.getPlayer();
+            if (caller == null) cleared = journal.clearAllUnreconciled();
+            else cleared = journal.clearForPlayer(caller.getUUID());
+        }
+        int finalCleared = cleared;
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(
+                "§a[塑界工坊] 已确认并清除 " + finalCleared + " 条分帧恢复记录。"), true);
+        return Math.max(1, finalCleared);
     }
 
     private static int runLoanClear(net.minecraft.commands.CommandSourceStack source, ServerPlayer target, boolean targetingOther) {
@@ -238,6 +292,35 @@ public final class ServerEvents {
     public void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         LargeEditScheduler.tick(event.getServer());
+    }
+
+    @SubscribeEvent
+    public void onChunkUnload(net.minecraftforge.event.level.ChunkEvent.Unload event) {
+        if (event.getLevel() instanceof ServerLevel level && event.getChunk() != null) {
+            net.minecraft.world.level.ChunkPos cp = event.getChunk().getPos();
+            LargeEditScheduler.onChunkUnload(level, cp.x, cp.z);
+        }
+    }
+
+    @SubscribeEvent
+    public void onServerStopping(net.minecraftforge.event.server.ServerStoppingEvent event) {
+        LargeEditScheduler.onServerStopping(event.getServer());
+    }
+
+    @SubscribeEvent
+    public void onPlayerLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer sp && sp.getServer() != null) {
+            LargeEditJournalStorage journal = LargeEditJournalStorage.get(sp.getServer());
+            if (journal == null) return;
+            List<LargeEditJournalStorage.JournalEntry> issues = sp.hasPermissions(2)
+                    ? journal.getUnreconciledEntries()
+                    : journal.getUnreconciledForPlayer(sp.getUUID());
+            if (!issues.isEmpty()) {
+                sp.displayClientMessage(net.minecraft.network.chat.Component.literal(
+                        "§e[塑界工坊] 检测到 " + issues.size()
+                                + " 条上次异常停服/回退冲突遗留的分帧记录，请执行 /ws recovery 查看并核对后再继续操作"), false);
+            }
+        }
     }
 
     @SubscribeEvent
