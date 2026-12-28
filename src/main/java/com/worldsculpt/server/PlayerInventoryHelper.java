@@ -415,16 +415,7 @@ public final class PlayerInventoryHelper {
     private static int consumeFromItemHandler(IItemHandler handler, Predicate<ItemStack> pureMatcher,
                                               int maxNeed, Set<ItemStack> visited) {
         if (handler == null || maxNeed <= 0) return 0;
-        int taken = 0;
-        int slots = Math.min(4096, handler.getSlots());
-        for (int i = 0; i < slots && taken < maxNeed; i++) {
-            ItemStack st = handler.getStackInSlot(i);
-            if (st.isEmpty() || !visited.add(st)) continue;
-            if (pureMatcher.test(st.copy())) {
-                ItemStack extracted = handler.extractItem(i, maxNeed - taken, false);
-                taken += extracted.getCount();
-            }
-        }
-        return taken;
+        SafeItemHandler.ExtractResult res = SafeItemHandler.extractTransactional(handler, pureMatcher, maxNeed, false);
+        return res.ok() ? res.extracted() : 0;
     }
 }
