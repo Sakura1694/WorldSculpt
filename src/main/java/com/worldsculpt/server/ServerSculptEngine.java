@@ -177,8 +177,12 @@ public final class ServerSculptEngine {
             return;
         }
         if (pkt.action==C2SActionPacket.ActionType.PROJECTION_FILL_LAYER &&
-                (!player.isCreative() || pkt.data.getBoolean("survival"))) {
-            SurvivalProjectionFill.start(player,getSession(player),pkt.data);
+                (!player.isCreative() || pkt.data.getBoolean("survival") || pkt.data.getBoolean("autoStock"))) {
+            if (pkt.data.getBoolean("autoStock")) {
+                SurvivalAutoStocking.start(player,getSession(player),pkt.data);
+            } else {
+                SurvivalProjectionFill.start(player,getSession(player),pkt.data);
+            }
             return;
         }
         // Survival players can safely use Blueprint Projections and Projection Loans (with anti-dupe ledger)!
@@ -1565,6 +1569,24 @@ public final class ServerSculptEngine {
         while (left > 0) {
             int chunk = Math.min(left, maxStack);
             net.minecraft.world.item.ItemStack stack = new net.minecraft.world.item.ItemStack(item, chunk);
+            if (!player.getInventory().add(stack) && !stack.isEmpty()) {
+                player.drop(stack, false);
+            }
+            left -= chunk;
+        }
+        player.getInventory().setChanged();
+        if (player.inventoryMenu != null) {
+            player.inventoryMenu.broadcastChanges();
+        }
+    }
+
+    static void refundPlayerExactStack(ServerPlayer player, net.minecraft.world.item.ItemStack template, int count) {
+        if (template == null || template.isEmpty() || count <= 0) return;
+        int maxStack = Math.max(1, template.getMaxStackSize());
+        int left = count;
+        while (left > 0) {
+            int chunk = Math.min(left, maxStack);
+            net.minecraft.world.item.ItemStack stack = template.copyWithCount(chunk);
             if (!player.getInventory().add(stack) && !stack.isEmpty()) {
                 player.drop(stack, false);
             }
