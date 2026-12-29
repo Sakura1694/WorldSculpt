@@ -503,7 +503,7 @@ public class WorldSculptScreen extends Screen {
         // Group 2: 放置控制 (4..10) — +3px subtle divider gap
         int g2Top = listTop + 4 * step + 3;
         addRailToggle(rx, g2Top, "方块微调", s.caps.tinker,
-                "右键改值，Shift + 右键换属性，按住 Ctrl 反向。\n栅栏默认轮换 16 种连接，可切换到单独方向。邻居更新可能重算连接。\n微调优先于替换与强放。需要创造模式或 OP。", () -> {
+                "右键改值，Shift + 右键换属性，按住 Ctrl 反向。\n栅栏默认轮换 16 种连接，可切换到单独方向。邻居更新可能重算连接。\n微调优先于替换与强放。生存模式支持 6 格内安全外观微调（朝向/单半砖上下/楼梯/栅栏/雪顶），完整属性需创造模式或 OP。", () -> {
             s.caps.tinker = !s.caps.tinker; s.pushCapabilitiesToServer(s.caps.tinker ? "微调开启 · 右键改值，Shift + 右键换属性" : "关闭方块微调");
         });
         addRailToggle(rx, g2Top + step, "禁止更新", s.caps.noUpdates,

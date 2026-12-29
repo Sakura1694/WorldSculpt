@@ -12,8 +12,8 @@ import java.util.function.ToIntFunction;
  * - Pure Java (no client imports) so both client GUIs and unit tests share identical behavior.
  */
 public final class ChineseTooltipWrap {
-    private static final String NO_LINE_START = "，。、；：！？》）】」』·…—%.,;:!?)]}";
-    private static final String NO_LINE_END = "《（【「『([{";
+    private static final String NO_LINE_START = "，。、；：！？》）】」』”’·…—%.,;:!?)]}";
+    private static final String NO_LINE_END = "《（【「『“‘([{";
 
     private ChineseTooltipWrap() {}
 
@@ -72,6 +72,49 @@ public final class ChineseTooltipWrap {
             tokens.set(last, tokens.get(last) + pendingStyle);
         }
         return tokens;
+    }
+
+    /** Hard-splits any single token (such as a long minecraft:* item ID under high GUI scale) that exceeds limit. */
+    private static List<String> splitOverlongTokens(List<String> rawTokens, int limit, ToIntFunction<String> widthFn) {
+        List<String> out = new ArrayList<>(rawTokens.size());
+        for (String tok : rawTokens) {
+            if (widthFn.applyAsInt(tok) <= limit) {
+                out.add(tok);
+                continue;
+            }
+            StringBuilder piece = new StringBuilder();
+            int visibleInPiece = 0;
+            String activeStyle = "";
+            int n = tok.length();
+            int i = 0;
+            while (i < n) {
+                StringBuilder unit = new StringBuilder();
+                while (i + 1 < n && tok.charAt(i) == '§') {
+                    unit.append(tok, i, i + 2);
+                    i += 2;
+                }
+                if (i < n) {
+                    unit.append(tok.charAt(i));
+                    i++;
+                }
+                String u = unit.toString();
+                if (visibleInPiece > 0 && widthFn.applyAsInt(piece + u) > limit) {
+                    String done = piece.toString();
+                    out.add(done);
+                    activeStyle = carryStyle(done);
+                    piece.setLength(0);
+                    piece.append(activeStyle).append(u);
+                    visibleInPiece = 1;
+                } else {
+                    piece.append(u);
+                    visibleInPiece++;
+                }
+            }
+            if (piece.length() > 0) {
+                out.add(piece.toString());
+            }
+        }
+        return out;
     }
 
     private static char firstVisibleChar(String token) {
@@ -133,7 +176,7 @@ public final class ChineseTooltipWrap {
                 result.add("");
                 continue;
             }
-            List<String> tokens = tokenize(rawPara.stripTrailing());
+            List<String> tokens = splitOverlongTokens(tokenize(rawPara.stripTrailing()), limit, widthFn);
             List<String> curTokens = new ArrayList<>();
             StringBuilder cur = new StringBuilder();
 
@@ -159,19 +202,45 @@ public final class ChineseTooltipWrap {
                     continue;
                 }
 
-                // Need to break line before tok, obeying Kinsoku rules
-                String carryToNext = "";
+                // Need to break line before tok, obeying Kinsoku rules (including consecutive punctuation like …… or ）。)
+                List<String> carriedTokens = new ArrayList<>();
                 if (forbiddenStart && curTokens.size() > 1) {
-                    // Pull previous non-space token down so punctuation stays attached to it
-                    String pulled = curTokens.remove(curTokens.size() - 1);
-                    while (!curTokens.isEmpty() && firstVisibleChar(curTokens.get(curTokens.size() - 1)) == ' ') {
-                        curTokens.remove(curTokens.size() - 1);
+                    int idx = curTokens.size() - 1;
+                    while (idx >= 0 && firstVisibleChar(curTokens.get(idx)) == ' ') idx--;
+                    // Walk past any consecutive trailing forbidden-start punctuation to find the preceding base token
+                    while (idx >= 0) {
+                        char ch = firstVisibleChar(curTokens.get(idx));
+                        if (ch == '\0' || !isForbiddenLineStart(ch)) break;
+                        idx--;
                     }
-                    carryToNext = pulled;
+                    if (idx > 0) {
+                        // Also pull any opening bracket/quote directly before the pulled base token
+                        while (idx > 1) {
+                            char prevEnd = lastVisibleChar(curTokens.get(idx - 1));
+                            if (prevEnd != '\0' && isForbiddenLineEnd(prevEnd)) idx--;
+                            else break;
+                        }
+                        for (int k = idx; k < curTokens.size(); k++) {
+                            carriedTokens.add(curTokens.get(k));
+                        }
+                        curTokens.subList(idx, curTokens.size()).clear();
+                        while (!curTokens.isEmpty() && firstVisibleChar(curTokens.get(curTokens.size() - 1)) == ' ') {
+                            curTokens.remove(curTokens.size() - 1);
+                        }
+                    } else if (candWidth <= limit + 24) {
+                        // Entire line is a single base token + punctuation; keep punctuation attached rather than stranding it
+                        cur.append(tok);
+                        curTokens.add(tok);
+                        continue;
+                    }
                 } else if (!curTokens.isEmpty()) {
-                    char endCh = lastVisibleChar(curTokens.get(curTokens.size() - 1));
-                    if (endCh != '\0' && isForbiddenLineEnd(endCh) && curTokens.size() > 1) {
-                        carryToNext = curTokens.remove(curTokens.size() - 1);
+                    while (curTokens.size() > 1) {
+                        char endCh = lastVisibleChar(curTokens.get(curTokens.size() - 1));
+                        if (endCh != '\0' && isForbiddenLineEnd(endCh)) {
+                            carriedTokens.add(0, curTokens.remove(curTokens.size() - 1));
+                        } else {
+                            break;
+                        }
                     }
                 }
 
@@ -183,10 +252,10 @@ public final class ChineseTooltipWrap {
 
                 curTokens.clear();
                 cur.setLength(0);
-                if (!carryToNext.isEmpty()) {
-                    String carried = stylePrefix + carryToNext;
-                    curTokens.add(carried);
-                    cur.append(carried);
+                for (int k = 0; k < carriedTokens.size(); k++) {
+                    String ct = (k == 0) ? (stylePrefix + carriedTokens.get(k)) : carriedTokens.get(k);
+                    curTokens.add(ct);
+                    cur.append(ct);
                 }
                 if (first != ' ') {
                     String nextTok = cur.length() == 0 ? (stylePrefix + tok) : tok;

@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
-/** Copy only unbound decorations and vehicles. Creatures are listed, never minted from a file. */
+/** Copy decorations, vehicles, and (in Creative paste) non-boss mobs with automatic pet ownership claim. */
 final class BlueprintEntities {
     private BlueprintEntities() {}
     private static final Set<String> PLACEABLE = Set.of("armor_stand", "painting", "item_frame", "glow_item_frame",
@@ -61,6 +61,26 @@ final class BlueprintEntities {
             horse.setOwnerUUID(newOwnerId);
             horse.setTamed(true);
         }
+    }
+
+    private static final Set<String> BOSS_MOBS = Set.of(
+            "minecraft:ender_dragon", "minecraft:wither", "minecraft:warden", "minecraft:elder_guardian");
+
+    static boolean isNonBossMob(String id) {
+        if (id == null || id.isEmpty() || BOSS_MOBS.contains(id) || placeable(id)) return false;
+        ResourceLocation key = ResourceLocation.tryParse(id);
+        return key != null && BuiltInRegistries.ENTITY_TYPE.getOptional(key)
+                .filter(type -> type.getCategory() != MobCategory.MISC).isPresent();
+    }
+
+    /**
+     * Creative-mode player paste may spawn decorations, vehicles, and non-boss living mobs
+     * (so tamed pets are actually imported and claimed for the pasting player).
+     */
+    static boolean canPasteInCreative(CompoundTag nbt) {
+        if (!included(nbt)) return false;
+        String id = nbt.getString("id");
+        return placeable(id) || isNonBossMob(id);
     }
 
     static boolean included(CompoundTag nbt) {

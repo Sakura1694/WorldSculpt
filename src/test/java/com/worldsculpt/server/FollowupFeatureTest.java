@@ -4,10 +4,13 @@ import com.worldsculpt.common.BlockTinker;
 import com.worldsculpt.common.ChineseTooltipWrap;
 import com.worldsculpt.common.ProjectionList;
 import com.worldsculpt.common.SurvivalBlockTinkerPolicy;
+import com.worldsculpt.common.TransformUtil;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
@@ -34,20 +37,25 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
- * Regression suite for post-4.5.0 gameplay follow-up items:
- * 1. BlockLegalityUtil ("合法化") structural multi-block repair + cosmetic protection
- * 2. ChineseTooltipWrap CJK Kinsoku line-break rules
- * 3. BlueprintEntities owned-pet automatic ownership claim (wild mobs untouched)
- * 4. ProjectionInventory independent section budgets (4096+ chests, 8224 items, 4097 mobs, 16385 unscanned)
- * 5. SurvivalBlockTinkerPolicy zero-exploit cosmetic whitelist
+ * Regression suite for post-4.5.0 gameplay follow-up items & GPT review fixes:
+ * 1. BlockLegalityUtil ("合法化") structural repair + out-of-selection & unloaded-chunk safety
+ * 2. ChineseTooltipWrap CJK Kinsoku rules, consecutive punctuation, and high-GUI-scale long ID wrapping
+ * 3. BlueprintEntities Creative non-boss paste, owned-pet claim, wild-mob preservation, and boss blocking
+ * 4. SchemCodec + ProjectionInventory end-to-end 4097+ entity overflow & independent section budgets
+ * 5. TransformUtil.transformEntityPos mirror/rotation consistency
+ * 6. SurvivalBlockTinkerPolicy zero-exploit cosmetic whitelist
  */
 final class FollowupFeatureTest {
     private static void check(boolean cond, String msg) {
@@ -56,9 +64,18 @@ final class FollowupFeatureTest {
 
     private static void testBlockLegality() {
         Map<BlockPos, BlockState> world = new HashMap<>();
+        Set<BlockPos> selected = new HashSet<>();
+        Set<BlockPos> unloaded = new HashSet<>();
         BlockLegalityUtil.WorldGrid grid = new BlockLegalityUtil.WorldGrid() {
-            @Override public BlockState get(BlockPos pos) { return world.getOrDefault(pos, Blocks.AIR.defaultBlockState()); }
-            @Override public void set(BlockPos pos, BlockState state) { world.put(pos.immutable(), state); }
+            @Override public BlockState get(BlockPos pos) {
+                if (unloaded.contains(pos)) return null;
+                return world.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+            @Override public void set(BlockPos pos, BlockState state) {
+                check(selected.contains(pos), "legality repair MUST NOT modify block outside selection: " + pos);
+                world.put(pos.immutable(), state);
+            }
+            @Override public boolean inRegion(BlockPos pos) { return selected.contains(pos); }
         };
 
         BlockState lowerGrass = Blocks.TALL_GRASS.defaultBlockState().setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, DoubleBlockHalf.LOWER);
@@ -99,7 +116,7 @@ final class FollowupFeatureTest {
         world.put(new BlockPos(14, 1, 0), bedFoot);
         world.put(new BlockPos(14, 1, -1), bedFoot);
 
-        // Unmatched double chest LEFT -> should become SINGLE
+        // Unmatched double chest LEFT -> should become SINGLE (when partner chunk IS loaded and empty)
         world.put(new BlockPos(16, 1, 0), Blocks.CHEST.defaultBlockState().setValue(ChestBlock.TYPE, ChestType.LEFT));
 
         // Extended piston with missing head + orphan head
@@ -110,7 +127,46 @@ final class FollowupFeatureTest {
         world.put(new BlockPos(22, 1, 0), Blocks.KELP.defaultBlockState());
         world.put(new BlockPos(22, 2, 0), Blocks.KELP_PLANT.defaultBlockState());
 
-        List<BlockPos> all = new ArrayList<>(world.keySet());
+        selected.addAll(world.keySet());
+
+        // Partial-selection boundary cases: partner is OUTSIDE selection -> MUST NOT touch outside block!
+        BlockPos partGrassIn = new BlockPos(30, 1, 0);
+        BlockPos partGrassOut = new BlockPos(30, 2, 0);
+        world.put(partGrassIn, lowerGrass);
+        world.put(partGrassOut, lowerGrass);
+        selected.add(partGrassIn);
+
+        BlockPos partDoorIn = new BlockPos(32, 1, 0);
+        BlockPos partDoorOut = new BlockPos(32, 2, 0);
+        world.put(partDoorIn, doorBot);
+        world.put(partDoorOut, doorBadTop);
+        selected.add(partDoorIn);
+
+        BlockPos partBedIn = new BlockPos(34, 1, 0);
+        BlockPos partBedOut = new BlockPos(34, 1, -1);
+        world.put(partBedIn, bedFoot);
+        world.put(partBedOut, bedFoot);
+        selected.add(partBedIn);
+
+        // Unloaded chunk border cases: neighbor is UNLOADED (null) -> MUST NOT dismantle healthy blocks!
+        BlockPos borderChest = new BlockPos(40, 1, 0);
+        BlockState borderChestState = Blocks.CHEST.defaultBlockState()
+                .setValue(ChestBlock.FACING, Direction.NORTH).setValue(ChestBlock.TYPE, ChestType.LEFT);
+        world.put(borderChest, borderChestState);
+        selected.add(borderChest);
+        unloaded.add(borderChest.relative(ChestBlock.getConnectedDirection(borderChestState)));
+
+        BlockPos borderPiston = new BlockPos(42, 1, 0);
+        world.put(borderPiston, Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING, Direction.EAST).setValue(PistonBaseBlock.EXTENDED, true));
+        selected.add(borderPiston);
+        unloaded.add(borderPiston.east());
+
+        BlockPos borderHead = new BlockPos(44, 1, 0);
+        world.put(borderHead, Blocks.PISTON_HEAD.defaultBlockState().setValue(PistonHeadBlock.FACING, Direction.EAST));
+        selected.add(borderHead);
+        unloaded.add(borderHead.west());
+
+        List<BlockPos> all = new ArrayList<>(selected);
         all.sort(Comparator.comparingInt(BlockPos::getY));
 
         var stats = BlockLegalityUtil.repairStructures(grid, all);
@@ -132,11 +188,23 @@ final class FollowupFeatureTest {
         check(world.get(new BlockPos(20, 1, 0)).isAir(), "orphan piston head cleared");
         check(world.get(new BlockPos(22, 1, 0)).is(Blocks.KELP_PLANT) && world.get(new BlockPos(22, 2, 0)).is(Blocks.KELP),
                 "kelp body/tip aligned");
+
+        // Verify out-of-selection partners were NEVER modified
+        check(world.get(partGrassOut).equals(lowerGrass), "outside tall grass must remain untouched");
+        check(world.get(partDoorOut).equals(doorBadTop), "outside door upper half must remain untouched");
+        check(world.get(partBedOut).equals(bedFoot), "outside bed partner must remain untouched");
+
+        // Verify unloaded chunk border structures were NEVER dismantled
+        check(world.get(borderChest).getValue(ChestBlock.TYPE) == ChestType.LEFT, "double chest on unloaded chunk border must NOT be reset");
+        check(world.get(borderPiston).getValue(PistonBaseBlock.EXTENDED), "extended piston on unloaded chunk border must NOT be retracted");
+        check(world.get(borderHead).is(Blocks.PISTON_HEAD), "piston head on unloaded chunk border must NOT be deleted");
     }
 
     private static void testChineseTooltipWrap() {
         String s1 = "拖动调节整个界面（面板 + 所有按钮 + 右侧物品底色）的透明度 (0% ~ 100%)。\n拉到 0% 时底色与按钮全透明，仅保留文字与细框，彻底不挡视野。";
         String s2 = "建造 · 对称、速建、测距、展示实体和色板。生存速建消耗材料。测距不限模式，转选区需创造或 OP。";
+        String s3 = "测试连续标点（补充说明）。以及省略号……还有“引用内容”！";
+        String longId = "§8minecraft:waxed_weathered_cut_copper_stairs";
 
         // Synthetic width estimator: CJK = 9px, ASCII = 6px
         java.util.function.ToIntFunction<String> widthFn = str -> {
@@ -148,8 +216,8 @@ final class FollowupFeatureTest {
             return w;
         };
 
-        for (int maxW : new int[]{120, 150, 170, 200, 240}) {
-            for (String sample : List.of(s1, s2)) {
+        for (int maxW : new int[]{90, 100, 120, 150, 170, 200, 240}) {
+            for (String sample : List.of(s1, s2, s3)) {
                 List<String> lines = ChineseTooltipWrap.wrap(sample, maxW, widthFn);
                 check(!lines.isEmpty(), "wrapped lines non-empty");
                 for (String ln : lines) {
@@ -157,12 +225,19 @@ final class FollowupFeatureTest {
                     char first = ln.charAt(0);
                     char last = ln.charAt(ln.length() - 1);
                     check(!ChineseTooltipWrap.isForbiddenLineStart(first),
-                            "line must never start with forbidden punctuation '" + first + "' in: " + ln);
+                            "line must never start with forbidden punctuation '" + first + "' in: " + ln + " (maxW=" + maxW + ")");
                     check(!ChineseTooltipWrap.isForbiddenLineEnd(last),
-                            "line must never end with opening bracket '" + last + "' in: " + ln);
+                            "line must never end with opening bracket '" + last + "' in: " + ln + " (maxW=" + maxW + ")");
                     check(!ln.endsWith("0") || !sample.contains("0%"),
                             "must not split '0%' across lines: " + lines);
                 }
+            }
+            List<String> wrappedId = ChineseTooltipWrap.wrap(longId, maxW, widthFn);
+            check(wrappedId.size() >= (widthFn.applyAsInt(longId) > maxW ? 2 : 1),
+                    "long item ID must wrap under narrow maxW=" + maxW + ": " + wrappedId);
+            for (String ln : wrappedId) {
+                check(widthFn.applyAsInt(ln) <= maxW,
+                        "wrapped long ID line must not overflow maxW=" + maxW + ": " + ln + " (w=" + widthFn.applyAsInt(ln) + ")");
             }
         }
     }
@@ -176,7 +251,8 @@ final class FollowupFeatureTest {
         wolf.putUUID("Owner", oldOwner);
         wolf.putLong("OwnerUUIDMost", 123L);
         wolf.putLong("OwnerUUIDLeast", 456L);
-        check(BlueprintEntities.included(wolf), "owned wolf should now be included in blueprint summary");
+        check(BlueprintEntities.included(wolf), "owned wolf should be included in blueprint summary");
+        check(BlueprintEntities.canPasteInCreative(wolf), "owned wolf MUST be allowed in Creative paste so claim actually runs");
         check(BlueprintEntities.claimOwnershipForPlayer(wolf, newOwner), "owned wolf must be claimed");
         check(newOwner.equals(wolf.getUUID("Owner")), "Owner UUID must be rewritten to importing player");
         check(!wolf.contains("OwnerUUIDMost") && !wolf.contains("OwnerUUIDLeast"), "legacy OwnerUUID fields stripped");
@@ -190,12 +266,110 @@ final class FollowupFeatureTest {
 
         CompoundTag wildWolf = new CompoundTag();
         wildWolf.putString("id", "minecraft:wolf");
+        check(BlueprintEntities.canPasteInCreative(wildWolf), "wild wolf allowed in Creative paste");
         check(!BlueprintEntities.claimOwnershipForPlayer(wildWolf, newOwner), "wild wolf must NOT be falsely tamed");
         check(!wildWolf.contains("Owner") && !wildWolf.contains("OwnerUUID"), "wild wolf remains unowned");
+
+        for (String bossId : List.of("minecraft:ender_dragon", "minecraft:wither", "minecraft:warden", "minecraft:elder_guardian")) {
+            CompoundTag boss = new CompoundTag();
+            boss.putString("id", bossId);
+            check(!BlueprintEntities.canPasteInCreative(boss), "boss mob MUST stay blocked in Creative paste: " + bossId);
+        }
+    }
+
+    private static void testEntityMirrorParity() {
+        // Non-half-integer coordinate where naive BlockPos truncation + TransformUtil.apply drifted by 1 block under flipX/flipZ
+        double relX = 3.0, relY = 1.0, relZ = 2.25;
+        int ox = 100, oy = 64, oz = -50;
+        for (int rot = 0; rot < 4; rot++) {
+            for (boolean fx : new boolean[]{false, true}) {
+                for (boolean fz : new boolean[]{false, true}) {
+                    double[] wp = TransformUtil.transformEntityPos(relX, relY, relZ, ox, oy, oz, rot, fx, fz);
+                    BlockPos pasteCell = BlockPos.containing(wp[0], wp[1], wp[2]);
+                    // Exact decimal format emitted by ProjectionInventory.entity
+                    String formatted = String.format(java.util.Locale.ROOT, "%.2f, %.2f, %.2f", relX, relY, relZ);
+                    String[] parts = formatted.split(",");
+                    double[] wp2 = TransformUtil.transformEntityPos(
+                            Double.parseDouble(parts[0].trim()),
+                            Double.parseDouble(parts[1].trim()),
+                            Double.parseDouble(parts[2].trim()),
+                            ox, oy, oz, rot, fx, fz);
+                    BlockPos locatorCell = BlockPos.containing(wp2[0], wp2[1], wp2[2]);
+                    check(pasteCell.equals(locatorCell),
+                            "entity locator must match pasteEntities cell for rot=" + rot + " fx=" + fx + " fz=" + fz
+                                    + ": " + pasteCell + " vs " + locatorCell);
+                }
+            }
+        }
     }
 
     private static void testProjectionInventoryBudgets() throws Exception {
-        // Scenario 1: 4,096 chests (514 stocked x 16 = 8,224 diamonds) + 4,097 sheep + 5 armor stands
+        // Scenario 1: End-to-end SchemCodec.readSchem with 4,097 sheep + 12 owned wolves + 5 armor stands (verifies no premature 4096 read cap!)
+        CompoundTag root = new CompoundTag();
+        root.putInt("Version", 2);
+        root.putInt("DataVersion", 3465);
+        root.putShort("Width", (short) 16);
+        root.putShort("Height", (short) 4);
+        root.putShort("Length", (short) 16);
+        CompoundTag pal = new CompoundTag();
+        pal.putInt("minecraft:air", 0);
+        pal.putInt("minecraft:stone", 1);
+        root.put("Palette", pal);
+        byte[] blockData = new byte[16 * 4 * 16];
+        blockData[0] = 1;
+        root.putByteArray("BlockData", blockData);
+        ListTag schemEntities = new ListTag();
+        UUID oldOwner = UUID.randomUUID();
+        for (int i = 0; i < 4097; i++) {
+            CompoundTag e = new CompoundTag();
+            e.putString("Id", "minecraft:sheep");
+            ListTag pos = new ListTag();
+            pos.add(DoubleTag.valueOf(1.5));
+            pos.add(DoubleTag.valueOf(1.0));
+            pos.add(DoubleTag.valueOf(1.5));
+            e.put("Pos", pos);
+            schemEntities.add(e);
+        }
+        for (int i = 0; i < 12; i++) {
+            CompoundTag e = new CompoundTag();
+            e.putString("Id", "minecraft:wolf");
+            e.putUUID("Owner", oldOwner);
+            ListTag pos = new ListTag();
+            pos.add(DoubleTag.valueOf(2.5));
+            pos.add(DoubleTag.valueOf(1.0));
+            pos.add(DoubleTag.valueOf(2.5));
+            e.put("Pos", pos);
+            schemEntities.add(e);
+        }
+        for (int i = 0; i < 5; i++) {
+            CompoundTag e = new CompoundTag();
+            e.putString("Id", "minecraft:armor_stand");
+            ListTag pos = new ListTag();
+            pos.add(DoubleTag.valueOf(i + 0.5));
+            pos.add(DoubleTag.valueOf(1.0));
+            pos.add(DoubleTag.valueOf(3.25));
+            e.put("Pos", pos);
+            schemEntities.add(e);
+        }
+        root.put("Entities", schemEntities);
+
+        Path tmpSchem = Files.createTempFile("ws-overflow-", ".schem");
+        try {
+            NbtIo.writeCompressed(root, tmpSchem.toFile());
+            SculptClipboard loaded = SchemCodec.readSchem(tmpSchem.toFile());
+            ProjectionList loadedSum = ProjectionInventory.summarize(loaded);
+            List<ProjectionList.Row> lSec2 = loadedSum.rows().stream().filter(r -> r.section() == 2).toList();
+            List<ProjectionList.Row> lSec3 = loadedSum.rows().stream().filter(r -> r.section() == 3).toList();
+            check(lSec3.stream().anyMatch(r -> r.title().contains("minecraft:sheep") && r.title().contains("×4097")),
+                    "SchemCodec.readSchem must count all 4097 sheep end-to-end: " + lSec3);
+            check(lSec3.stream().anyMatch(r -> r.title().contains("minecraft:wolf") && r.title().contains("×12") && r.title().contains("12 只有主")),
+                    "SchemCodec.readSchem must count all 12 owned wolves beyond 4096 cap: " + lSec3);
+            check(lSec2.size() == 5, "SchemCodec.readSchem must retain all 5 armor stands past 4096 mobs, got " + lSec2.size());
+        } finally {
+            Files.deleteIfExists(tmpSchem);
+        }
+
+        // Scenario 2: 4,096 chests (514 stocked x 16 = 8,224 diamonds) + 4,097 sheep + 5 armor stands
         SculptClipboard cb = new SculptClipboard(64, 1, 64, BlockPos.ZERO, 0, 0, 0);
         BlockState chest = Blocks.CHEST.defaultBlockState();
         int idx = 0;
@@ -248,7 +422,7 @@ final class FollowupFeatureTest {
         ProjectionList roundTrip = ProjectionList.read(new DataInputStream(new ByteArrayInputStream(baos.toByteArray())));
         check(summary.equals(roundTrip), "ProjectionList wire v1 round-trip must succeed even with 4096 chests");
 
-        // Scenario 2: 16,385 chests -> explicitly reports 1 unscanned container
+        // Scenario 3: 16,385 chests -> explicitly reports 1 unscanned container
         SculptClipboard huge = new SculptClipboard(129, 1, 128, BlockPos.ZERO, 0, 0, 0);
         int placed = 0;
         for (int z = 0; z < 128 && placed < 16385; z++) {
@@ -322,8 +496,9 @@ final class FollowupFeatureTest {
         testBlockLegality();
         testChineseTooltipWrap();
         testOwnedPetClaim();
+        testEntityMirrorParity();
         testProjectionInventoryBudgets();
         testSurvivalTinkerPolicy();
-        System.out.println("FollowupFeatureTest PASSED: BlockLegalityUtil, ChineseTooltipWrap, OwnedPetClaim, ProjectionInventory(4096/8224/4097/16385), SurvivalBlockTinkerPolicy");
+        System.out.println("FollowupFeatureTest PASSED: BlockLegalityUtil(boundary+unloaded), ChineseTooltipWrap(punct+longId), OwnedPetClaim+CreativePaste, EntityMirrorParity, SchemCodec+ProjectionInventory(4097+/16385), SurvivalBlockTinkerPolicy");
     }
 }

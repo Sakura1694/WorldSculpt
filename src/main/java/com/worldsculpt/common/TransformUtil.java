@@ -33,6 +33,29 @@ public final class TransformUtil {
         return new BlockPos(rx, y, rz);
     }
 
+    /**
+     * Exact floating-point entity coordinate transform shared by entity paste, entity cut-move,
+     * and the 3D ProjectionList locator (eliminating 1-block mirror drift).
+     */
+    public static double[] transformEntityPos(double relX, double relY, double relZ,
+                                              int originX, int originY, int originZ,
+                                              int rotYSteps, boolean flipX, boolean flipZ) {
+        int steps = Math.floorMod(rotYSteps, 4);
+        double rx = relX - 0.5;
+        double rz = relZ - 0.5;
+        double tx;
+        double tz;
+        switch (steps) {
+            case 1 -> { tx = -rz; tz = rx; }
+            case 2 -> { tx = -rx; tz = -rz; }
+            case 3 -> { tx = rz; tz = -rx; }
+            default -> { tx = rx; tz = rz; }
+        }
+        if (flipX) tx = -tx;
+        if (flipZ) tz = -tz;
+        return new double[]{originX + tx + 0.5, originY + relY, originZ + tz + 0.5};
+    }
+
     public static BlockPos computeMinTransformedCorner(int sizeX, int sizeY, int sizeZ, int rotYSteps, boolean flipX, boolean flipZ) {
         int maxX = Math.max(0, sizeX - 1);
         int maxY = Math.max(0, sizeY - 1);

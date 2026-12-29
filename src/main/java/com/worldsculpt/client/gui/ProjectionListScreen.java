@@ -67,6 +67,8 @@ final class ProjectionListScreen extends Screen {
     private int tab = 0;
     private int offset = 0;
     private int savedOffset = 0;
+    private int detailOffset = 0;
+    private int detailPageSize = 8;
     private int x, y, w, h, pageSize;
     private boolean hideEmptyContainers = true;
     private String searchQuery = "";
@@ -129,10 +131,39 @@ final class ProjectionListScreen extends Screen {
         }
     }
 
+    @Nullable
+    private static double[] parseAtEntityPos(String title) {
+        int at = title.indexOf("@ ");
+        if (at < 0) return null;
+        String raw = title.substring(at + 2).trim();
+        String[] parts = raw.split(",");
+        if (parts.length != 3) return null;
+        try {
+            boolean hasDecimal = raw.indexOf('.') >= 0;
+            double rx = Double.parseDouble(parts[0].trim());
+            double ry = Double.parseDouble(parts[1].trim());
+            double rz = Double.parseDouble(parts[2].trim());
+            if (!hasDecimal) {
+                rx += 0.5;
+                rz += 0.5;
+            }
+            return new double[]{rx, ry, rz};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     private static BlockPos toWorldPos(BlockPos rel, ClientProjection proj) {
         if (!proj.active) return rel;
         BlockPos t = TransformUtil.apply(rel.getX(), rel.getY(), rel.getZ(), proj.rotY, proj.flipX, proj.flipZ);
         return new BlockPos(proj.originX + t.getX(), proj.originY + t.getY(), proj.originZ + t.getZ());
+    }
+
+    private static BlockPos toWorldEntityPos(double[] rel, ClientProjection proj) {
+        if (!proj.active) return BlockPos.containing(rel[0], rel[1], rel[2]);
+        double[] wp = TransformUtil.transformEntityPos(
+                rel[0], rel[1], rel[2], proj.originX, proj.originY, proj.originZ, proj.rotY, proj.flipX, proj.flipZ);
+        return BlockPos.containing(wp[0], wp[1], wp[2]);
     }
 
     private static ItemStack resolveBlockIcon(String id) {
@@ -326,23 +357,34 @@ final class ProjectionListScreen extends Screen {
         String title = row.title();
         int at = title.indexOf("@ ");
         String entityId = at > 0 ? title.substring(0, at).trim() : title.trim();
-        BlockPos rel = parseAtPos(title);
-        BlockPos world = rel != null ? toWorldPos(rel, proj) : null;
+        double[] relExact = parseAtEntityPos(title);
+        BlockPos rel = relExact != null ? BlockPos.containing(relExact[0], relExact[1], relExact[2]) : null;
+        BlockPos world = relExact != null ? toWorldEntityPos(relExact, proj) : null;
         ItemStack icon = resolveEntityIcon(entityId);
         String disp = resolveEntityName(entityId);
         List<ParsedSlot> slots = new ArrayList<>();
+        boolean isEmpty = false;
+        boolean needsCheck = false;
         long total = 0;
         for (int i = 0; i < row.lines().size(); i++) {
-            ParsedSlot ps = parseSlotLine(row.lines().get(i), i);
-            slots.add(ps);
-            total += ps.count();
+            String ln = row.lines().get(i);
+            if ("空库存".equals(ln.trim())) {
+                isEmpty = true;
+            } else if (ln.contains("未知") || ln.contains("冲突") || ln.contains("缺少")) {
+                needsCheck = true;
+                slots.add(parseSlotLine(ln, i));
+            } else {
+                ParsedSlot ps = parseSlotLine(ln, i);
+                slots.add(ps);
+                total += ps.count();
+            }
         }
-        String badge = slots.isEmpty() ? "§7无携带物" : ("§b携带 " + slots.size() + " 项");
+        String badge = needsCheck ? "§e需手动核对" : (slots.isEmpty() ? (isEmpty ? "§7空载具" : "§7无携带物") : ("§b携带 " + slots.size() + " 项"));
         StringBuilder sk = new StringBuilder(disp).append(' ').append(entityId);
         if (world != null) sk.append(' ').append(world.getX()).append(',').append(world.getY()).append(',').append(world.getZ());
-        for (ParsedSlot s : slots) sk.append(' ').append(s.displayName());
+        for (ParsedSlot s : slots) sk.append(' ').append(s.displayName()).append(' ').append(s.itemId());
         return new ParsedRow(row, 2, entityId, icon, disp, rel, world, badge, total,
-                slots.isEmpty(), false, List.copyOf(slots), sk.toString().toLowerCase(Locale.ROOT));
+                slots.isEmpty() && !needsCheck, needsCheck, List.copyOf(slots), sk.toString().toLowerCase(Locale.ROOT));
     }
 
     private static ParsedRow parseMobRow(ProjectionList.Row row) {
@@ -365,10 +407,16 @@ final class ProjectionListScreen extends Screen {
         }
         ItemStack icon = resolveEntityIcon(mobId);
         String disp = resolveEntityName(mobId);
-        String badge = note.isEmpty() ? "§7仅作规划参考，不凭空刷怪" : ("§a" + note);
+        String badge = note.isEmpty() ? "§7生存不刷怪；创造粘贴可生成非 Boss 生物" : ("§a" + note);
         String sk = (disp + " " + mobId).toLowerCase(Locale.ROOT);
         return new ParsedRow(row, 3, mobId, icon, disp, null, null, badge, count,
                 false, false, List.of(), sk);
+    }
+
+    private static boolean isContainerVehicle(String entityId) {
+        return "minecraft:chest_minecart".equals(entityId)
+                || "minecraft:chest_boat".equals(entityId)
+                || "minecraft:hopper_minecart".equals(entityId);
     }
 
     private static int guessGridCapacity(String blockId) {
@@ -519,10 +567,11 @@ final class ProjectionListScreen extends Screen {
                 rightEdge -= 40;
             }
             if ((r.section() == 0 || r.section() == 2) && !r.slots().isEmpty()) {
-                String lbl = r.section() == 0 ? "槽位" : "详情";
+                String lbl = (r.section() == 0 || isContainerVehicle(r.entityOrBlockId())) ? "槽位" : "详情";
                 addBtn(lbl, rightEdge - 38, ry, 38, 18, () -> {
                     selected = r;
                     savedOffset = offset;
+                    detailOffset = 0;
                     prepareDetailGrid(r);
                     init();
                 });
@@ -530,9 +579,25 @@ final class ProjectionListScreen extends Screen {
         }
     }
 
+    private boolean useSlotGridDetail(ParsedRow r) {
+        if (r == null || r.needsCheck()) return false;
+        if (r.section() == 0) return true;
+        if (r.section() == 2 && isContainerVehicle(r.entityOrBlockId())) {
+            for (ParsedSlot ps : r.slots()) {
+                if (!ps.label().startsWith("槽 ") || ps.slotIndex() < 0 || ps.slotIndex() >= gridCapacity) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     private void prepareDetailGrid(ParsedRow r) {
         selectedSlotMap.clear();
-        gridCapacity = r.section() == 0 ? guessGridCapacity(r.entityOrBlockId()) : Math.max(6, r.slots().size());
+        gridCapacity = (r.section() == 0 || isContainerVehicle(r.entityOrBlockId()))
+                ? guessGridCapacity(r.entityOrBlockId())
+                : Math.max(6, r.slots().size());
         for (ParsedSlot ps : r.slots()) {
             if (ps.slotIndex() >= 0) {
                 selectedSlotMap.put(ps.slotIndex(), ps);
@@ -541,9 +606,25 @@ final class ProjectionListScreen extends Screen {
     }
 
     private void initDetailWidgets() {
+        detailPageSize = Math.max(1, (h - 106) / 22);
         if (selected != null && selected.worldPos() != null) {
             addBtn("§b3D 透视定位此目标", x + w - 122, y + 44, 114, 18,
                     () -> locateWorldPos(selected.worldPos(), selected.displayName()));
+        }
+        if (selected != null && !useSlotGridDetail(selected)) {
+            int total = selected.slots().size();
+            int maxOff = Math.max(0, total - detailPageSize);
+            detailOffset = Math.max(0, Math.min(detailOffset, maxOff));
+            if (total > detailPageSize) {
+                addBtn("上一页", x + 8, y + h - 24, 52, 18, () -> {
+                    detailOffset = Math.max(0, detailOffset - detailPageSize);
+                    init();
+                }).active = detailOffset > 0;
+                addBtn("下一页", x + 64, y + h - 24, 52, 18, () -> {
+                    detailOffset = Math.min(maxOff, detailOffset + detailPageSize);
+                    init();
+                }).active = detailOffset + detailPageSize < total;
+            }
         }
         addBtn("返回列表", x + w - 76, y + h - 24, 68, 18, () -> {
             selected = null;
@@ -554,6 +635,18 @@ final class ProjectionListScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mx, double my, double delta) {
+        if (selected != null && !useSlotGridDetail(selected) && selected.slots().size() > detailPageSize) {
+            int total = selected.slots().size();
+            int maxOff = Math.max(0, total - detailPageSize);
+            int step = Math.max(1, Math.min(3, detailPageSize));
+            int next = Math.max(0, Math.min(maxOff, detailOffset + (delta < 0 ? step : -step)));
+            if (next != detailOffset) {
+                detailOffset = next;
+                init();
+                return true;
+            }
+            return true;
+        }
         if (selected == null && !visibleRows.isEmpty()) {
             int maxOff = Math.max(0, ((visibleRows.size() - 1) / pageSize) * pageSize);
             int next = offset + (delta < 0 ? pageSize : -pageSize);
@@ -573,7 +666,7 @@ final class ProjectionListScreen extends Screen {
                 case 0 -> "§7已按世界坐标换算 · 点击「槽位」查看格子图标 · 点击「定位」3D 透视指引";
                 case 1 -> "§7已合并全部扫描容器与实体携带物 · 按完整 NBT/附魔分组统计";
                 case 2 -> "§7展示框、盔甲架、画、矿车、船等装饰/载具实体，支持 3D 定位";
-                default -> "§7统计蓝图中的生物种类与数量（仅作参考；导入有主生物自动归属当前玩家）";
+                default -> "§7统计蓝图中的生物种类与数量（生存不刷怪；创造粘贴生成非 Boss 生物，有主宠物自动认主）";
             };
         }
         List<String> reasons = new ArrayList<>();
@@ -689,16 +782,15 @@ final class ProjectionListScreen extends Screen {
         g.drawString(font, "§f" + r.displayName() + coord, x + 34, y + 46, 0xFFFFFF, false);
         g.drawString(font, r.badge() + "  §8(" + r.entityOrBlockId() + ")", x + 34, y + 57, 0xA8C4DC, false);
 
-        // Visual Minecraft-style slot grid for containers
-        if (r.section() == 0 && !r.needsCheck()) {
+        // Visual Minecraft-style slot grid for containers and container vehicles (chest minecart/boat, hopper minecart)
+        if (useSlotGridDetail(r)) {
             int cols = gridCapacity <= 3 ? 3 : (gridCapacity <= 5 ? 5 : (gridCapacity == 6 ? 3 : (gridCapacity == 9 ? 3 : 9)));
-            int rowsCount = (gridCapacity + cols - 1) / cols;
             int cell = 22;
             int gridW = cols * cell;
             int startX = x + (w - gridW) / 2;
             int startY = y + 82;
 
-            g.drawCenteredString(font, "§7容器槽位布局（悬停格子查看详情）", width / 2, startY - 12, 0xB8D0E4);
+            g.drawCenteredString(font, "§7槽位布局（悬停格子查看详情）", width / 2, startY - 12, 0xB8D0E4);
             for (int idx = 0; idx < gridCapacity; idx++) {
                 int col = idx % cols;
                 int row = idx / cols;
@@ -723,19 +815,35 @@ final class ProjectionListScreen extends Screen {
             return;
         }
 
-        // Fallback list view for entity equipment or unknown/needs-check containers
+        // Paginated & scrollable list view for entity equipment, large cargos, or needs-check containers
         int ly = y + 76;
-        for (int i = 0; i < r.slots().size() && ly + 20 < y + h - 30; i++) {
+        int total = r.slots().size();
+        int end = Math.min(total, detailOffset + detailPageSize);
+        for (int i = detailOffset; i < end && ly + 20 < y + h - 28; i++) {
             ParsedSlot ps = r.slots().get(i);
-            g.fill(x + 12, ly, x + w - 12, ly + 20, 0xAA1A2838);
+            boolean hov = mx >= x + 12 && mx < x + w - 12 && my >= ly && my < ly + 20;
+            g.fill(x + 12, ly, x + w - 12, ly + 20, hov ? 0xCC24384E : 0xAA1A2838);
             if (!ps.icon().isEmpty()) {
                 g.renderItem(ps.icon(), x + 15, ly + 2);
-                g.drawString(font, "§7[" + ps.label() + "] §f" + ps.displayName() + " §e×" + ps.count()
-                        + (ps.extraNote().isEmpty() ? "" : (" §7" + ps.extraNote())), x + 36, ly + 6, 0xFFFFFF, false);
+                String line = "§7[" + ps.label() + "] §f" + ps.displayName() + " §e×" + ps.count()
+                        + (ps.extraNote().isEmpty() ? "" : (" §7" + ps.extraNote()));
+                g.drawString(font, font.plainSubstrByWidth(line, w - 54), x + 36, ly + 6, 0xFFFFFF, false);
+                if (hov) {
+                    hoveredTooltipText = "§f" + ps.displayName() + " §a×" + ps.count()
+                            + (ps.extraNote().isEmpty() ? "" : ("\n§e附加特征: " + ps.extraNote()))
+                            + "\n§7" + ps.label() + " · " + ps.itemId();
+                }
             } else {
-                g.drawString(font, "§e" + ps.rawLine(), x + 18, ly + 6, 0xFFE080, false);
+                g.drawString(font, font.plainSubstrByWidth("§e" + ps.rawLine(), w - 36), x + 18, ly + 6, 0xFFE080, false);
+                if (hov) hoveredTooltipText = ps.rawLine();
             }
             ly += 22;
+        }
+        if (total > detailPageSize) {
+            int firstShown = detailOffset + 1;
+            int lastShown = Math.min(total, detailOffset + detailPageSize);
+            g.drawString(font, "第 " + firstShown + "-" + lastShown + " / 共 " + total + " 项（滚轮/翻页）",
+                    x + 124, y + h - 19, 0xD8E8F8, false);
         }
     }
 

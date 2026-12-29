@@ -435,9 +435,12 @@ public final class SculptClipboard {
 
         if (copyEntities) {
             AABB box = new AABB(min.getX(), min.getY(), min.getZ(), max.getX() + 1.0, max.getY() + 1.0, max.getZ() + 1.0);
+            int scanned = 0;
             for (Entity e : level.getEntities((Entity) null, box, ent -> !(ent instanceof Player))) {
                 BlockPos ep = e.blockPosition();
-                if (!region.contains(ep) || e.isVehicle() || e.isPassenger() || cb.entities.size() >= 4096) continue;
+                if (!region.contains(ep) || e.isVehicle() || e.isPassenger()) continue;
+                if (scanned >= 65536) break;
+                scanned++;
                 CompoundTag tag = new CompoundTag();
                 if (e.save(tag)) {
                     if (e instanceof net.minecraft.world.entity.decoration.HangingEntity hanging) {
@@ -538,16 +541,9 @@ public final class SculptClipboard {
                     sourceMin.getZ() + saved.relZ()) > 0.01) continue;
             CompoundTag before = DisplayCollisionUtil.captureFullNbt(live);
             if (before.isEmpty()) continue;
-            double x = saved.relX() - .5, z = saved.relZ() - .5;
-            float yaw = live.getYRot() + steps * 90f;
-            for (int step = 0; step < steps; ++step) {
-                double tmp = x;
-                x = -z;
-                z = tmp;
-            }
-            if (flipX) { x = -x; yaw = -yaw; }
-            if (flipZ) { z = -z; yaw = 180f - yaw; }
-            live.moveTo(ox + x + .5, oy + saved.relY(), oz + z + .5, yaw, live.getXRot());
+            double[] wp = TransformUtil.transformEntityPos(saved.relX(), saved.relY(), saved.relZ(), ox, oy, oz, steps, flipX, flipZ);
+            float yaw = BlueprintEntities.yaw(live.getYRot(), steps, flipX, flipZ);
+            live.moveTo(wp[0], wp[1], wp[2], yaw, live.getXRot());
             if (live instanceof net.minecraft.world.entity.Display display) DisplayCollisionUtil.refresh(display);
             batch.addEntityChange(new SculptHistory.EntityChange(live.getUUID(), before,
                     DisplayCollisionUtil.captureFullNbt(live), true));
@@ -570,26 +566,17 @@ public final class SculptClipboard {
             if (count >= 4096) break; // safety guard against corrupted schematics with 100k items
             if (se == null || se.nbt() == null) continue;
             try {
-                double rx = se.relX() - 0.5;
-                double ry = se.relY();
-                double rz = se.relZ() - 0.5;
-                double tx, tz;
-                switch (steps) {
-                    case 1 -> { tx = -rz; tz = rx; }
-                    case 2 -> { tx = -rx; tz = -rz; }
-                    case 3 -> { tx = rz; tz = -rx; }
-                    default -> { tx = rx; tz = rz; }
-                }
-                if (flipX) tx = -tx;
-                if (flipZ) tz = -tz;
-
-                double wx = originX + tx + 0.5;
-                double wy = originY + ry;
-                double wz = originZ + tz + 0.5;
+                double[] wp = TransformUtil.transformEntityPos(
+                        se.relX(), se.relY(), se.relZ(), originX, originY, originZ, steps, flipX, flipZ);
+                double wx = wp[0];
+                double wy = wp[1];
+                double wz = wp[2];
 
                 String id = se.nbt().getString("id");
-                if (!BlueprintEntities.placeable(id) || !BlueprintEntities.included(se.nbt())
-                        || se.nbt().contains("LootTable") || BlueprintEntities.occupied(level, id, wx, wy, wz)) continue;
+                boolean allowSpawn = actorId != null
+                        ? BlueprintEntities.canPasteInCreative(se.nbt())
+                        : (BlueprintEntities.placeable(id) && BlueprintEntities.included(se.nbt()));
+                if (!allowSpawn || se.nbt().contains("LootTable") || BlueprintEntities.occupied(level, id, wx, wy, wz)) continue;
                 CompoundTag copyTag = se.nbt().copy();
                 BlueprintEntities.unlink(copyTag);
                 boolean claimedOwner = BlueprintEntities.claimOwnershipForPlayer(copyTag, actorId);
@@ -613,7 +600,7 @@ public final class SculptClipboard {
                     if (outUndo != null) {
                         CompoundTag fullNbt = new CompoundTag();
                         if (!created.save(fullNbt)) { created.discard(); continue; }
-                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt, true));
+                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt, BlueprintEntities.placeable(id)));
                     }
                     count++;
                 } catch (RuntimeException failure) {

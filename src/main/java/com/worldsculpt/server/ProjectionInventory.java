@@ -164,8 +164,8 @@ public final class ProjectionInventory {
                 if (!equipment.getCompound(i).isEmpty()) item(detail, names[base + i], equipment.getCompound(i), true);
             }
         }
-        BlockPos pos = BlockPos.containing(entity.relX(), entity.relY(), entity.relZ());
-        entityRows.add(new Row(2, id + "  @ " + pos.toShortString(), List.copyOf(detail)));
+        String coord = String.format(Locale.ROOT, "%.2f, %.2f, %.2f", entity.relX(), entity.relY(), entity.relZ());
+        entityRows.add(new Row(2, id + "  @ " + coord, List.copyOf(detail)));
     }
 
     public static ProjectionList summarize(SculptClipboard cb) {
@@ -230,7 +230,7 @@ public final class ProjectionInventory {
         List<Row> mobRows = new ArrayList<>(a.mobs.size());
         a.mobs.forEach((k, n) -> {
             int owned = a.ownedMobs.getOrDefault(k, 0);
-            String suffix = owned > 0 ? ("（含 " + owned + " 只有主生物，导入自动归属当前玩家）") : "";
+            String suffix = owned > 0 ? ("（含 " + owned + " 只有主生物，创造粘贴自动认主）") : "";
             mobRows.add(new Row(3, k + " ×" + n + suffix, List.of()));
         });
         int maxMobRows = Math.min(mobRows.size(), 512);

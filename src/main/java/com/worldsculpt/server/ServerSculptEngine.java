@@ -123,6 +123,14 @@ public final class ServerSculptEngine {
         return player.hasPermissions(2) || player.isCreative();
     }
 
+    private static boolean isReadOnlySelectionAction(C2SActionPacket.ActionType action) {
+        return switch (action) {
+            case SET_SELECTION_SHAPE, SELECT_POINT, SELECT_UNDO_POINT, SET_MAGIC_MODE,
+                 DESELECT, EXPAND, CONTRACT, SHIFT, SCAN_SELECTION -> true;
+            default -> false;
+        };
+    }
+
     public static void syncState(ServerPlayer player, String statusMsg, boolean isError) {
         try {
             PlayerSession session = getSession(player);
@@ -216,59 +224,7 @@ public final class ServerSculptEngine {
             }
             return;
         }
-        // Read-only selection, measurement, bounds adjustment, and material scanning never mutate the world -> safe for survival!
-        if (pkt.action == C2SActionPacket.ActionType.SET_SELECTION_SHAPE
-                || pkt.action == C2SActionPacket.ActionType.SELECT_POINT
-                || pkt.action == C2SActionPacket.ActionType.SELECT_UNDO_POINT
-                || pkt.action == C2SActionPacket.ActionType.SET_MAGIC_MODE
-                || pkt.action == C2SActionPacket.ActionType.DESELECT
-                || pkt.action == C2SActionPacket.ActionType.EXPAND
-                || pkt.action == C2SActionPacket.ActionType.CONTRACT
-                || pkt.action == C2SActionPacket.ActionType.SHIFT
-                || pkt.action == C2SActionPacket.ActionType.SCAN_SELECTION) {
-            try {
-                ServerLevel level = player.serverLevel();
-                PlayerSession session = getSession(player);
-                CompoundTag d = pkt.data;
-                switch (pkt.action) {
-                    case SET_SELECTION_SHAPE -> handleSetSelectionShape(player, session, d.getInt("shape"));
-                    case SET_MAGIC_MODE -> {
-                        if (d.contains("magicMode")) session.region.setMagicMode(d.getInt("magicMode"));
-                        if (d.contains("magicSelectType")) session.region.setMagicSelectType(d.getInt("magicSelectType"));
-                        if (d.contains("magicGap")) session.region.setMagicGap(d.getInt("magicGap"));
-                        if (d.contains("magicRangeXZ")) session.region.setMagicRangeXZ(d.getInt("magicRangeXZ"));
-                        if (d.contains("magicRangeY")) session.region.setMagicRangeY(d.getInt("magicRangeY"));
-                        String toast = d.getString("toast");
-                        if (toast.isEmpty()) toast = "选区条件已更新";
-                        syncState(player, toast, false);
-                    }
-                    case SELECT_POINT -> handleSelectPoint(player, level, session, d);
-                    case SELECT_UNDO_POINT -> {
-                        if (session.region.undoLastPoint()) {
-                            if (session.region.getShape() == SculptRegion.SHAPE_MAGIC) sendMagicPreview(player, session.region);
-                            syncState(player, "已撤回上一个选点", false);
-                        } else {
-                            syncState(player, "没有可撤回的选点", true);
-                        }
-                    }
-                    case DESELECT -> {
-                        session.region.clear();
-                        session.pendingMoveSource = null;
-                        sendMagicPreview(player, session.region);
-                        syncState(player, "已取消选区", false);
-                    }
-                    case EXPAND -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 0);
-                    case CONTRACT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 1);
-                    case SHIFT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 2);
-                    case SCAN_SELECTION -> handleScanSelection(player, level, session);
-                    default -> {}
-                }
-            } catch (Throwable t) {
-                syncState(player, "选区操作失败: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()), true);
-            }
-            return;
-        }
-        if (!hasPermission(player)) {
+        if (!hasPermission(player) && !isReadOnlySelectionAction(pkt.action)) {
             syncState(player, "需要创造模式或 OP 权限才能执行世界修改（生存模式可使用蓝图投影、只读选区测距与外观属性微调）", true);
             return;
         }
@@ -3195,12 +3151,17 @@ public final class ServerSculptEngine {
             BlockLegalityUtil.RepairStats repaired = BlockLegalityUtil.repairStructures(new BlockLegalityUtil.WorldGrid() {
                 @Override
                 public BlockState get(BlockPos pos) {
-                    return level.isInWorldBounds(pos) && level.isLoaded(pos) ? level.getBlockState(pos) : air;
+                    return level.isInWorldBounds(pos) && level.isLoaded(pos) ? level.getBlockState(pos) : null;
                 }
 
                 @Override
                 public void set(BlockPos pos, BlockState state) {
                     batch.setBlock(pos, state);
+                }
+
+                @Override
+                public boolean inRegion(BlockPos pos) {
+                    return region.contains(pos);
                 }
             }, allPos);
             structuresRepaired = repaired.total();

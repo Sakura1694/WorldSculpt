@@ -15,7 +15,7 @@ final class WorkbenchHelp {
         if (text.startsWith("源:")) return "点击轮换方块来源。也可以在搜索框输入 @ 加模组 ID。";
         if (text.startsWith("贴后")) return "切换放置一次后退出预览，或继续粘贴下一份。";
         if (text.startsWith("转(")) return "按 90° 旋转粘贴预览，确认放置后才写入世界。";
-        if (text.startsWith("编辑方块属性")) return "查看准星方块的状态。单块点应用后生效，选区批量修改即时生效。";
+        if (text.startsWith("编辑方块属性")) return "查看准星方块的状态。单块点应用后生效（生存模式支持 6 格内安全外观属性，完整属性与选区批量修改需创造模式或 OP）。";
         if (text.startsWith("切换朝向")) return "切换选中文字的朝向方式。";
         if (text.startsWith("空心")) return "在实心与空心之间切换。壁厚会影响内部保留的空间。";
         if (text.startsWith("壁厚")) return "增加一格壳厚，达到上限后重新从最小值开始。";

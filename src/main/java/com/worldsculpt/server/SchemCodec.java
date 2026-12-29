@@ -591,7 +591,8 @@ public final class SchemCodec {
         }
 
         var entities = root.getList("Entities", Tag.TAG_COMPOUND);
-        for (int i = 0; i < entities.size() && cb.getEntities().size() < 4096; i++) {
+        int maxScan = Math.min(entities.size(), 65536);
+        for (int i = 0; i < maxScan; i++) {
             var raw = entities.getCompound(i);
             ListTag pos = raw.getList("Pos", Tag.TAG_DOUBLE);
             if (pos.size() != 3) continue;
