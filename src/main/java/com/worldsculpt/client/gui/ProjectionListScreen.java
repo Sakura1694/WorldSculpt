@@ -139,7 +139,7 @@ final class ProjectionListScreen extends Screen {
         String[] parts = raw.split(",");
         if (parts.length != 3) return null;
         try {
-            boolean hasDecimal = raw.indexOf('.') >= 0;
+            boolean hasDecimal = raw.indexOf('.') >= 0 || raw.indexOf('E') >= 0 || raw.indexOf('e') >= 0;
             double rx = Double.parseDouble(parts[0].trim());
             double ry = Double.parseDouble(parts[1].trim());
             double rz = Double.parseDouble(parts[2].trim());
@@ -706,9 +706,15 @@ final class ProjectionListScreen extends Screen {
         int listTop = y + 76;
         int end = Math.min(visibleRows.size(), offset + pageSize);
         if (visibleRows.isEmpty()) {
-            String emptyHint = tab == 0 && hideEmptyContainers && !parsedByTab[0].isEmpty()
-                    ? "当前蓝图全部 " + parsedByTab[0].size() + " 个容器均为空库存（点右上角「含空容器」可查看）"
-                    : "该分类下无匹配记录";
+            String emptyHint;
+            String q = searchQuery.trim();
+            if (!q.isEmpty()) {
+                emptyHint = "未找到匹配「" + q + "」的记录";
+            } else if (tab == 0 && hideEmptyContainers && !parsedByTab[0].isEmpty()) {
+                emptyHint = "当前蓝图全部 " + parsedByTab[0].size() + " 个容器均为空库存（点右上角「含空容器」可查看）";
+            } else {
+                emptyHint = "该分类下无匹配记录";
+            }
             g.drawCenteredString(font, emptyHint, width / 2, listTop + 28, 0xE1D9AA);
         }
 

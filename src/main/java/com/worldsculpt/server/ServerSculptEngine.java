@@ -933,7 +933,10 @@ public final class ServerSculptEngine {
         SculptNetwork.sendToPlayer(player, preview);
 
         String actionName = isMoveMode ? "已进入移动预览（原位将在确认后清除）" : "已复制选区";
-        syncState(player, actionName + "（非空气 " + preview.totalNonAir + " 格）", false);
+        String entWarn = clipboard.getTruncatedEntityCount() > 0
+                ? " ⚠ 超出蓝图实体上限(" + SculptClipboard.MAX_SAVED_ENTITIES + ")，另有 " + clipboard.getTruncatedEntityCount() + " 个实体未载入"
+                : "";
+        syncState(player, actionName + "（非空气 " + preview.totalNonAir + " 格）" + entWarn, false);
     }
 
     private static void handlePaste(ServerPlayer player, ServerLevel level, PlayerSession session, CompoundTag d) {
@@ -1019,7 +1022,10 @@ public final class ServerSculptEngine {
         }
         File outFile = SchemCodec.resolveSaveFile(clean);
         SchemCodec.writeSchem(cb, outFile);
-        syncState(player, "已永久保存蓝图: " + clean + ".schem", false);
+        String entWarn = cb.getTruncatedEntityCount() > 0
+                ? " ⚠ 超出实体上限(" + SculptClipboard.MAX_SAVED_ENTITIES + ")，另有 " + cb.getTruncatedEntityCount() + " 个实体未保存"
+                : "";
+        syncState(player, "已永久保存蓝图: " + clean + ".schem" + entWarn, false);
     }
 
     private static void handleSchemLoad(ServerPlayer player, PlayerSession session, String fileName) throws Exception {
@@ -1038,7 +1044,10 @@ public final class ServerSculptEngine {
         String missWarn = cb.hasMissingBlocks()
                 ? " ⚠ 含 " + cb.getMissingTypeCount() + " 种/" + cb.getTotalMissingBlockCount() + " 格不支持方块，可一键替换"
                 : "";
-        syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）" + missWarn, false);
+        String entWarn = cb.getTruncatedEntityCount() > 0
+                ? " ⚠ 超出实体上限(" + SculptClipboard.MAX_SAVED_ENTITIES + ")，另有 " + cb.getTruncatedEntityCount() + " 个实体未载入"
+                : "";
+        syncState(player, "已加载蓝图 " + file.getName() + "（非空气 " + preview.totalNonAir + " 格）" + missWarn + entWarn, false);
     }
 
     private static void handleRequestProjection(ServerPlayer player, PlayerSession session, CompoundTag d) throws Exception {
@@ -2943,80 +2952,34 @@ public final class ServerSculptEngine {
      * Settles a floating SnowLayerBlock downward onto the nearest solid surface or existing snow layer,
      * stacking layers cleanly (merging up to 8 layers per block and overflowing upward if needed).
      */
-    private static int settleSnowLayer(ServerLevel level, BlockPos pos, int layers, SculptHistory.EditBatch batch) {
-        BlockState air = Blocks.AIR.defaultBlockState();
-        batch.setBlock(pos, air);
-        int minY = level.getMinBuildHeight();
-        int curY = pos.getY() - 1;
-        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos(pos.getX(), curY, pos.getZ());
-        while (curY >= minY) {
-            m.setY(curY);
-            BlockState st = level.getBlockState(m);
-            if (st.isAir()) {
-                curY--;
-                continue;
+    private static BlockLegalityUtil.WorldGrid makeWorldGrid(ServerLevel level, SculptHistory.EditBatch batch, @Nullable SculptRegion region) {
+        return new BlockLegalityUtil.WorldGrid() {
+            @Override
+            public BlockState get(BlockPos pos) {
+                return level.isInWorldBounds(pos) && level.isLoaded(pos) ? level.getBlockState(pos) : null;
             }
-            if (!st.getFluidState().isEmpty()) {
-                // Snow melts when falling into water/lava
-                return 1;
+
+            @Override
+            public void set(BlockPos pos, BlockState state) {
+                batch.setBlock(pos, state);
             }
-            if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock) {
-                int existing = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
-                if (existing < 8) {
-                    int total = existing + layers;
-                    int bottomLayers = Math.min(8, total);
-                    batch.setBlock(m.immutable(), Blocks.SNOW.defaultBlockState()
-                            .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, bottomLayers));
-                    int overflow = total - 8;
-                    if (overflow > 0) {
-                        BlockPos above = m.above();
-                        if (level.getBlockState(above).isAir()) {
-                            batch.setBlock(above, Blocks.SNOW.defaultBlockState()
-                                    .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.min(8, overflow)));
-                        }
-                    }
-                    return 1;
-                }
-                // Full 8-layer snow block underneath -> place on top of it
-                BlockPos target = m.above();
-                BlockState candidate = Blocks.SNOW.defaultBlockState()
-                        .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.max(1, Math.min(8, layers)));
-                if (level.getBlockState(target).isAir() && candidate.canSurvive(level, target)) {
-                    batch.setBlock(target, candidate);
-                }
-                return 1;
+
+            @Override
+            public boolean inRegion(BlockPos pos) {
+                return region == null || region.contains(pos);
             }
-            // Hit a solid or other block -> try placing snow directly above it
-            BlockPos target = m.above();
-            BlockState candidate = Blocks.SNOW.defaultBlockState()
-                    .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.max(1, Math.min(8, layers)));
-            if (level.getBlockState(target).isAir() && candidate.canSurvive(level, target)) {
-                batch.setBlock(target, candidate);
-            }
-            return 1;
-        }
-        return 1;
+        };
     }
 
-    private static int settleFallingBlock(ServerLevel level, BlockPos pos, BlockState st, SculptHistory.EditBatch batch) {
-        int minY = level.getMinBuildHeight();
-        int curY = pos.getY() - 1;
-        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos(pos.getX(), curY, pos.getZ());
-        while (curY >= minY) {
-            m.setY(curY);
-            BlockState below = level.getBlockState(m);
-            if (!below.isAir() && !below.canBeReplaced()) {
-                BlockPos dest = m.above();
-                if (!dest.equals(pos) && (level.getBlockState(dest).isAir() || level.getBlockState(dest).canBeReplaced())) {
-                    batch.setBlock(pos, Blocks.AIR.defaultBlockState());
-                    batch.setBlock(dest, st);
-                    return 1;
-                }
-                return 0;
-            }
-            curY--;
-        }
-        return 0;
+    private static int settleSnowLayer(ServerLevel level, BlockPos pos, int layers, SculptHistory.EditBatch batch, @Nullable SculptRegion region) {
+        return BlockLegalityUtil.settleSnowLayer(
+                makeWorldGrid(level, batch, region), pos, layers, level.getMinBuildHeight(),
+                (candidate, target) -> candidate.canSurvive(level, target));
+    }
+
+    private static int settleFallingBlock(ServerLevel level, BlockPos pos, BlockState st, SculptHistory.EditBatch batch, @Nullable SculptRegion region) {
+        return BlockLegalityUtil.settleFallingBlock(
+                makeWorldGrid(level, batch, region), pos, st, level.getMinBuildHeight());
     }
 
     /**
@@ -3068,10 +3031,10 @@ public final class ServerSculptEngine {
                 if (st.isAir()) continue;
                 if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock && !st.canSurvive(level, bp)) {
                     int layers = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
-                    count += settleSnowLayer(level, bp, layers, batch);
+                    count += settleSnowLayer(level, bp, layers, batch, null);
                 } else if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
-                        && level.getBlockState(bp.below()).isAir()) {
-                    count += settleFallingBlock(level, bp, st, batch);
+                        && level.isLoaded(bp.below()) && level.getBlockState(bp.below()).isAir()) {
+                    count += settleFallingBlock(level, bp, st, batch, null);
                 } else if (isNaturalSurfaceBlock(st) && !st.canSurvive(level, bp)) {
                     batch.setBlock(bp, air);
                     count++;
@@ -3148,25 +3111,11 @@ public final class ServerSculptEngine {
             }
         } else {
             // Step 1: Legalize broken multi-block structures BEFORE canSurvive cleanup so repaired tall plants survive!
-            BlockLegalityUtil.RepairStats repaired = BlockLegalityUtil.repairStructures(new BlockLegalityUtil.WorldGrid() {
-                @Override
-                public BlockState get(BlockPos pos) {
-                    return level.isInWorldBounds(pos) && level.isLoaded(pos) ? level.getBlockState(pos) : null;
-                }
-
-                @Override
-                public void set(BlockPos pos, BlockState state) {
-                    batch.setBlock(pos, state);
-                }
-
-                @Override
-                public boolean inRegion(BlockPos pos) {
-                    return region.contains(pos);
-                }
-            }, allPos);
+            BlockLegalityUtil.WorldGrid grid = makeWorldGrid(level, batch, region);
+            BlockLegalityUtil.RepairStats repaired = BlockLegalityUtil.repairStructures(grid, allPos);
             structuresRepaired = repaired.total();
 
-            // Step 2: Settle floating snow/falling blocks and clear genuinely unsupportable blocks
+            // Step 2: Settle floating snow/falling blocks strictly inside selection; preserve original if unable to settle!
             for (int pass = 0; pass < 3; pass++) {
                 boolean any = false;
                 for (BlockPos bp : allPos) {
@@ -3174,12 +3123,18 @@ public final class ServerSculptEngine {
                     if (st.isAir()) continue;
                     if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock && !st.canSurvive(level, bp)) {
                         int layers = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
-                        snowSettled += settleSnowLayer(level, bp, layers, batch);
-                        any = true;
+                        int settled = settleSnowLayer(level, bp, layers, batch, region);
+                        if (settled > 0) {
+                            snowSettled += settled;
+                            any = true;
+                        }
                     } else if (st.getBlock() instanceof net.minecraft.world.level.block.FallingBlock
-                            && level.getBlockState(bp.below()).isAir()) {
-                        blocksCleaned += settleFallingBlock(level, bp, st, batch);
-                        any = true;
+                            && level.isLoaded(bp.below()) && level.getBlockState(bp.below()).isAir()) {
+                        int settled = settleFallingBlock(level, bp, st, batch, region);
+                        if (settled > 0) {
+                            blocksCleaned += settled;
+                            any = true;
+                        }
                     } else if ((allAttached || isNaturalSurfaceBlock(st)) && !st.canSurvive(level, bp)) {
                         batch.setBlock(bp, air);
                         blocksCleaned++;

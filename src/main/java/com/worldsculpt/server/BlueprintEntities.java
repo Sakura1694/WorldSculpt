@@ -136,27 +136,50 @@ final class BlueprintEntities {
                 && e.distanceToSqr(x,y,z) < .0225).isEmpty();
     }
 
+    private static final List<String> ENTITY_GUARD_KEYS = List.of(
+            "id", "Items", "Item", "item", "ArmorItems", "HandItems", "Inventory",
+            "SaddleItem", "Saddle", "ArmorItem", "DecorItem", "ChestedHorse",
+            "CustomName", "Owner", "OwnerUUID", "Tame", "CollarColor",
+            "Offers", "Xp", "Leash", "ForgeCaps", "ForgeData"
+    );
+
+    static boolean isEntityStateModified(CompoundTag expected, CompoundTag live) {
+        for (String key : ENTITY_GUARD_KEYS) {
+            if (!Objects.equals(live.get(key), expected.get(key))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void checkReplay(ServerLevel level, List<SculptHistory.EntityChange> changes, boolean redo) {
         for (var change : changes) {
             if (!change.blueprint()) continue;
             Entity current = level.getEntity(change.uuid());
             boolean move = change.oldNbt() != null;
             var expected = move && redo ? change.oldNbt() : change.newNbt();
+            if (expected == null) continue;
+            String expectedId = expected.getString("id");
+            boolean stationary = placeable(expectedId);
             var pos = expected.getList("Pos", Tag.TAG_DOUBLE);
             double x = pos.getDouble(0), y = pos.getDouble(1), z = pos.getDouble(2);
             if (redo && !move) {
-                if (current != null || occupied(level, expected.getString("id"), x,y,z))
+                if (current != null || occupied(level, expectedId, x, y, z))
                     throw new IllegalStateException("实体位置已占用，已停止重做");
             } else {
                 var live = new CompoundTag();
-                if (current == null || current.isRemoved() || current.isPassenger() || current.isVehicle()
-                        || current.distanceToSqr(x,y,z) > .0225 || !current.save(live))
-                    throw new IllegalStateException("实体已移动或丢失，已停止撤销");
+                if (current == null || current.isRemoved() || !current.save(live))
+                    throw new IllegalStateException(stationary ? "实体已移动或丢失，已停止撤销" : "蓝图生物已消失或离开加载区，无法安全撤销");
+                if (current.isPassenger() || current.isVehicle())
+                    throw new IllegalStateException("实体正在骑乘或承载其他实体，无法安全撤销");
+                if (stationary && current.distanceToSqr(x, y, z) > .0225)
+                    throw new IllegalStateException("实体已移动，已停止撤销");
+                if (!stationary && current.distanceToSqr(x, y, z) > 16.0)
+                    throw new IllegalStateException("蓝图生物已远离原位，无法安全撤销");
                 // Moving a live entity never restores its old inventory or replaces it.
                 if (move) continue;
-                for (String key : List.of("id","Items","Item","item","ArmorItems","HandItems","Owner","Leash","ForgeCaps","ForgeData"))
-                    if (!Objects.equals(live.get(key), expected.get(key)))
-                        throw new IllegalStateException("实体物品或绑定已变化，已停止撤销");
+                if (isEntityStateModified(expected, live))
+                    throw new IllegalStateException("实体物品或生物状态已被修改，已停止撤销以防丢失");
             }
         }
     }

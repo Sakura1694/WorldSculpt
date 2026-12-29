@@ -353,7 +353,8 @@ public final class SchemCodec {
             // Entities (Pos is relative to this region's min corner)
             if (r.contains("Entities", Tag.TAG_LIST)) {
                 ListTag entList = r.getList("Entities", Tag.TAG_COMPOUND);
-                for (int i = 0; i < entList.size(); i++) {
+                int scanLimit = Math.min(entList.size(), 65536);
+                for (int i = 0; i < scanLimit; i++) {
                     CompoundTag ent = entList.getCompound(i).copy();
                     ListTag posList = ent.getList("Pos", Tag.TAG_DOUBLE);
                     if (posList.size() == 3) {
@@ -363,6 +364,9 @@ public final class SchemCodec {
                         ent.remove("UUID");
                         cb.addEntity(new SculptClipboard.SavedEntity(ex, ey, ez, ent));
                     }
+                }
+                if (entList.size() > scanLimit) {
+                    cb.recordTruncatedEntities(entList.size() - scanLimit);
                 }
             }
         }
@@ -601,6 +605,9 @@ public final class SchemCodec {
             tag.remove("Id");
             tag.remove("Pos");
             cb.addEntity(new SculptClipboard.SavedEntity(pos.getDouble(0), pos.getDouble(1), pos.getDouble(2), tag));
+        }
+        if (entities.size() > maxScan) {
+            cb.recordTruncatedEntities(entities.size() - maxScan);
         }
         return cb;
     }

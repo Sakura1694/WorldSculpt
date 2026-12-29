@@ -54,11 +54,11 @@ public final class SculptClipboard {
     @Nullable private int[] blocksInt;
     private int nonAirCount = 0;
 
+    public static final int MAX_SAVED_ENTITIES = 16_384;
+
     private final Map<BlockPos, CompoundTag> blockEntities = new HashMap<>();
     private final List<SavedEntity> entities = new ArrayList<>();
-    private final Map<String, Integer> overflowMobs = new java.util.TreeMap<>();
-    private final Map<String, Integer> overflowOwnedMobs = new java.util.TreeMap<>();
-    private int overflowPlaceableEntities = 0;
+    private int truncatedEntities = 0;
     // Only the local move operation may use these identities. Never serialize into exported files.
     private final List<java.util.UUID> moveIds = new ArrayList<>();
     private final Map<String, List<Integer>> missingBlockPositions = new LinkedHashMap<>();
@@ -227,21 +227,9 @@ public final class SculptClipboard {
                 || !Double.isFinite(entity.relX()) || !Double.isFinite(entity.relY()) || !Double.isFinite(entity.relZ())
                 || entity.relX() < 0 || entity.relY() < 0 || entity.relZ() < 0
                 || entity.relX() >= sizeX || entity.relY() >= sizeY || entity.relZ() >= sizeZ) return;
-        String id = entity.nbt().getString("id");
-        boolean isPlaceable = BlueprintEntities.placeable(id);
-        if (entities.size() >= 4096) {
-            if (!isPlaceable) {
-                overflowMobs.merge(id, 1, Integer::sum);
-                if (BlueprintEntities.hasOwnerField(entity.nbt())) {
-                    overflowOwnedMobs.merge(id, 1, Integer::sum);
-                }
-                return;
-            }
-            // Still retain up to 512 placeable decorations/vehicles even after 4096 mobs so they are never starved
-            if (entities.size() >= 4608) {
-                overflowPlaceableEntities++;
-                return;
-            }
+        if (entities.size() >= MAX_SAVED_ENTITIES) {
+            truncatedEntities++;
+            return;
         }
         CompoundTag safe = entity.nbt().copy();
         BlueprintEntities.unlink(safe);
@@ -252,16 +240,12 @@ public final class SculptClipboard {
         return entities;
     }
 
-    public Map<String, Integer> getOverflowMobs() {
-        return overflowMobs;
+    public int getTruncatedEntityCount() {
+        return truncatedEntities;
     }
 
-    public Map<String, Integer> getOverflowOwnedMobs() {
-        return overflowOwnedMobs;
-    }
-
-    public int getOverflowPlaceableEntities() {
-        return overflowPlaceableEntities;
+    public void recordTruncatedEntities(int count) {
+        if (count > 0) truncatedEntities += count;
     }
 
     public void recordMissingBlock(String rawBlockId, int dx, int dy, int dz) {
@@ -435,12 +419,13 @@ public final class SculptClipboard {
 
         if (copyEntities) {
             AABB box = new AABB(min.getX(), min.getY(), min.getZ(), max.getX() + 1.0, max.getY() + 1.0, max.getZ() + 1.0);
-            int scanned = 0;
             for (Entity e : level.getEntities((Entity) null, box, ent -> !(ent instanceof Player))) {
                 BlockPos ep = e.blockPosition();
                 if (!region.contains(ep) || e.isVehicle() || e.isPassenger()) continue;
-                if (scanned >= 65536) break;
-                scanned++;
+                if (cb.entities.size() >= MAX_SAVED_ENTITIES) {
+                    cb.recordTruncatedEntities(1);
+                    continue;
+                }
                 CompoundTag tag = new CompoundTag();
                 if (e.save(tag)) {
                     if (e instanceof net.minecraft.world.entity.decoration.HangingEntity hanging) {
@@ -518,7 +503,7 @@ public final class SculptClipboard {
         if (copyEntities && !entities.isEmpty()) {
             List<SculptHistory.EntityChange> spawned = new ArrayList<>();
             int added = pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned, batch.actorId());
-            batch.entityResult(added, entities.size());
+            batch.entityResult(added, entities.size() + truncatedEntities);
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
             }
@@ -600,7 +585,7 @@ public final class SculptClipboard {
                     if (outUndo != null) {
                         CompoundTag fullNbt = new CompoundTag();
                         if (!created.save(fullNbt)) { created.discard(); continue; }
-                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt, BlueprintEntities.placeable(id)));
+                        outUndo.add(new SculptHistory.EntityChange(created.getUUID(), null, fullNbt, true));
                     }
                     count++;
                 } catch (RuntimeException failure) {

@@ -164,7 +164,7 @@ public final class ProjectionInventory {
                 if (!equipment.getCompound(i).isEmpty()) item(detail, names[base + i], equipment.getCompound(i), true);
             }
         }
-        String coord = String.format(Locale.ROOT, "%.2f, %.2f, %.2f", entity.relX(), entity.relY(), entity.relZ());
+        String coord = Double.toString(entity.relX()) + ", " + Double.toString(entity.relY()) + ", " + Double.toString(entity.relZ());
         entityRows.add(new Row(2, id + "  @ " + coord, List.copyOf(detail)));
     }
 
@@ -206,10 +206,8 @@ public final class ProjectionInventory {
         for (var e : cb.getEntities()) {
             a.entity(e);
         }
-        cb.getOverflowMobs().forEach((k, n) -> a.mobs.merge(k, n, Integer::sum));
-        cb.getOverflowOwnedMobs().forEach((k, n) -> a.ownedMobs.merge(k, n, Integer::sum));
-        if (cb.getOverflowPlaceableEntities() > 0) {
-            a.unscannedEntities += cb.getOverflowPlaceableEntities();
+        int truncatedEntities = cb.getTruncatedEntityCount();
+        if (truncatedEntities > 0) {
             a.limited = true;
         }
 
@@ -293,11 +291,14 @@ public final class ProjectionInventory {
 
         // Emit explicit, player-friendly diagnostic summary row if anything was omitted/unscanned
         if (a.unscannedContainers > 0 || omittedNonEmpty > 0 || omittedEmpty > 0
-                || a.unscannedEntities > 0 || omittedEntities > 0) {
+                || a.unscannedEntities > 0 || omittedEntities > 0 || truncatedEntities > 0) {
             List<String> notes = new ArrayList<>();
             if (a.unscannedContainers > 0) notes.add("超出扫描上限，另有 " + a.unscannedContainers + " 个容器未扫描");
             if (omittedNonEmpty > 0) notes.add("另有 " + omittedNonEmpty + " 个有物品容器未展开（物品汇总已完整统计）");
             if (omittedEmpty > 0) notes.add("已折叠 " + omittedEmpty + " 个空容器");
+            if (truncatedEntities > 0) {
+                notes.add("超出蓝图实体上限(" + SculptClipboard.MAX_SAVED_ENTITIES + ")，另有 " + truncatedEntities + " 个实体未载入/未保存");
+            }
             if (a.unscannedEntities > 0 || omittedEntities > 0) {
                 notes.add("另有 " + (a.unscannedEntities + omittedEntities) + " 个放置实体未展开");
             }

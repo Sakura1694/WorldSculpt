@@ -198,6 +198,61 @@ final class FollowupFeatureTest {
         check(world.get(borderChest).getValue(ChestBlock.TYPE) == ChestType.LEFT, "double chest on unloaded chunk border must NOT be reset");
         check(world.get(borderPiston).getValue(PistonBaseBlock.EXTENDED), "extended piston on unloaded chunk border must NOT be retracted");
         check(world.get(borderHead).is(Blocks.PISTON_HEAD), "piston head on unloaded chunk border must NOT be deleted");
+
+        // Region-bounded snow & gravel settlement: in-region succeeds, out-of-region / water / unloaded preserves original!
+        BlockPos snowOkSrc = new BlockPos(50, 4, 0);
+        BlockPos snowOkDst = new BlockPos(50, 2, 0);
+        world.put(new BlockPos(50, 1, 0), Blocks.STONE.defaultBlockState());
+        world.put(snowOkSrc, Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 3));
+        selected.add(new BlockPos(50, 2, 0));
+        selected.add(new BlockPos(50, 3, 0));
+        selected.add(snowOkSrc);
+        check(BlockLegalityUtil.settleSnowLayer(grid, snowOkSrc, 3, 0, (cand, pos) -> world.getOrDefault(pos.below(), Blocks.AIR.defaultBlockState()).is(Blocks.STONE)) == 1,
+                "snow must settle onto in-region floor");
+        check(world.get(snowOkSrc).isAir() && world.get(snowOkDst).getValue(SnowLayerBlock.LAYERS) == 3, "snow landed cleanly inside selection");
+
+        // Floating snow whose only floor is OUTSIDE selection -> must stay intact at source, never write outside selection!
+        BlockPos snowOutSrc = new BlockPos(52, 4, 0);
+        world.put(new BlockPos(52, 1, 0), Blocks.STONE.defaultBlockState()); // y=2 is outside selection!
+        world.put(snowOutSrc, Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 2));
+        selected.add(snowOutSrc);
+        selected.add(new BlockPos(52, 3, 0));
+        check(BlockLegalityUtil.settleSnowLayer(grid, snowOutSrc, 2, 0, (cand, pos) -> true) == 0,
+                "snow with out-of-region landing must not settle");
+        check(world.get(snowOutSrc).is(Blocks.SNOW) && world.get(snowOutSrc).getValue(SnowLayerBlock.LAYERS) == 2,
+                "un-settleable snow must preserve original block");
+
+        // Floating snow above water inside selection -> must preserve original block (no silent deletion)
+        BlockPos snowWaterSrc = new BlockPos(54, 4, 0);
+        world.put(new BlockPos(54, 2, 0), Blocks.WATER.defaultBlockState());
+        world.put(snowWaterSrc, Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 4));
+        selected.add(new BlockPos(54, 2, 0));
+        selected.add(new BlockPos(54, 3, 0));
+        selected.add(snowWaterSrc);
+        check(BlockLegalityUtil.settleSnowLayer(grid, snowWaterSrc, 4, 0, (cand, pos) -> true) == 0,
+                "snow over water must not settle");
+        check(world.get(snowWaterSrc).is(Blocks.SNOW), "snow over water must remain preserved");
+
+        // Floating gravel with out-of-region landing -> must preserve original block; with in-region floor -> settles cleanly!
+        BlockPos gravelOutSrc = new BlockPos(56, 4, 0);
+        world.put(new BlockPos(56, 1, 0), Blocks.STONE.defaultBlockState());
+        world.put(gravelOutSrc, Blocks.GRAVEL.defaultBlockState());
+        selected.add(gravelOutSrc);
+        selected.add(new BlockPos(56, 3, 0));
+        check(BlockLegalityUtil.settleFallingBlock(grid, gravelOutSrc, Blocks.GRAVEL.defaultBlockState(), 0) == 0,
+                "gravel with out-of-region floor must not settle");
+        check(world.get(gravelOutSrc).is(Blocks.GRAVEL), "un-settleable gravel must preserve original block");
+
+        BlockPos gravelInSrc = new BlockPos(58, 4, 0);
+        BlockPos gravelInDst = new BlockPos(58, 2, 0);
+        world.put(new BlockPos(58, 1, 0), Blocks.STONE.defaultBlockState());
+        world.put(gravelInSrc, Blocks.GRAVEL.defaultBlockState());
+        selected.add(gravelInDst);
+        selected.add(new BlockPos(58, 3, 0));
+        selected.add(gravelInSrc);
+        check(BlockLegalityUtil.settleFallingBlock(grid, gravelInSrc, Blocks.GRAVEL.defaultBlockState(), 0) == 1,
+                "gravel with in-region floor must settle");
+        check(world.get(gravelInSrc).isAir() && world.get(gravelInDst).is(Blocks.GRAVEL), "gravel landed cleanly inside selection");
     }
 
     private static void testChineseTooltipWrap() {
@@ -270,6 +325,30 @@ final class FollowupFeatureTest {
         check(!BlueprintEntities.claimOwnershipForPlayer(wildWolf, newOwner), "wild wolf must NOT be falsely tamed");
         check(!wildWolf.contains("Owner") && !wildWolf.contains("OwnerUUID"), "wild wolf remains unowned");
 
+        // Undo safety guard for player-modified mob state & items (saddle, chest, custom name, collar, trades)
+        CompoundTag pastedHorse = new CompoundTag();
+        pastedHorse.putString("id", "minecraft:donkey");
+        pastedHorse.putBoolean("Tame", true);
+        pastedHorse.putUUID("Owner", newOwner);
+        CompoundTag untouchedHorse = pastedHorse.copy();
+        untouchedHorse.putInt("Age", -100); // ticking field only
+        check(!BlueprintEntities.isEntityStateModified(pastedHorse, untouchedHorse), "untouched donkey should pass undo guard");
+
+        CompoundTag saddledHorse = pastedHorse.copy();
+        CompoundTag saddle = new CompoundTag();
+        saddle.putString("id", "minecraft:saddle");
+        saddle.putByte("Count", (byte) 1);
+        saddledHorse.put("SaddleItem", saddle);
+        check(BlueprintEntities.isEntityStateModified(pastedHorse, saddledHorse), "saddled donkey MUST block unsafe undo");
+
+        CompoundTag namedHorse = pastedHorse.copy();
+        namedHorse.putString("CustomName", "{\"text\":\"Lucky\"}");
+        check(BlueprintEntities.isEntityStateModified(pastedHorse, namedHorse), "renamed donkey MUST block unsafe undo");
+
+        CompoundTag chestedHorse = pastedHorse.copy();
+        chestedHorse.putBoolean("ChestedHorse", true);
+        check(BlueprintEntities.isEntityStateModified(pastedHorse, chestedHorse), "chested donkey MUST block unsafe undo");
+
         for (String bossId : List.of("minecraft:ender_dragon", "minecraft:wither", "minecraft:warden", "minecraft:elder_guardian")) {
             CompoundTag boss = new CompoundTag();
             boss.putString("id", bossId);
@@ -278,33 +357,39 @@ final class FollowupFeatureTest {
     }
 
     private static void testEntityMirrorParity() {
-        // Non-half-integer coordinate where naive BlockPos truncation + TransformUtil.apply drifted by 1 block under flipX/flipZ
-        double relX = 3.0, relY = 1.0, relZ = 2.25;
+        // High-precision boundary coordinates (e.g. 3.004) where %.2f rounding drifted by 1 block under flipX/flipZ!
+        double[][] coords = {
+                {3.0, 1.0, 2.25},
+                {3.004, 1.0, 2.004},
+                {0.4999, 0.0, 5.9999}
+        };
         int ox = 100, oy = 64, oz = -50;
-        for (int rot = 0; rot < 4; rot++) {
-            for (boolean fx : new boolean[]{false, true}) {
-                for (boolean fz : new boolean[]{false, true}) {
-                    double[] wp = TransformUtil.transformEntityPos(relX, relY, relZ, ox, oy, oz, rot, fx, fz);
-                    BlockPos pasteCell = BlockPos.containing(wp[0], wp[1], wp[2]);
-                    // Exact decimal format emitted by ProjectionInventory.entity
-                    String formatted = String.format(java.util.Locale.ROOT, "%.2f, %.2f, %.2f", relX, relY, relZ);
-                    String[] parts = formatted.split(",");
-                    double[] wp2 = TransformUtil.transformEntityPos(
-                            Double.parseDouble(parts[0].trim()),
-                            Double.parseDouble(parts[1].trim()),
-                            Double.parseDouble(parts[2].trim()),
-                            ox, oy, oz, rot, fx, fz);
-                    BlockPos locatorCell = BlockPos.containing(wp2[0], wp2[1], wp2[2]);
-                    check(pasteCell.equals(locatorCell),
-                            "entity locator must match pasteEntities cell for rot=" + rot + " fx=" + fx + " fz=" + fz
-                                    + ": " + pasteCell + " vs " + locatorCell);
+        for (double[] c : coords) {
+            double relX = c[0], relY = c[1], relZ = c[2];
+            String formatted = Double.toString(relX) + ", " + Double.toString(relY) + ", " + Double.toString(relZ);
+            String[] parts = formatted.split(",");
+            for (int rot = 0; rot < 4; rot++) {
+                for (boolean fx : new boolean[]{false, true}) {
+                    for (boolean fz : new boolean[]{false, true}) {
+                        double[] wp = TransformUtil.transformEntityPos(relX, relY, relZ, ox, oy, oz, rot, fx, fz);
+                        BlockPos pasteCell = BlockPos.containing(wp[0], wp[1], wp[2]);
+                        double[] wp2 = TransformUtil.transformEntityPos(
+                                Double.parseDouble(parts[0].trim()),
+                                Double.parseDouble(parts[1].trim()),
+                                Double.parseDouble(parts[2].trim()),
+                                ox, oy, oz, rot, fx, fz);
+                        BlockPos locatorCell = BlockPos.containing(wp2[0], wp2[1], wp2[2]);
+                        check(pasteCell.equals(locatorCell),
+                                "entity locator must match pasteEntities cell for (" + relX + "," + relZ + ") rot=" + rot + " fx=" + fx + " fz=" + fz
+                                        + ": " + pasteCell + " vs " + locatorCell);
+                    }
                 }
             }
         }
     }
 
     private static void testProjectionInventoryBudgets() throws Exception {
-        // Scenario 1: End-to-end SchemCodec.readSchem with 4,097 sheep + 12 owned wolves + 5 armor stands (verifies no premature 4096 read cap!)
+        // Scenario 1: End-to-end SchemCodec.readSchem -> summarize -> writeSchem -> readSchem -> summarize consistency
         CompoundTag root = new CompoundTag();
         root.putInt("Version", 2);
         root.putInt("DataVersion", 3465);
@@ -345,7 +430,7 @@ final class FollowupFeatureTest {
             CompoundTag e = new CompoundTag();
             e.putString("Id", "minecraft:armor_stand");
             ListTag pos = new ListTag();
-            pos.add(DoubleTag.valueOf(i + 0.5));
+            pos.add(DoubleTag.valueOf(i + 0.004));
             pos.add(DoubleTag.valueOf(1.0));
             pos.add(DoubleTag.valueOf(3.25));
             e.put("Pos", pos);
@@ -354,6 +439,7 @@ final class FollowupFeatureTest {
         root.put("Entities", schemEntities);
 
         Path tmpSchem = Files.createTempFile("ws-overflow-", ".schem");
+        Path tmpSaved = Files.createTempFile("ws-resaved-", ".schem");
         try {
             NbtIo.writeCompressed(root, tmpSchem.toFile());
             SculptClipboard loaded = SchemCodec.readSchem(tmpSchem.toFile());
@@ -365,9 +451,32 @@ final class FollowupFeatureTest {
             check(lSec3.stream().anyMatch(r -> r.title().contains("minecraft:wolf") && r.title().contains("×12") && r.title().contains("12 只有主")),
                     "SchemCodec.readSchem must count all 12 owned wolves beyond 4096 cap: " + lSec3);
             check(lSec2.size() == 5, "SchemCodec.readSchem must retain all 5 armor stands past 4096 mobs, got " + lSec2.size());
+
+            // Save & reload MUST preserve the exact same entity counts and summary (zero silent loss!)
+            SchemCodec.writeSchem(loaded, tmpSaved.toFile());
+            SculptClipboard reloaded = SchemCodec.readSchem(tmpSaved.toFile());
+            ProjectionList reloadedSum = ProjectionInventory.summarize(reloaded);
+            check(reloaded.getEntities().size() == loaded.getEntities().size(),
+                    "save/reload entity count must match exactly: " + reloaded.getEntities().size() + " vs " + loaded.getEntities().size());
+            check(loadedSum.equals(reloadedSum), "ProjectionInventory summary MUST remain identical after save & reload");
         } finally {
             Files.deleteIfExists(tmpSchem);
+            Files.deleteIfExists(tmpSaved);
         }
+
+        // Verify exceeding MAX_SAVED_ENTITIES explicitly reports truncation (never silent!)
+        SculptClipboard overCap = new SculptClipboard(4, 2, 4, BlockPos.ZERO, 0, 0, 0);
+        CompoundTag sheepTag = new CompoundTag();
+        sheepTag.putString("id", "minecraft:sheep");
+        for (int i = 0; i < SculptClipboard.MAX_SAVED_ENTITIES + 3; i++) {
+            overCap.addEntity(new SculptClipboard.SavedEntity(1.0, 0.5, 1.0, sheepTag));
+        }
+        check(overCap.getEntities().size() == SculptClipboard.MAX_SAVED_ENTITIES, "entities capped at MAX_SAVED_ENTITIES");
+        check(overCap.getTruncatedEntityCount() == 3, "exact truncated entity count recorded: " + overCap.getTruncatedEntityCount());
+        ProjectionList overSum = ProjectionInventory.summarize(overCap);
+        check(overSum.limited(), "over-cap blueprint must set limited=true");
+        check(overSum.rows().stream().anyMatch(r -> r.title().contains("另有 3 个实体未载入/未保存")),
+                "over-cap blueprint must explicitly notify player about 3 truncated entities: " + overSum.rows());
 
         // Scenario 2: 4,096 chests (514 stocked x 16 = 8,224 diamonds) + 4,097 sheep + 5 armor stands
         SculptClipboard cb = new SculptClipboard(64, 1, 64, BlockPos.ZERO, 0, 0, 0);

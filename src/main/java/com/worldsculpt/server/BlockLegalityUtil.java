@@ -260,6 +260,92 @@ public final class BlockLegalityUtil {
         return null;
     }
 
+    /**
+     * Settles a floating snow layer strictly within {@code grid.inRegion}.
+     * Never clears the source block unless a legal in-region landing spot is verified.
+     */
+    public static int settleSnowLayer(WorldGrid grid, BlockPos pos, int layers, int minY,
+                                      java.util.function.BiPredicate<BlockState, BlockPos> canSurvive) {
+        if (!grid.inRegion(pos)) return 0;
+        BlockState air = Blocks.AIR.defaultBlockState();
+        int clampedLayers = Math.max(1, Math.min(8, layers));
+        for (int curY = pos.getY() - 1; curY >= minY; curY--) {
+            BlockPos m = new BlockPos(pos.getX(), curY, pos.getZ());
+            BlockState st = grid.get(m);
+            if (st == null) return 0; // unloaded / out-of-bounds -> preserve original
+            if (st.isAir()) {
+                if (!grid.inRegion(m)) return 0; // left selection without hitting support -> preserve original
+                continue;
+            }
+            if (st.liquid() || !st.getFluidState().isEmpty()) {
+                return 0; // cannot settle onto fluid cleanly -> preserve original
+            }
+            if (st.getBlock() instanceof net.minecraft.world.level.block.SnowLayerBlock) {
+                int existing = st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS);
+                if (existing < 8) {
+                    if (!grid.inRegion(m)) return 0; // partial snow outside selection -> preserve original
+                    int total = existing + clampedLayers;
+                    int bottomLayers = Math.min(8, total);
+                    int overflow = total - 8;
+                    if (overflow > 0) {
+                        BlockPos above = m.above();
+                        if (!grid.inRegion(above)) return 0;
+                        BlockState aboveSt = grid.get(above);
+                        if (!above.equals(pos) && (aboveSt == null || !aboveSt.isAir())) return 0;
+                        if (!above.equals(pos)) grid.set(pos, air);
+                        grid.set(m, Blocks.SNOW.defaultBlockState()
+                                .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, bottomLayers));
+                        grid.set(above, Blocks.SNOW.defaultBlockState()
+                                .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, Math.min(8, overflow)));
+                        return 1;
+                    }
+                    grid.set(pos, air);
+                    grid.set(m, Blocks.SNOW.defaultBlockState()
+                            .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, bottomLayers));
+                    return 1;
+                }
+            }
+            BlockPos target = m.above();
+            if (target.equals(pos) || !grid.inRegion(target)) return 0;
+            BlockState targetSt = grid.get(target);
+            BlockState candidate = Blocks.SNOW.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, clampedLayers);
+            if (targetSt != null && targetSt.isAir() && canSurvive.test(candidate, target)) {
+                grid.set(pos, air);
+                grid.set(target, candidate);
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    /**
+     * Settles a falling block (sand/gravel/concrete powder) strictly within {@code grid.inRegion}.
+     * Preserves the original block if no loaded in-region landing position exists.
+     */
+    public static int settleFallingBlock(WorldGrid grid, BlockPos pos, BlockState st, int minY) {
+        if (!grid.inRegion(pos)) return 0;
+        for (int curY = pos.getY() - 1; curY >= minY; curY--) {
+            BlockPos m = new BlockPos(pos.getX(), curY, pos.getZ());
+            BlockState below = grid.get(m);
+            if (below == null) return 0; // unloaded / out-of-bounds -> preserve original
+            if (!below.isAir() && !below.canBeReplaced()) {
+                BlockPos dest = m.above();
+                if (dest.equals(pos) || !grid.inRegion(dest)) return 0;
+                BlockState destSt = grid.get(dest);
+                if (destSt != null && (destSt.isAir() || destSt.canBeReplaced())) {
+                    grid.set(pos, Blocks.AIR.defaultBlockState());
+                    grid.set(dest, st);
+                    return 1;
+                }
+                return 0;
+            }
+            if (!grid.inRegion(m)) return 0; // fell outside selection without support -> preserve original
+        }
+        return 0;
+    }
+
     @Nullable
     private static BlockState alignFamily(BlockState current, @Nullable BlockState growthNeighbor,
                                           Block tipBlock, Block bodyBlock) {

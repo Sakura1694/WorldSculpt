@@ -603,7 +603,7 @@ public final class LargeEditScheduler {
             if (cutMove) cb.moveEntities(level, originX, originY, originZ, steps, flipX, flipZ, batch);
             else if (owner.isCreative()) {
                 int added = cb.pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned, owner.getUUID());
-                batch.entityResult(added, cb.getEntities().size());
+                batch.entityResult(added, cb.getEntities().size() + cb.getTruncatedEntityCount());
             }
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
