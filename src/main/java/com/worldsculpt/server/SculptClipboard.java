@@ -56,6 +56,9 @@ public final class SculptClipboard {
 
     private final Map<BlockPos, CompoundTag> blockEntities = new HashMap<>();
     private final List<SavedEntity> entities = new ArrayList<>();
+    private final Map<String, Integer> overflowMobs = new java.util.TreeMap<>();
+    private final Map<String, Integer> overflowOwnedMobs = new java.util.TreeMap<>();
+    private int overflowPlaceableEntities = 0;
     // Only the local move operation may use these identities. Never serialize into exported files.
     private final List<java.util.UUID> moveIds = new ArrayList<>();
     private final Map<String, List<Integer>> missingBlockPositions = new LinkedHashMap<>();
@@ -220,10 +223,26 @@ public final class SculptClipboard {
     }
 
     public void addEntity(SavedEntity entity) {
-        if (entity == null || entities.size() >= 4096 || !BlueprintEntities.included(entity.nbt())
+        if (entity == null || !BlueprintEntities.included(entity.nbt())
                 || !Double.isFinite(entity.relX()) || !Double.isFinite(entity.relY()) || !Double.isFinite(entity.relZ())
                 || entity.relX() < 0 || entity.relY() < 0 || entity.relZ() < 0
                 || entity.relX() >= sizeX || entity.relY() >= sizeY || entity.relZ() >= sizeZ) return;
+        String id = entity.nbt().getString("id");
+        boolean isPlaceable = BlueprintEntities.placeable(id);
+        if (entities.size() >= 4096) {
+            if (!isPlaceable) {
+                overflowMobs.merge(id, 1, Integer::sum);
+                if (BlueprintEntities.hasOwnerField(entity.nbt())) {
+                    overflowOwnedMobs.merge(id, 1, Integer::sum);
+                }
+                return;
+            }
+            // Still retain up to 512 placeable decorations/vehicles even after 4096 mobs so they are never starved
+            if (entities.size() >= 4608) {
+                overflowPlaceableEntities++;
+                return;
+            }
+        }
         CompoundTag safe = entity.nbt().copy();
         BlueprintEntities.unlink(safe);
         entities.add(new SavedEntity(entity.relX(), entity.relY(), entity.relZ(), safe));
@@ -231,6 +250,18 @@ public final class SculptClipboard {
 
     public List<SavedEntity> getEntities() {
         return entities;
+    }
+
+    public Map<String, Integer> getOverflowMobs() {
+        return overflowMobs;
+    }
+
+    public Map<String, Integer> getOverflowOwnedMobs() {
+        return overflowOwnedMobs;
+    }
+
+    public int getOverflowPlaceableEntities() {
+        return overflowPlaceableEntities;
     }
 
     public void recordMissingBlock(String rawBlockId, int dx, int dy, int dz) {
@@ -483,7 +514,7 @@ public final class SculptClipboard {
 
         if (copyEntities && !entities.isEmpty()) {
             List<SculptHistory.EntityChange> spawned = new ArrayList<>();
-            int added = pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned);
+            int added = pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, spawned, batch.actorId());
             batch.entityResult(added, entities.size());
             for (SculptHistory.EntityChange ec : spawned) {
                 batch.addEntityChange(ec);
@@ -526,6 +557,13 @@ public final class SculptClipboard {
     public int pasteEntities(ServerLevel level, int originX, int originY, int originZ,
                              int steps, boolean flipX, boolean flipZ,
                              @Nullable List<SculptHistory.EntityChange> outUndo) {
+        return pasteEntities(level, originX, originY, originZ, steps, flipX, flipZ, outUndo, null);
+    }
+
+    public int pasteEntities(ServerLevel level, int originX, int originY, int originZ,
+                             int steps, boolean flipX, boolean flipZ,
+                             @Nullable List<SculptHistory.EntityChange> outUndo,
+                             @Nullable java.util.UUID actorId) {
         if (entities.isEmpty()) return 0;
         int count = 0;
         for (SavedEntity se : entities) {
@@ -554,6 +592,7 @@ public final class SculptClipboard {
                         || se.nbt().contains("LootTable") || BlueprintEntities.occupied(level, id, wx, wy, wz)) continue;
                 CompoundTag copyTag = se.nbt().copy();
                 BlueprintEntities.unlink(copyTag);
+                boolean claimedOwner = BlueprintEntities.claimOwnershipForPlayer(copyTag, actorId);
                 copyTag.remove("Motion");
                 if (!BlueprintEntities.anchor(copyTag, this, originX, originY, originZ, steps, flipX, flipZ)) continue;
                 ListTag posList = new ListTag();
@@ -565,6 +604,7 @@ public final class SculptClipboard {
                 Entity created = EntityType.loadEntityRecursive(copyTag, level, ent -> {
                     if (!(ent instanceof net.minecraft.world.entity.decoration.HangingEntity))
                         ent.moveTo(wx, wy, wz, BlueprintEntities.yaw(ent.getYRot(), steps, flipX, flipZ), ent.getXRot());
+                    BlueprintEntities.applyClaimToLiveEntity(ent, actorId, claimedOwner);
                     return ent;
                 });
                 if (created instanceof net.minecraft.world.entity.decoration.HangingEntity hanging && !hanging.survives()) continue;

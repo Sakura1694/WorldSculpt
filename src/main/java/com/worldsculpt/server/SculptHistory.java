@@ -901,6 +901,11 @@ public final class SculptHistory {
             return this;
         }
 
+        @Nullable
+        UUID actorId() {
+            return actor != null ? actor.getUUID() : null;
+        }
+
         private int spawned, entityTotal;
         void entityResult(int count, int total) { spawned = count; entityTotal = total; }
 

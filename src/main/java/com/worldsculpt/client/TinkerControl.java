@@ -21,20 +21,26 @@ final class TinkerControl {
     void reset() { block=null; held=false; }
     void release() { held=false; }
 
-    private void focus(BlockState state) {
-        if (block==state.getBlock()) return;
-        block=state.getBlock();
-        keys=BlockTinker.keys(state);
-        index=0;
+    private boolean lastPerm;
+
+    private void focus(ClientState client, BlockState state) {
+        if (block == state.getBlock() && lastPerm == client.hasPermission) return;
+        block = state.getBlock();
+        lastPerm = client.hasPermission;
+        keys = client.hasPermission
+                ? BlockTinker.keys(state)
+                : com.worldsculpt.common.SurvivalBlockTinkerPolicy.survivalKeys(state);
+        index = 0;
     }
 
     String info(ClientState client) {
-        double reach=client.caps.infiniteReach ? client.caps.reachDistance : 6;
-        var hit=client.caps.fullHitbox ? ClientState.raytraceBlockFullHitbox(reach) : ClientState.raytraceBlock(reach);
-        if (hit==null) return "微调 · 请对准方块";
-        var state=Minecraft.getInstance().level.getBlockState(hit.getBlockPos());
-        focus(state);
-        return keys.isEmpty() ? "无可调属性" : label(state);
+        double reach = (client.hasPermission && client.caps.infiniteReach) ? client.caps.reachDistance : 6;
+        var hit = (client.hasPermission && client.caps.fullHitbox)
+                ? ClientState.raytraceBlockFullHitbox(reach) : ClientState.raytraceBlock(reach);
+        if (hit == null) return "微调 · 请对准方块";
+        var state = Minecraft.getInstance().level.getBlockState(hit.getBlockPos());
+        focus(client, state);
+        return keys.isEmpty() ? (client.hasPermission ? "无可调属性" : "生存无外观可调属性") : label(state);
     }
 
     private String label(BlockState state) {
@@ -44,9 +50,9 @@ final class TinkerControl {
     void use(ClientState client,BlockPos pos,BlockState state) {
         if (held) return;
         held=true;
-        focus(state);
+        focus(client, state);
         if (keys.isEmpty()) {
-            client.showToast("该方块没有可微调的属性",true);
+            client.showToast(client.hasPermission ? "该方块没有可微调的属性" : "该方块在生存模式下没有可安全微调的外观属性",true);
             return;
         }
         boolean reverse=Screen.hasControlDown();

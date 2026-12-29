@@ -69,13 +69,28 @@ public final class ServerPacketGuard {
     private static final Set<C2SActionPacket.ActionType> SURVIVAL_ALLOWED = EnumSet.of(
             C2SActionPacket.ActionType.REQUEST_SYNC,
             C2SActionPacket.ActionType.SCHEM_LIST,
+            // Read-only selection, measurement, bounds adjust & material scan
+            C2SActionPacket.ActionType.SET_SELECTION_SHAPE,
+            C2SActionPacket.ActionType.SELECT_POINT,
+            C2SActionPacket.ActionType.SELECT_UNDO_POINT,
+            C2SActionPacket.ActionType.SET_MAGIC_MODE,
+            C2SActionPacket.ActionType.DESELECT,
+            C2SActionPacket.ActionType.EXPAND,
+            C2SActionPacket.ActionType.CONTRACT,
+            C2SActionPacket.ActionType.SHIFT,
+            C2SActionPacket.ActionType.SCAN_SELECTION,
+            // Blueprint projection & survival loan
             C2SActionPacket.ActionType.REQUEST_PROJECTION,
             C2SActionPacket.ActionType.PROJECTION_FILL_LAYER,
             C2SActionPacket.ActionType.PROJECTION_LOAN_PLACE,
             C2SActionPacket.ActionType.PROJECTION_LOAN_SYNC,
             C2SActionPacket.ActionType.PROJECTION_LOAN_REPAY,
             C2SActionPacket.ActionType.PROJECTION_COUNT_STOCK,
-            C2SActionPacket.ActionType.PROJECTION_SHARE
+            C2SActionPacket.ActionType.PROJECTION_SHARE,
+            // Survival-safe cosmetic single-block tinker (strictly filtered by SurvivalBlockTinkerPolicy)
+            C2SActionPacket.ActionType.SYNC_CAPABILITIES,
+            C2SActionPacket.ActionType.EDIT_BLOCK_STATE,
+            C2SActionPacket.ActionType.BUILDER_CLICK_OP
     );
 
     private static final Set<C2SActionPacket.ActionType> STRICT_OP_ONLY = EnumSet.of(

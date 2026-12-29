@@ -216,8 +216,60 @@ public final class ServerSculptEngine {
             }
             return;
         }
+        // Read-only selection, measurement, bounds adjustment, and material scanning never mutate the world -> safe for survival!
+        if (pkt.action == C2SActionPacket.ActionType.SET_SELECTION_SHAPE
+                || pkt.action == C2SActionPacket.ActionType.SELECT_POINT
+                || pkt.action == C2SActionPacket.ActionType.SELECT_UNDO_POINT
+                || pkt.action == C2SActionPacket.ActionType.SET_MAGIC_MODE
+                || pkt.action == C2SActionPacket.ActionType.DESELECT
+                || pkt.action == C2SActionPacket.ActionType.EXPAND
+                || pkt.action == C2SActionPacket.ActionType.CONTRACT
+                || pkt.action == C2SActionPacket.ActionType.SHIFT
+                || pkt.action == C2SActionPacket.ActionType.SCAN_SELECTION) {
+            try {
+                ServerLevel level = player.serverLevel();
+                PlayerSession session = getSession(player);
+                CompoundTag d = pkt.data;
+                switch (pkt.action) {
+                    case SET_SELECTION_SHAPE -> handleSetSelectionShape(player, session, d.getInt("shape"));
+                    case SET_MAGIC_MODE -> {
+                        if (d.contains("magicMode")) session.region.setMagicMode(d.getInt("magicMode"));
+                        if (d.contains("magicSelectType")) session.region.setMagicSelectType(d.getInt("magicSelectType"));
+                        if (d.contains("magicGap")) session.region.setMagicGap(d.getInt("magicGap"));
+                        if (d.contains("magicRangeXZ")) session.region.setMagicRangeXZ(d.getInt("magicRangeXZ"));
+                        if (d.contains("magicRangeY")) session.region.setMagicRangeY(d.getInt("magicRangeY"));
+                        String toast = d.getString("toast");
+                        if (toast.isEmpty()) toast = "选区条件已更新";
+                        syncState(player, toast, false);
+                    }
+                    case SELECT_POINT -> handleSelectPoint(player, level, session, d);
+                    case SELECT_UNDO_POINT -> {
+                        if (session.region.undoLastPoint()) {
+                            if (session.region.getShape() == SculptRegion.SHAPE_MAGIC) sendMagicPreview(player, session.region);
+                            syncState(player, "已撤回上一个选点", false);
+                        } else {
+                            syncState(player, "没有可撤回的选点", true);
+                        }
+                    }
+                    case DESELECT -> {
+                        session.region.clear();
+                        session.pendingMoveSource = null;
+                        sendMagicPreview(player, session.region);
+                        syncState(player, "已取消选区", false);
+                    }
+                    case EXPAND -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 0);
+                    case CONTRACT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 1);
+                    case SHIFT -> handleAdjustRegion(player, session, d.getInt("dir"), d.getInt("amt"), 2);
+                    case SCAN_SELECTION -> handleScanSelection(player, level, session);
+                    default -> {}
+                }
+            } catch (Throwable t) {
+                syncState(player, "选区操作失败: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()), true);
+            }
+            return;
+        }
         if (!hasPermission(player)) {
-            syncState(player, "需要创造模式或 OP 权限才能使用塑界工坊建造功能（蓝图投影与投影贷款可在生存模式下使用）", true);
+            syncState(player, "需要创造模式或 OP 权限才能执行世界修改（生存模式可使用蓝图投影、只读选区测距与外观属性微调）", true);
             return;
         }
 
@@ -3102,6 +3154,7 @@ public final class ServerSculptEngine {
         SculptRegion region = requireDefinedSelection(session);
         int mode = Math.max(0, Math.min(1, d.getInt("mode")));
         boolean allAttached = d.getBoolean("allAttached");
+        boolean resetCosmetic = d.getBoolean("resetCosmetic");
         SculptHistory.EditBatch batch = newBatch(player, level);
         BlockState air = Blocks.AIR.defaultBlockState();
 
@@ -3109,13 +3162,14 @@ public final class ServerSculptEngine {
         region.forEachBlock(Math.min(SculptHistory.MAX_CHANGED_BLOCKS, 2_000_000), bp -> {
             if (level.isInWorldBounds(bp)) allPos.add(bp.immutable());
         });
-        // Sort bottom-up for cascading snow/falling-block settlement
+        // Sort bottom-up for cascading snow/falling-block settlement & double-plant pairing
         allPos.sort(Comparator.comparingInt(BlockPos::getY));
 
         int snowSettled = 0;
         int blocksCleaned = 0;
         int liquidsHandled = 0;
         int reconnected = 0;
+        int structuresRepaired = 0;
 
         if (mode == 0) {
             // Direct clear (iterative up to 6 passes for multi-block vines/tall plants)
@@ -3137,7 +3191,21 @@ public final class ServerSculptEngine {
                 if (!any) break;
             }
         } else {
-            // Physics settle + neighbor state reconnect
+            // Step 1: Legalize broken multi-block structures BEFORE canSurvive cleanup so repaired tall plants survive!
+            BlockLegalityUtil.RepairStats repaired = BlockLegalityUtil.repairStructures(new BlockLegalityUtil.WorldGrid() {
+                @Override
+                public BlockState get(BlockPos pos) {
+                    return level.isInWorldBounds(pos) && level.isLoaded(pos) ? level.getBlockState(pos) : air;
+                }
+
+                @Override
+                public void set(BlockPos pos, BlockState state) {
+                    batch.setBlock(pos, state);
+                }
+            }, allPos);
+            structuresRepaired = repaired.total();
+
+            // Step 2: Settle floating snow/falling blocks and clear genuinely unsupportable blocks
             for (int pass = 0; pass < 3; pass++) {
                 boolean any = false;
                 for (BlockPos bp : allPos) {
@@ -3159,7 +3227,8 @@ public final class ServerSculptEngine {
                 }
                 if (!any) break;
             }
-            // Wake all liquids inside selection & recompute connectable shapes (stairs/fences/walls/panes/bars/redstone)
+
+            // Step 3: Wake liquids; ONLY reset cosmetic neighbor shapes (fences/walls/panes/snowy) when explicitly requested!
             for (BlockPos bp : allPos) {
                 BlockState st = level.getBlockState(bp);
                 if (st.isAir()) continue;
@@ -3168,7 +3237,7 @@ public final class ServerSculptEngine {
                     level.scheduleTick(bp, fs.getType(), fs.getType().getTickDelay(level));
                     liquidsHandled++;
                 }
-                if (hasConnectableProperty(st)) {
+                if (resetCosmetic && (hasConnectableProperty(st) || st.getBlock() instanceof net.minecraft.world.level.block.SnowyDirtBlock)) {
                     BlockState updated = Block.updateFromNeighbourShapes(st, level, bp);
                     if (updated != st && !updated.equals(st)) {
                         batch.setBlock(bp, updated);
@@ -3178,13 +3247,15 @@ public final class ServerSculptEngine {
             }
         }
 
-        String label = mode == 0 ? "清理非法方块(清空)" : "清理非法方块(物理沉降)";
+        String label = mode == 0 ? "清理非法方块(清空)" : (resetCosmetic ? "合法化(含重连)" : "合法化");
         int affected = batch.commit(player, label + " (" + batch.getChangedCount() + " 格)");
         if (mode == 0) {
             syncState(player, "选区清空非法方块完成：清除 " + blocksCleaned + " 格悬空块 + " + liquidsHandled + " 格悬空液体（支持撤销）", false);
         } else {
-            syncState(player, "物理状态重算完成：雪片沉降 " + snowSettled + " 格，清理/落底 " + blocksCleaned
-                    + " 格，唤醒液体 " + liquidsHandled + " 格，重连 " + reconnected + " 格（共改 " + affected + " 格）", false);
+            syncState(player, "合法化完成：修复多格结构 " + structuresRepaired + " 格，积雪沉降 " + snowSettled
+                    + " 格，清理/落底 " + blocksCleaned + " 格，唤醒液体 " + liquidsHandled + " 格"
+                    + (reconnected > 0 ? ("，重连外观 " + reconnected + " 格") : "（已保护手动装饰属性）")
+                    + "（共改 " + affected + " 格）", false);
         }
     }
 

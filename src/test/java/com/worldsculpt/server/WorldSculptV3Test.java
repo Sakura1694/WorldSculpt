@@ -369,6 +369,7 @@ public final class WorldSculptV3Test {
         ThirdPartyInventoryTest.run();
         SurvivalAutoStockingTest.run();
         ServerMultiPlayerGuardTest.run();
+        FollowupFeatureTest.run();
         testTinker();
         testReplaySnapshots();
         for (var mode : net.minecraft.world.level.GameType.values()) {

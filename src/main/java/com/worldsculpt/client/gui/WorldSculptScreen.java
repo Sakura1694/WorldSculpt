@@ -127,7 +127,7 @@ public class WorldSculptScreen extends Screen {
         }
     }
 
-    private final java.util.Map<Button,String> help = new java.util.IdentityHashMap<>();
+    private final java.util.Map<Object,String> help = new java.util.IdentityHashMap<>();
 
     private Button addTipBtn(int x, int y, int w, int h, String label, String tip, Button.OnPress onPress) {
         Button.Builder b = Button.builder(Component.literal(label), onPress).bounds(x, y, w, h);
@@ -143,22 +143,11 @@ public class WorldSculptScreen extends Screen {
 
     private void renderHelp(GuiGraphics g,String text,int x,int y) {
         int room = Math.max(x-17,width-x-17);
-        var lines = new ArrayList<net.minecraft.util.FormattedCharSequence>();
-        for (String paragraph:text.split("\n")) {
-            int max = Math.min(220,room);
-            // CJK line breaks should not jump back to the last ASCII space next to a number.
-            String part = paragraph.replaceAll("(?<=[一-龥]) +(?=[0-9])|(?<=[0-9]) +(?=[一-龥])","");
-            if (font.width(part)>max && part.matches(".*[一-龥].*")) {
-                int rows = (font.width(part)+max-1)/max;
-                int target = Math.min(max,(font.width(part)+rows-1)/rows+10);
-                while (font.width(part)>max) {
-                    String line = font.plainSubstrByWidth(part,target);
-                    if (line.isEmpty()) break;
-                    lines.add(Component.literal(line).getVisualOrderText());
-                    part = part.substring(line.length()).stripLeading();
-                }
-            }
-            lines.addAll(font.split(Component.literal(part),max));
+        int max = Math.max(120, Math.min(240, room));
+        var wrapped = com.worldsculpt.common.ChineseTooltipWrap.wrap(text, max, font::width);
+        var lines = new ArrayList<net.minecraft.util.FormattedCharSequence>(wrapped.size());
+        for (String line : wrapped) {
+            lines.add(Component.literal(line).getVisualOrderText());
         }
         if (!lines.isEmpty()) g.renderTooltip(font,lines,x,y);
     }
@@ -173,8 +162,7 @@ public class WorldSculptScreen extends Screen {
         UiAlphaSlider(int x, int y, int w, int h, float initialAlpha) {
             super(x, y, w, h, Component.empty(), Math.max(0.0, Math.min(1.0, initialAlpha)));
             updateMessage();
-            setTooltip(Tooltip.create(Component.literal(
-                    "拖动调节整个界面（面板 + 所有按钮 + 右侧物品底色）的透明度 (0% ~ 100%)\n拉到 0% 时底色与按钮全透明，仅保留文字与细框，彻底不挡视野")));
+            help.put(this, "拖动调节整个界面（面板 + 所有按钮 + 右侧物品底色）的透明度 (0% ~ 100%)。\n拉到 0% 时底色与按钮全透明，仅保留文字与细框，彻底不挡视野。");
         }
 
         @Override
@@ -194,8 +182,7 @@ public class WorldSculptScreen extends Screen {
         ProjAlphaSlider(int x, int y, int w, int h, float initialAlpha) {
             super(x, y, w, h, Component.empty(), Math.max(0.0, Math.min(1.0, initialAlpha)));
             updateMessage();
-            setTooltip(Tooltip.create(Component.literal(
-                    "连续调节蓝图投影虚影透明度 (0% ~ 100%)\n• 0%：完全隐藏虚影，仅保留错放/漏放校验框（收尾查漏神器）\n• 100%：不透明实景预览")));
+            help.put(this, "连续调节蓝图投影虚影透明度 (0% ~ 100%)：\n• 0%：完全隐藏虚影，仅保留错放/漏放校验框（收尾查漏神器）\n• 100%：不透明实景预览");
         }
 
         @Override
@@ -819,23 +806,29 @@ public class WorldSculptScreen extends Screen {
             Minecraft.getInstance().setScreen(new BlockAttributeScreen(null, true));
         }).bounds(lx + 170, rowY, 70, 17).build());
 
-        // v2.1.0 Selection Illegal / Floating Block Cleaner (Direct Clear vs Physics Settle & Reconnect)
+        // Selection Illegal / Floating Block Cleaner & Structural Legalizer
         rowY += 18;
-        addTipBtn(lx, rowY, 82, 16, "§e清理非法方块",
-                "对选区执行悬空积雪/草花/静止液体清理或物理沉降（支持一键撤销）", b -> {
+        addTipBtn(lx, rowY, 82, 16, "§e清理/合法化",
+                "对选区执行悬空块清理或结构合法化修复（修复高草/双格花/门/床/大箱/活塞/多段植物配对，支持一键撤销）", b -> {
             if (!state.hasSelection) {
-                state.showToast("请先框选区域再清理非法方块", true);
+                state.showToast("请先框选区域再执行合法化或清理", true);
                 return;
             }
             CompoundTag t = new CompoundTag();
-            t.putInt("mode", state.cleanIllegalMode);
+            t.putInt("mode", state.cleanIllegalMode == 0 ? 0 : 1);
             t.putBoolean("allAttached", state.cleanIllegalAllAttached);
+            t.putBoolean("resetCosmetic", state.cleanIllegalMode == 2);
             SculptNetwork.sendToServer(new C2SActionPacket(C2SActionPacket.ActionType.CLEAN_ILLEGAL_BLOCKS, t));
             onClose();
         });
-        addTipBtn(lx + 84, rowY, 82, 16, state.cleanIllegalMode == 0 ? "§f方式:清空" : "§b方式:物理沉降",
-                "切换清理方式：\n• 清空：悬空块与悬空液体直接变空气\n• 物理沉降：悬空积雪落底叠层、液体唤醒流动、沙砾落底并重连围栏/楼梯/玻璃板", b -> {
-            state.cleanIllegalMode = (state.cleanIllegalMode + 1) % 2;
+        String modeBtnLabel = switch (state.cleanIllegalMode) {
+            case 0 -> "§f方式:清空";
+            case 2 -> "§3合法化+重连";
+            default -> "§b方式:合法化";
+        };
+        addTipBtn(lx + 84, rowY, 82, 16, modeBtnLabel,
+                "切换处理方式：\n• 合法化（默认）：修复双格植物/门/床/大箱/活塞/藤蔓海带配对，积雪落底叠层并唤醒液体，默认保护手动调节的雪顶草与断连栅栏\n• 合法化+重连：额外按邻居重算围栏/楼梯/玻璃板连接与雪顶状态\n• 清空：悬空块与悬空液体直接变空气", b -> {
+            state.cleanIllegalMode = (state.cleanIllegalMode + 1) % 3;
             rebuildWidgetsForTab();
         });
         addTipBtn(lx + 168, rowY, 72, 16, state.cleanIllegalAllAttached ? "§6范围:全部" : "§a范围:自然",
@@ -2000,10 +1993,10 @@ public class WorldSculptScreen extends Screen {
                     "防误伤建筑遮罩：开启后笔刷（含平滑）只作用在土/草/石/雪/冰/沙等自然地形上，贴着房子刷山绝不伤屋顶墙角！", b -> {
                 state.brushMaskTerrainOnly = !state.brushMaskTerrainOnly; rebuildWidgetsForTab();
             });
-            String[] illegalNames = {"§a不生成(默认)", "§b物理沉降叠雪", "§e允许非法"};
+            String[] illegalNames = {"§a不生成(默认)", "§b合法化叠雪", "§e允许非法"};
             String illLbl = illegalNames[Math.floorMod(state.brushIllegalMode, 3)];
             addTipBtn(lx + 81, my2, 159, 16, "非法处理: " + illLbl,
-                    "笔刷施工时的非法/悬空方块处理方式：\n• 不生成（默认）：自动清理上方失去支撑的悬空积雪、草花与悬空液体\n• 物理沉降叠雪：悬空积雪落底并与下方积雪自动叠加层数，唤醒液体流动，沙砾落底（均支持撤销）\n• 允许非法：不做任何拦截或清理，适合故意做悬空造景", b -> {
+                    "笔刷施工时的非法/悬空方块处理方式：\n• 不生成（默认）：自动清理上方失去支撑的悬空积雪、草花与悬空液体\n• 合法化叠雪：悬空积雪落底并与下方积雪自动叠加层数，唤醒液体流动，沙砾落底（均支持撤销）\n• 允许非法：不做任何拦截或清理，适合故意做悬空造景", b -> {
                 state.brushIllegalMode = (state.brushIllegalMode + 1) % 3;
                 rebuildWidgetsForTab();
             });
@@ -3767,7 +3760,10 @@ public class WorldSculptScreen extends Screen {
                 }
                 gg.renderOutline(sx, sy, sw, sh, hov ? 0xFF5AE2FF : applyUiAlpha(0x5A7C9E, Math.max(0.35f, uiA)));
                 gg.drawCenteredString(font, slider.getMessage(), sx + sw / 2, sy + (sh - 8) / 2, 0xFFFFFFFF);
-                if (hov && slider.getTooltip() != null) hoveredWidgetTooltip = slider.getTooltip();
+                if (hov) {
+                    if (help.containsKey(slider)) hoveredHelp = help.get(slider);
+                    else if (slider.getTooltip() != null) hoveredWidgetTooltip = slider.getTooltip();
+                }
             } else if (r instanceof ProjAlphaSlider pSlider) {
                 boolean hov = mouseX >= pSlider.getX() && mouseX < pSlider.getX() + pSlider.getWidth()
                         && mouseY >= pSlider.getY() && mouseY < pSlider.getY() + pSlider.getHeight();
@@ -3780,7 +3776,10 @@ public class WorldSculptScreen extends Screen {
                 }
                 gg.renderOutline(sx, sy, sw, sh, hov ? 0xFF5AE2FF : applyUiAlpha(0x5A7C9E, Math.max(0.35f, uiA)));
                 gg.drawCenteredString(font, pSlider.getMessage(), sx + sw / 2, sy + (sh - 8) / 2, 0xFFFFFFFF);
-                if (hov && pSlider.getTooltip() != null) hoveredWidgetTooltip = pSlider.getTooltip();
+                if (hov) {
+                    if (help.containsKey(pSlider)) hoveredHelp = help.get(pSlider);
+                    else if (pSlider.getTooltip() != null) hoveredWidgetTooltip = pSlider.getTooltip();
+                }
             } else if (r instanceof Button btn) {
                 if (!btn.visible) continue;
                 int bx = btn.getX(), by = btn.getY(), bw = btn.getWidth(), bh = btn.getHeight();

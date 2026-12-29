@@ -78,6 +78,16 @@ public final class ServerStandaloneHandler {
 
     public static void handleSyncCapabilities(ServerPlayer player, CompoundTag tag) {
         if (!ServerEvents.hasBuilderPermission(player)) {
+            if (player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL) {
+                BuilderCapabilities caps = ServerEvents.getCaps(player);
+                boolean wantTinker = tag.getBoolean("tinker");
+                // Reset every creative-only capability; only cosmetic single-block tinker is allowed in survival
+                caps.readFromTag(new CompoundTag());
+                caps.tinker = wantTinker;
+                ServerEvents.syncPlayerState(player,
+                        wantTinker ? "已开启生存安全微调（仅允许朝向/半砖上下/楼梯/栅栏连接/雪顶）" : "已关闭生存安全微调", false);
+                return;
+            }
             ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限才能开启建造能力", true);
             return;
         }
@@ -203,31 +213,72 @@ public final class ServerStandaloneHandler {
     }
 
     public static void handleEditBlockState(ServerPlayer player, CompoundTag tag) {
-        if (!ServerEvents.hasBuilderPermission(player)) {
-            ServerEvents.syncPlayerState(player, "需要创造模式或 OP 权限", true);
+        boolean fullPerm = ServerEvents.hasBuilderPermission(player);
+        boolean survivalSafe = !fullPerm && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
+        if (!fullPerm && !survivalSafe) {
+            ServerEvents.syncPlayerState(player, "需要创造模式、OP 权限或生存模式外观白名单权限", true);
             return;
         }
         if (!tag.contains("pos", Tag.TAG_LONG)) return;
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         String stateStr = tag.getString("state");
         ServerLevel level = player.serverLevel();
-        if (!canEdit(player,pos)) return;
+        if (!canEdit(player, pos)) return;
+
+        if (survivalSafe) {
+            if (player.getEyePosition().distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)
+                    > com.worldsculpt.common.SurvivalBlockTinkerPolicy.MAX_SURVIVAL_REACH_SQ) {
+                ServerEvents.syncPlayerState(player, "生存模式微调超出交互距离（上限 6 格）", true);
+                return;
+            }
+            if (ProjectionLoanStorage.get(level.getServer()).outstanding(level.dimension(), pos)) {
+                ServerEvents.syncPlayerState(player, "未还清贷款的方块不可微调", true);
+                return;
+            }
+            if (tag.getBoolean("doubleDoor")) {
+                ServerEvents.syncPlayerState(player, "生存模式不支持凭空补齐双开门", true);
+                return;
+            }
+        }
 
         try {
             BlockState parsed = BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), stateStr, false).blockState();
             BlockState old = level.getBlockState(pos);
-            if (!parsed.is(old.getBlock()) || !stillMatches(old,tag)) {
-                ServerEvents.syncPlayerState(player,"原方块已变化，请重新打开属性编辑",true);
+            if (!parsed.is(old.getBlock()) || !stillMatches(old, tag)) {
+                ServerEvents.syncPlayerState(player, "原方块已变化，请重新打开属性编辑", true);
                 return;
             }
-            if (structureChanged(old,parsed)) {
-                ServerEvents.syncPlayerState(player,"不能单独改动多格结构或占用状态",true);
+            if (structureChanged(old, parsed)) {
+                ServerEvents.syncPlayerState(player, "不能单独改动多格结构或占用状态", true);
                 return;
             }
-            editState(player,pos,old,parsed,tag.getBoolean("doubleDoor"),"编辑方块属性","已更新方块属性");
+            if (survivalSafe) {
+                if (!com.worldsculpt.common.SurvivalBlockTinkerPolicy.isTransitionAllowedInSurvival(old, parsed)) {
+                    ServerEvents.syncPlayerState(player, "生存模式仅允许修改朝向/单半砖上下/楼梯形态/栅栏连接/雪顶等外观属性", true);
+                    return;
+                }
+                applySurvivalCosmeticState(player, level, pos, old, parsed, "已更新方块外观属性");
+                return;
+            }
+            editState(player, pos, old, parsed, tag.getBoolean("doubleDoor"), "编辑方块属性", "已更新方块属性");
         } catch (Throwable t) {
             ServerEvents.syncPlayerState(player, "方块属性无效: " + t.getMessage(), true);
         }
+    }
+
+    private static void applySurvivalCosmeticState(ServerPlayer player, ServerLevel level, BlockPos pos,
+                                                   BlockState old, BlockState next, String message) {
+        if (old.getBlock() instanceof DoorBlock && !old.hasBlockEntity()) {
+            editDoor(player, pos, old, next, false);
+            return;
+        }
+        if (old == next) return;
+        // UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE preserves intentional snowy/fence tweaks without triggering dupe drops
+        if (!level.setBlock(pos, next, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE)) {
+            ServerEvents.syncPlayerState(player, "方块更新被服务端拒绝", true);
+            return;
+        }
+        ServerEvents.syncPlayerState(player, message, false);
     }
 
     private static void editDoor(ServerPlayer player,BlockPos pos,BlockState old,BlockState next,boolean pair) {
@@ -274,12 +325,47 @@ public final class ServerStandaloneHandler {
             ServerSculptEngine.handleRegionInPlaceTransform(player, tag.getString("mode"));
             return;
         }
-        if (!ServerEvents.hasBuilderPermission(player)) return;
+        boolean fullPerm = ServerEvents.hasBuilderPermission(player);
+        boolean survivalTinker = !fullPerm && "tinker".equals(op)
+                && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
+        if (!fullPerm && !survivalTinker) return;
+
         ServerLevel level = player.serverLevel();
         BuilderCapabilities caps = ServerEvents.getCaps(player);
         if (!tag.contains("pos", Tag.TAG_LONG)) return;
         BlockPos pos = BlockPos.of(tag.getLong("pos"));
         if (!canEdit(player, pos)) return;
+
+        if (survivalTinker) {
+            if (!caps.tinker) {
+                ServerEvents.syncPlayerState(player, "未开启生存微调或此处不可编辑", true);
+                return;
+            }
+            if (player.getEyePosition().distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)
+                    > com.worldsculpt.common.SurvivalBlockTinkerPolicy.MAX_SURVIVAL_REACH_SQ) {
+                ServerEvents.syncPlayerState(player, "生存模式微调超出交互距离（上限 6 格）", true);
+                return;
+            }
+            if (ProjectionLoanStorage.get(level.getServer()).outstanding(level.dimension(), pos)) {
+                ServerEvents.syncPlayerState(player, "未还清贷款的方块不可微调", true);
+                return;
+            }
+            BlockState current = level.getBlockState(pos);
+            if (!stillMatches(current, tag)) {
+                ServerEvents.syncPlayerState(player, "目标状态已变化，请重新操作", true);
+                return;
+            }
+            String key = tag.getString("property");
+            BlockState next = com.worldsculpt.common.SurvivalBlockTinkerPolicy.cycleSurvival(
+                    current, key, tag.getBoolean("reverse"));
+            if (next == current) {
+                ServerEvents.syncPlayerState(player, "该属性在生存模式下不可微调", true);
+                return;
+            }
+            applySurvivalCosmeticState(player, level, pos, current, next, "微调 · " + BlockTinker.describe(next, key));
+            return;
+        }
+
         for (var t : caps.computeSymmetryTargets(pos)) {
             if (!canEdit(player, t.pos())) {
                 ServerEvents.syncPlayerState(player, "对称位置不可编辑，未作修改", true);

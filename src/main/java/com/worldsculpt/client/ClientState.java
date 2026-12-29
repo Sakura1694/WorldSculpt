@@ -367,7 +367,7 @@ public final class ClientState {
     public boolean placePreviewEnabled = false;
     public int brushIllegalMode = 0;           // 0=不生成(默认), 1=物理沉降, 2=允许非法
     public boolean brushMaskTerrainOnly = false;
-    public int cleanIllegalMode = 0;           // 0=直接清空, 1=物理沉降与重连
+    public int cleanIllegalMode = 1;           // 0=直接清空, 1=合法化(修复多格结构并保护装饰属性), 2=合法化+重置邻居连接/雪顶
     public boolean cleanIllegalAllAttached = false; // false=仅自然地表与液体, true=全部非法方块
 
     // v2.2.0 Biome Brush & 3D Biome Boundary Overlay

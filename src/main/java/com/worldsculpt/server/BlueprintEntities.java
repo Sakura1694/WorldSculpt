@@ -27,9 +27,44 @@ final class BlueprintEntities {
         return id.startsWith("minecraft:") && PLACEABLE.contains(id.substring(10));
     }
 
+    static boolean hasOwnerField(@javax.annotation.Nullable CompoundTag nbt) {
+        return nbt != null && (nbt.contains("Owner") || nbt.contains("OwnerUUID")
+                || nbt.contains("OwnerUUIDMost") || nbt.contains("OwnerUUIDLeast"));
+    }
+
+    /**
+     * Automatically rewrites existing pet/mount ownership fields to {@code newOwnerId} on import/spawn,
+     * so imported tamed wolves/cats/parrots/horses/modded pets belong to the pasting player instead of "???".
+     * Wild entities without any owner field are NEVER modified (never falsely tamed).
+     */
+    static boolean claimOwnershipForPlayer(@javax.annotation.Nullable CompoundTag nbt,
+                                           @javax.annotation.Nullable java.util.UUID newOwnerId) {
+        if (nbt == null || newOwnerId == null || !hasOwnerField(nbt)) return false;
+        boolean hadStringUuid = nbt.contains("OwnerUUID", Tag.TAG_STRING);
+        nbt.remove("OwnerUUIDMost");
+        nbt.remove("OwnerUUIDLeast");
+        nbt.putUUID("Owner", newOwnerId);
+        if (hadStringUuid) {
+            nbt.putString("OwnerUUID", newOwnerId.toString());
+        }
+        return true;
+    }
+
+    static void applyClaimToLiveEntity(@javax.annotation.Nullable Entity entity,
+                                         @javax.annotation.Nullable java.util.UUID newOwnerId,
+                                         boolean hadOwner) {
+        if (entity == null || newOwnerId == null || !hadOwner) return;
+        if (entity instanceof net.minecraft.world.entity.TamableAnimal tame) {
+            tame.setOwnerUUID(newOwnerId);
+            tame.setTame(true);
+        } else if (entity instanceof net.minecraft.world.entity.animal.horse.AbstractHorse horse) {
+            horse.setOwnerUUID(newOwnerId);
+            horse.setTamed(true);
+        }
+    }
+
     static boolean included(CompoundTag nbt) {
-        if (nbt == null || nbt.contains("Passengers") || nbt.contains("Leash") || nbt.contains("Owner")
-                || nbt.contains("OwnerUUID") || nbt.contains("OwnerUUIDMost") || nbt.contains("RootVehicle")) return false;
+        if (nbt == null || nbt.contains("Passengers") || nbt.contains("Leash") || nbt.contains("RootVehicle")) return false;
         String id = nbt.getString("id");
         if (placeable(id)) return true;
         ResourceLocation key = ResourceLocation.tryParse(id);
