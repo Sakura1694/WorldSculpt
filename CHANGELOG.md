@@ -2,6 +2,50 @@
 
 [返回首页](README.md) · [操作说明](GUIDE.md)
 
+## 4.6.0（中文 / English）
+
+### 新增功能（中文）
+- **「合法化」结构修复引擎（原“物理沉降”）**：新增 `BlockLegalityUtil`，自动修复选区内错位的多格结构（双格植物如高草丛/大型蕨/双格花、门、床、不匹配双箱、活塞/活塞头、海带/各类藤蔓/大型垂滴叶）；默认完整保留玩家手动装饰属性（如积雪草方块、断开栅栏），需要按邻居重算外观时可手动勾选重连选项。
+- **投影明细全面升级**：`ProjectionListScreen` 重做为四分类图标视图（容器 / 物品汇总 / 放置实体 / 生物），默认开启「仅看有物品」过滤，支持实时搜索、真实方块/物品/刷怪蛋图标、容器及容器载具（箱子矿车、箱子船、漏斗矿车）可视化槽位格布局、长列表滚轮/翻页及一键 3D 透视定位。
+- **生存模式安全外观微调与只读选区**：新增 `SurvivalBlockTinkerPolicy`，生存模式开放 6 格内安全外观微调（朝向、轴向、单半砖上下切换、楼梯形状、栅栏/墙连接、草方块积雪外观等，严格禁止单半砖变双半砖、含水、作物生长、积雪层数、铁门开关、末地传送门之眼等刷物或越权属性），并开放生存只读选区、测距与扫描。
+- **创造粘贴非 Boss 生物与宠物自动认主**：创造模式粘贴蓝图时支持生成非 Boss 生物（末影龙、凋灵、监守者、远古守卫者仍拦截）；对含主人字段的宠物/坐骑（狼、猫、鹦鹉、马及含 `Owner`/`OwnerUUID` 的模组宠物）自动认主为当前粘贴玩家，野生生物保持未驯服状态；生存模式绝不凭空刷怪。
+- **中文 Tooltip 禁则换行引擎**：新增 `ChineseTooltipWrap`，支持中文避头/避尾标点禁则、连续标点（如 `……`、`）。`、`”！`）、英文/数字单位词块不拆断，以及窄宽/高 GUI 缩放下超长物品 ID 自动硬换行。
+- **大型蓝图独立预算与实体容量提升**：`ProjectionInventory` 改为四分类独立扫描预算（容器与实体上限均提升至 16,384，有物品容器优先展示，避免空容器挤占物品汇总、放置实体或生物列表）；`SculptClipboard` 实体保留上限同步提升至 `16,384`。
+
+### 修复与安全加固（中文）
+- **选区越界与未加载区块保护**：多格结构合法化与积雪/沙砾沉降均严格限制在选区内，未加载区块不再被当作空气，防止越界修改门/床/双格植物或误拆区块边界的正常双箱与活塞；积雪或沙砾无法在选区内正常落底时保留原方块。
+- **蓝图实体撤销状态保护**：所有蓝图粘贴生成的实体（含创造模式生物）均纳入 `BlueprintEntities.checkReplay` 保护，覆盖物品栏、装备、鞍、箱子、命名、项圈、归属、村民交易、拴绳及模组数据，并校验离位（> 4 格）、骑乘或消失状态；无法安全撤销时中止操作并明确提示，避免丢失玩家后续修改。
+- **大型蓝图清单/保存/重载一致性与超限告知**：移除只统计不保存的溢出分支，上限内蓝图在清单统计、`.schem` 写入与重新加载之间结果完全一致；超出 16,384 实体上限时，在复制、保存、加载反馈及投影明细 `[清单说明]` 中明确提示未载入/未保存数量，不静默丢弃数据。
+- **镜像定位精度与界面细节修正**：统一实体粘贴、移动与 3D 定位的坐标换算（`TransformUtil.transformEntityPos`）并使用无损浮点坐标序列化，消除边界坐标镜像时的 1 格偏移；修正投影明细搜索无结果时的提示文案；同步更新「方块微调」与「编辑方块属性」生存提示；合并 `ServerSculptEngine` 重复选区处理分支。
+
+### 仍待游戏内实测验证（中文）
+- 客户端高 GUI 缩放（3x/4x）及不同字体/资源包下中文 Tooltip 的实际排版观感。
+- 真实游戏内投影明细界面（容器与载具槽位格、长列表分页/滚轮、旋转+镜像蓝图下的 3D 透视定位高亮位置）。
+- 真实游戏内创造粘贴有主宠物/坐骑后的归属显示、玩家二次修改（上鞍/命名/放物）后的撤销拦截提示，以及第三方模组宠物的实机兼容。
+- 生存模式 6 格内方块微调手感、领地插件交互，以及含未加载区块边界的大型选区执行「合法化」时的实机表现。
+- 真实多人联机、光影与第三方科技/容器模组整合包中的综合兼容性。
+
+### New Features (English)
+- **Structural Legalization Engine (renamed from "Physics Settle")**: Added `BlockLegalityUtil` to repair misaligned multi-block structures inside the selection (double plants such as tall grass/large ferns/tall flowers, doors, beds, unmatched double chests, pistons/piston heads, and multi-segment kelp/vines/big dripleaf) while preserving intentional cosmetic block states (e.g., snowy grass blocks, disconnected fences) unless cosmetic reconnection is explicitly enabled.
+- **Redesigned Icon-Based Projection Details**: Rebuilt `ProjectionListScreen` with 4 independent tabs (Containers / Item Totals / Placeable Entities / Mobs), default-ON stocked-container filter, live search, real block/item/spawn-egg icons, visual slot grids for containers and container vehicles (`chest_minecart`, `chest_boat`, `hopper_minecart`), paginated/scrollable long detail lists, and 1-click 3D X-ray Locator.
+- **Survival-Safe Cosmetic Block Tweaking & Read-Only Selection**: Added `SurvivalBlockTinkerPolicy` allowing cosmetic-only block tweaks within 6 blocks in Survival (facing, axis, single-slab bottom/top flip, stair shape, fence/wall connections, snowy grass surface, etc.) while strictly blocking exploits (single-to-double slab, waterlogging, crop age, snow layers, iron door open, end portal frame eye), alongside read-only Survival selection/measurement/scanning.
+- **Creative Non-Boss Mob Paste & Automatic Pet Claim**: Creative blueprint paste now spawns non-boss mobs (blocking Ender Dragon, Wither, Warden, Elder Guardian) and automatically rewrites existing `Owner`/`OwnerUUID` tags on tamed pets/mounts to the pasting player while leaving wild mobs untouched; Survival projections never mint mobs.
+- **CJK Kinsoku Tooltip Wrapping**: Added `ChineseTooltipWrap` enforcing Chinese line-start/line-end punctuation rules (including consecutive punctuation such as `……`, `）。`, `”！`), preserving ASCII word/unit tokens, and hard-wrapping overlong item IDs at narrow widths / high GUI scales.
+- **Independent Projection Budgets & Expanded Entity Capacity**: Upgraded `ProjectionInventory` to independent per-section scan budgets (up to 16,384 containers and 16,384 entities, prioritizing stocked containers) and raised `SculptClipboard.MAX_SAVED_ENTITIES` to `16,384`.
+
+### Fixes & Hardening (English)
+- **Strict Selection Bounds & Unloaded Chunk Safety**: Confined structural legalization and snow/gravel settling strictly to `inRegion`, returning `null` instead of `AIR` for unloaded chunks so healthy chunk-border double chests/pistons are never dismantled; un-settleable snow/gravel preserves the original block instead of deleting it.
+- **Blueprint Entity Undo Protection**: Enabled `BlueprintEntities.checkReplay` for all blueprint-spawned entities including Creative mobs, guarding player-modified inventory, armor/hand items, saddles, chests, custom names, collars, ownership, trades, leashes, and mod data as well as > 4-block displacement, riding, or missing entities, aborting unsafe undos with explicit messages.
+- **Large Blueprint Save/Reload Consistency & Explicit Limit Warnings**: Removed split-brain unsaved overflow counting so projection summaries match saved and reloaded `.schem` files exactly within `16,384` entities; blueprints exceeding the cap explicitly warn the player across copy, save, load, and `[清单说明]` notices without silent data loss.
+- **Mirror Locator Precision & UI Polish**: Unified entity paste, cut-move, and 3D locator transforms via `TransformUtil.transformEntityPos` with lossless double coordinate serialization (eliminating 1-block mirror drift on boundary decimals like `3.004`), fixed empty-search hint copy in `ProjectionListScreen`, synced Survival block-tinker tooltips, and deduplicated read-only selection handling in `ServerSculptEngine`.
+
+### Pending In-Game Verification (English)
+- Visual CJK tooltip wrapping across high GUI scales (3x/4x) and custom fonts/resource packs in a live client.
+- Live client rendering and interaction of Projection Details (slot grids, scrolling/pagination, and 3D X-ray locator alignment under combined rotation + mirror transforms).
+- Live in-game verification of Creative pet ownership claim (replacing `???`), undo refusal messages after equipping/renaming/saddling pasted mobs, and third-party modded pet compatibility.
+- Survival 6-block cosmetic tweaking ergonomics, third-party land-claim plugin interaction, and chunk-border legalization behavior on large live worlds.
+- Full multiplayer, shader, and third-party tech/storage modpack compatibility.
+
 ## 4.5.0 正式版
 
 - **大型分帧建造恢复与并发保护**：新增 `LargeEditJournalStorage` 崩溃恢复日志（`/ws recovery`）与 `RegionLease` 跨玩家区域写锁；在区块卸载、切维度、断线、中途异常或停服时安全中止并回滚，防止重叠并发编辑损坏建筑或撤销栈。
